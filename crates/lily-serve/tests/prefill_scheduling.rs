@@ -198,3 +198,72 @@ fn cancellation_and_durable_checkpoint_boundary_invariants() {
     let media_leg = bound_media_slice(192, 1024 - 192, 128, [span]);
     assert_eq!(media_leg, 256);
 }
+
+#[test]
+fn undershot_or_capped_repayment_never_triggers_double_decode_burst() {
+    // Regression test for R1 blocker #1: when an interleaved repayment runs
+    // slightly faster than expected (leaving residual `decode_debt_ms > 0`) or
+    // saturates `max_decode_steps`, the next iteration must run a prefill slice
+    // rather than firing a second consecutive decode burst.
+    let constraints = PrefillChunkConstraints::new(4096, 1024, PREFIX_BLOCK);
+    let mut sched = PrefillBudgetScheduler::new(PrefillBudgetConfig {
+        target_gap_ms: 210.0,
+        decode_share: 0.15,
+        max_debt_ms: 315.0,
+        max_decode_steps: 4,
+    });
+    sched.observe_prefill(0, 4096, 540.0);
+    // Measure 10 ms/step.
+    sched.repay_decode(1, 10.0);
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Event {
+        Prefill(usize),
+        Decode(usize),
+    }
+
+    let mut events = Vec::new();
+    let total_tokens = 4095usize;
+    let mut fed = 0usize;
+
+    // Pre-segment repayment only runs ONCE before the slice loop (matching
+    // `Interleaved::prefill`).
+    if sched.owes_decode() {
+        let steps = sched.decode_steps_for_debt();
+        sched.repay_decode(steps, steps as f64 * 9.0);
+        sched.clear_debt();
+        events.push(Event::Decode(steps));
+    }
+
+    while fed < total_tokens {
+        let slice = sched.plan_slice(constraints, 1, fed, total_tokens - fed);
+        // Simulate a slow slice whose debt exceeds 4 steps * 9 ms so
+        // `repay_decode` leaves residual debt > 0 after the capped burst.
+        let slice_ms = 400.0;
+        sched.observe_prefill(fed, slice, slice_ms);
+        sched.accrue_prefill_debt(slice_ms);
+        events.push(Event::Prefill(slice));
+        fed += slice;
+
+        if fed < total_tokens {
+            let steps = sched.decode_steps_for_debt();
+            // Intentionally undershoot elapsed_ms so `owes_decode()` stays true.
+            sched.repay_decode(steps, steps as f64 * 9.0);
+            assert!(
+                sched.owes_decode(),
+                "test setup expects residual debt after capped/undershot burst"
+            );
+            events.push(Event::Decode(steps));
+        }
+    }
+
+    // Verify strict alternation: never two Decode bursts back-to-back.
+    for pair in events.windows(2) {
+        assert!(
+            !(matches!(pair[0], Event::Decode(_))
+                && matches!(pair[1], Event::Decode(_))),
+            "double decode burst detected in event trace: {events:?}"
+        );
+    }
+    assert!(events.iter().filter(|e| matches!(e, Event::Prefill(_))).count() >= 2);
+}

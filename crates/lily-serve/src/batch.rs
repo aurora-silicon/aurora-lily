@@ -41,7 +41,7 @@
 
 pub(crate) mod verify;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -556,6 +556,38 @@ struct Interleaved<'a, 'g, M: LanguageModel> {
     stats: BatchStats,
 }
 
+/// Key identifying the loaded engine's prefill-cost calibration across idle
+/// periods between [`Engine::serve_batched`] invocations on the engine thread.
+type PrefillSchedulerKey = (&'static str, Option<usize>, usize);
+
+thread_local! {
+    /// Persists the calibrated [`PrefillBudgetScheduler`] across idle periods
+    /// on the single engine thread so observed prefill throughput and decode
+    /// step latency carry over instead of cold-starting every active period.
+    static PERSISTED_PREFILL_SCHEDULER: RefCell<Option<(PrefillSchedulerKey, PrefillBudgetScheduler)>> =
+        const { RefCell::new(None) };
+}
+
+fn take_persisted_scheduler(key: PrefillSchedulerKey) -> PrefillBudgetScheduler {
+    let mut sched =
+        PERSISTED_PREFILL_SCHEDULER.with(|slot| match slot.borrow_mut().take() {
+            Some((saved_key, sched)) if saved_key == key => sched,
+            _ => PrefillBudgetScheduler::default(),
+        });
+    sched.clear_debt();
+    sched
+}
+
+fn store_persisted_scheduler(
+    key: PrefillSchedulerKey,
+    mut sched: PrefillBudgetScheduler,
+) {
+    sched.clear_debt();
+    PERSISTED_PREFILL_SCHEDULER.with(|slot| {
+        *slot.borrow_mut() = Some((key, sched));
+    });
+}
+
 impl<M: LanguageModel> Interleaved<'_, '_, M> {
     fn repay_burst(
         &mut self,
@@ -563,6 +595,7 @@ impl<M: LanguageModel> Interleaved<'_, '_, M> {
         own_bytes: usize,
         target_steps: usize,
     ) {
+        let rows_before = self.rows.len();
         let between = Instant::now();
         let steps = engine.run_interleaved_decode(
             self.generator,
@@ -572,7 +605,12 @@ impl<M: LanguageModel> Interleaved<'_, '_, M> {
             target_steps,
         );
         let elapsed_secs = between.elapsed().as_secs_f64();
-        self.scheduler.repay_decode(steps, elapsed_secs * 1e3);
+        let clean_sample = self.rows.len() == rows_before;
+        self.scheduler.repay_decode_with_sample(
+            steps,
+            elapsed_secs * 1e3,
+            clean_sample,
+        );
         self.stats.interleaved_steps += steps;
         self.stats.interleaved_secs += elapsed_secs;
     }
@@ -625,6 +663,21 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
                 ),
             }
         };
+        // If an earlier prefill segment (e.g. a durable-prefix boundary) left
+        // unpaid decode debt while rows are active, repay one bounded burst
+        // once on segment entry before starting slices. Keeping this outside
+        // the slice loop guarantees a capped or slightly undershot repayment
+        // can never trigger two consecutive bursts before the next slice.
+        if !tokens.is_empty()
+            && !self.rows.is_empty()
+            && !stop()
+            && self.scheduler.owes_decode()
+        {
+            let own = session.bytes().max(engine.schedule.rr_reserve.unwrap_or(0));
+            let target_steps = self.scheduler.decode_steps_for_debt();
+            self.repay_burst(engine, own, target_steps);
+            self.scheduler.clear_debt();
+        }
         while fed < tokens.len() {
             if self.rows.is_empty() {
                 self.scheduler.clear_debt();
@@ -655,18 +708,6 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
             }
             if stop() {
                 break;
-            }
-            // If an earlier segment (e.g. a durable-prefix boundary prefill)
-            // left unpaid decode debt while rows are active, repay one bounded
-            // burst before starting the next slice.
-            if self.scheduler.owes_decode() {
-                let own = session.bytes().max(engine.schedule.rr_reserve.unwrap_or(0));
-                let target_steps = self.scheduler.decode_steps_for_debt();
-                self.repay_burst(engine, own, target_steps);
-                self.scheduler.clear_debt();
-                if self.rows.is_empty() || stop() {
-                    continue;
-                }
             }
             let ctx_before = session.state.pos();
             let remaining = tokens.len() - fed;
@@ -725,14 +766,14 @@ impl<M: LanguageModel> PrefillChunks<M> for Interleaved<'_, '_, M> {
             engine.board.prefilled(chunk);
             fed += chunk;
             if chunk > 0 {
-                let min_obs = constraints
-                    .map_or(lily::engine::prefill::MIN_COST_SAMPLE_ROWS, |c| {
-                        c.min_chunk
-                    });
-                if chunk >= min_obs {
-                    self.scheduler.observe_prefill(ctx_before, chunk, slice_ms);
+                if let Some(c) = constraints {
+                    if chunk >= c.min_chunk {
+                        self.scheduler.observe_prefill(ctx_before, chunk, slice_ms);
+                    }
+                    self.scheduler.accrue_prefill_debt(slice_ms);
+                } else {
+                    self.scheduler.clear_debt();
                 }
-                self.scheduler.accrue_prefill_debt(slice_ms);
             }
             if chunk == 0 || stop() {
                 break;
@@ -943,7 +984,9 @@ impl<M: LanguageModel> Engine<M> {
                 && !(neural_active
                     && self.model.max_verify_batch_rows(&self.scratch) > 0),
         );
-        let mut prefill_scheduler = PrefillBudgetScheduler::default();
+        let scheduler_key =
+            (M::MODEL_ID, self.model.prefill_chunk_tokens(), self.max_seq);
+        let mut prefill_scheduler = take_persisted_scheduler(scheduler_key);
         while self.ctx.fault().is_none() {
             if held.is_none() && rows.len() < self.schedule.max_active {
                 held = self.next_job(rx, queue);
@@ -956,6 +999,7 @@ impl<M: LanguageModel> Engine<M> {
                         // back-to-back arrivals from chaining stalls while
                         // bounding newcomer wait to one decode burst.
                         let target_steps = prefill_scheduler.decode_steps_for_debt();
+                        let rows_before = rows.len();
                         let between = Instant::now();
                         let steps = self.run_interleaved_decode(
                             &generator,
@@ -964,8 +1008,12 @@ impl<M: LanguageModel> Engine<M> {
                             0,
                             target_steps,
                         );
-                        prefill_scheduler
-                            .repay_decode(steps, between.elapsed().as_secs_f64() * 1e3);
+                        let clean_sample = rows.len() == rows_before;
+                        prefill_scheduler.repay_decode_with_sample(
+                            steps,
+                            between.elapsed().as_secs_f64() * 1e3,
+                            clean_sample,
+                        );
                         prefill_scheduler.clear_debt();
                         if self.ctx.fault().is_some() {
                             held = Some(job);
@@ -1071,6 +1119,7 @@ impl<M: LanguageModel> Engine<M> {
                 }
             }
         }
+        store_persisted_scheduler(scheduler_key, prefill_scheduler);
         let fault = self.ctx.fault();
         if let Some(fault) = &fault {
             let error = anyhow::anyhow!("GPU fault while batching: {fault}");

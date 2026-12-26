@@ -2215,27 +2215,45 @@ impl Prefill for GraphModel {
         // Align non-tail slices to 64 tokens so durable prefix checkpoints
         // (`PREFIX_BLOCK_TOKENS`), GDN chunked scans (`GDN_CHUNK`), and QSA
         // block indexers stay on clean block boundaries. Large sparse MoE
-        // models (`Qwen4Exp` at `max_chunk >= 2048`) keep a 256-row floor to
-        // amortize full-model expert weight reads; other matrix-unit GDN
-        // models keep `GDN_CHUNK_MIN_ROWS` (128) so slices stay on the chunked
-        // scan instead of falling back to token-serial scan.
+        // backends read tens of GB of routed expert weights per slice and need
+        // a higher efficiency floor (`1024` at `max_chunk >= 2048`, `512` at
+        // `max_chunk >= 1024`) to avoid bandwidth-bound throughput collapse;
+        // dense matrix-unit GDN models keep `GDN_CHUNK_MIN_ROWS` (128) so
+        // slices stay on the chunked scan instead of falling back to serial.
         const ALIGNMENT: usize = 64;
         let max_chunk = self.prefill_chunk;
-        let min_chunk = match &self.backend {
-            GraphBackend::Qwen4Exp(_) if max_chunk >= 2048 => 256,
-            GraphBackend::Qwen4Exp(_) if max_chunk >= 1024 => {
-                crate::kernels::gdn::GDN_CHUNK_MIN_ROWS
+        let is_sparse_moe = match &self.backend {
+            GraphBackend::Qwen4Exp(_)
+            | GraphBackend::Ds4(_)
+            | GraphBackend::Glm53(_) => true,
+            GraphBackend::Gemma4(exec) => exec.config().is_moe(),
+            GraphBackend::Generic(_) => {
+                self.spec.layer_templates.values().flatten().any(|op| {
+                    matches!(
+                        op,
+                        crate::graph_ir::spec::GraphOp::MoeBlock { num_experts, .. }
+                            if *num_experts >= 32
+                    )
+                })
             }
-            GraphBackend::Generic(graph)
-                if max_chunk >= 1024
-                    && graph
-                        .state_plans()
-                        .iter()
-                        .any(|p| matches!(p, LayerStatePlan::Gdn { .. })) =>
-            {
-                crate::kernels::gdn::GDN_CHUNK_MIN_ROWS
-            }
-            _ => ALIGNMENT,
+            _ => false,
+        };
+        let has_gdn = match &self.backend {
+            GraphBackend::Qwen4Exp(_) => true,
+            GraphBackend::Generic(graph) => graph
+                .state_plans()
+                .iter()
+                .any(|p| matches!(p, LayerStatePlan::Gdn { .. })),
+            _ => false,
+        };
+        let min_chunk = if is_sparse_moe && max_chunk >= 2048 {
+            1024
+        } else if is_sparse_moe && max_chunk >= 1024 {
+            512
+        } else if has_gdn && max_chunk >= 1024 {
+            crate::kernels::gdn::GDN_CHUNK_MIN_ROWS
+        } else {
+            ALIGNMENT
         };
         Some(prefill::PrefillChunkConstraints::new(max_chunk, min_chunk, ALIGNMENT))
     }
