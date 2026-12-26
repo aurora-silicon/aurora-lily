@@ -7,6 +7,10 @@ use super::{
     checkpoint,
 };
 use crate::{
+    ane_ffn::calibration::{
+        AneChannelCacheKey, ChannelCalibrationSamples, SplitPolicy, fit_measured,
+        gpu_split_policy_from_env, policy_allows_calibration,
+    },
     kernels::{sample::SamplingParams, tuning::Profile},
     metal::MetalContext,
 };
@@ -104,29 +108,161 @@ impl Cache {
     }
 
     pub fn kernels(&self, ctx: &mut MetalContext, path: &Path) -> Result<()> {
-        if ctx.g16()
-            || !crate::gguf::is_gguf(path)
-            || env::var_os("LILY_GEMV_PROFILE").is_some()
-        {
+        if !crate::gguf::is_gguf(path) {
             return Ok(());
         }
-        let key = format!("{}-gemv.json", self.key);
-        let fingerprint = ctx.gemv_fingerprint();
-        let p = if let Some(p) =
-            self.read(&key).and_then(|b| Profile::parse(&b, &fingerprint).ok())
-        {
-            eprintln!("calibration: loaded {key}");
-            p
-        } else {
-            let p = Profile::measure_gguf(ctx, path)?;
-            eprintln!("calibration: {} matching GEMV shapes", p.samples.len());
-            self.save(&key, &p);
-            p
-        };
-        if !p.samples.is_empty() {
-            ctx.gemv_profile = Some(p.choices());
+        if !ctx.g16() && env::var_os("LILY_GEMV_PROFILE").is_none() {
+            let key = format!("{}-gemv.json", self.key);
+            let fingerprint = ctx.gemv_fingerprint();
+            let p = if let Some(p) =
+                self.read(&key).and_then(|b| Profile::parse(&b, &fingerprint).ok())
+            {
+                eprintln!("calibration: loaded {key}");
+                p
+            } else {
+                let p = Profile::measure_gguf(ctx, path)?;
+                eprintln!("calibration: {} matching GEMV shapes", p.samples.len());
+                self.save(&key, &p);
+                p
+            };
+            if !p.samples.is_empty() {
+                ctx.gemv_profile = Some(p.choices());
+            }
         }
+        self.ane_ffn_channel_split(ctx, path);
         Ok(())
+    }
+
+    /// Loads or measures raw two-point ANE channel-split timings for eligible
+    /// dense Qwen3.5 GGUF checkpoints BEFORE `M::load` compiles every layer's
+    /// ANE programs. Never fails model loading on probe glitches.
+    fn ane_ffn_channel_split(&self, ctx: &MetalContext, path: &Path) {
+        crate::ane_ffn::calibration::clear_staged_channel_calibration();
+        if ctx.matrix_units() {
+            return;
+        }
+        let policy = match gpu_split_policy_from_env() {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        if !policy_allows_calibration(policy) {
+            return;
+        }
+        let Ok(gguf) = crate::gguf::Gguf::open(path) else {
+            return;
+        };
+        let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(&gguf) else {
+            return;
+        };
+        if qcfg.is_moe() || qcfg.ff_dense == 0 {
+            return;
+        }
+        let plan = match crate::ane_ffn::plan_dense_ffn(ctx, &gguf, &qcfg) {
+            Ok(Some(p)) => p,
+            Ok(None) | Err(_) => return,
+        };
+        if !plan.can_calibrate_channel_split(qcfg.ff_dense) {
+            return;
+        }
+        let Some((samples, from_cache)) =
+            self.ane_channel_samples(&plan.cache_key, || {
+                crate::ane_ffn::probe_dense_ffn_channel_calibration(
+                    ctx, &gguf, &qcfg, &plan,
+                )
+            })
+        else {
+            return;
+        };
+        if !from_cache && let Ok(fit) = fit_measured(&samples) {
+            let (i_ane, _) = crate::ane_ffn::calibration::choose_measured_channels(
+                qcfg.ff_dense,
+                SplitPolicy::Auto,
+                plan.split_unit,
+                plan.default_ane_share,
+                Some(&fit),
+            );
+            let refine_summary: Vec<String> = samples
+                .refine
+                .iter()
+                .filter_map(|pt| {
+                    let g = crate::ane_ffn::calibration::sample_median_ms(&pt.gpu_ns)
+                        .ok()?;
+                    let a = crate::ane_ffn::calibration::sample_median_ms(&pt.ane_ns)
+                        .ok()?;
+                    let s = crate::ane_ffn::calibration::sample_median_ms(&pt.split_ns)
+                        .ok()?;
+                    Some(format!(
+                        "{}/{}[gpu={g:.2}ms ane={a:.2}ms split={s:.2}ms]",
+                        pt.ane_units, samples.units
+                    ))
+                })
+                .collect();
+            eprintln!(
+                "calibration: ANE channel split layer {} ({}x{}, chunk_m={}): \
+                 gpu_alone={:.2}ms, low({:.2})=[gpu={:.2}ms ane={:.2}ms split={:.2}ms], \
+                 high({:.2})=[gpu={:.2}ms ane={:.2}ms split={:.2}ms], refine=[{}], u={:.3} -> \
+                 ANE={i_ane}/{} ({:.1}%, default {:.1}%)",
+                plan.rep_layer,
+                qcfg.hidden,
+                qcfg.ff_dense,
+                plan.chunk_m,
+                fit.gpu_alone_ms,
+                fit.low_share,
+                fit.low_gpu_ms,
+                fit.low_ane_ms,
+                fit.low_split_ms,
+                fit.high_share,
+                fit.high_gpu_ms,
+                fit.high_ane_ms,
+                fit.high_split_ms,
+                refine_summary.join(", "),
+                fit.model.u,
+                qcfg.ff_dense,
+                100.0 * (i_ane as f64) / (qcfg.ff_dense as f64),
+                100.0 * plan.default_ane_share,
+            );
+        }
+        crate::ane_ffn::calibration::stage_channel_calibration(samples);
+    }
+
+    fn ane_channel_samples(
+        &self,
+        key: &AneChannelCacheKey,
+        measure: impl FnOnce() -> Result<ChannelCalibrationSamples>,
+    ) -> Option<(ChannelCalibrationSamples, bool)> {
+        let file = format!("{}.json", key.cache_filename_stem());
+        if let Some(bytes) = self.read(&file)
+            && let Ok(cached) =
+                serde_json::from_slice::<ChannelCalibrationSamples>(&bytes)
+            && cached.key == *key
+            && fit_measured(&cached).is_ok()
+        {
+            eprintln!("calibration: loaded {file}");
+            return Some((cached, true));
+        }
+        let samples = match measure() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "calibration: ANE channel probe failed ({e:#}); using default split"
+                );
+                return None;
+            }
+        };
+        if samples.key != *key {
+            eprintln!(
+                "calibration: ANE channel probe key mismatch; using default split"
+            );
+            return None;
+        }
+        if let Err(e) = fit_measured(&samples) {
+            eprintln!(
+                "calibration: ANE channel probe inconclusive ({e:#}); using default split"
+            );
+            return None;
+        }
+        self.save(&file, &samples);
+        Some((samples, false))
     }
 
     fn paired(
@@ -200,6 +336,12 @@ impl Cache {
             eprintln!("calibration: ANE minimum {selected} rows (default {min})");
         }
         Ok(())
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        crate::ane_ffn::calibration::clear_staged_channel_calibration();
     }
 }
 
