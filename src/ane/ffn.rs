@@ -2542,8 +2542,12 @@ fn representative_ffn_layer(
             counts.push((triple, 1, il));
         }
     }
-    if let Some(&(triple, _, first_layer)) = counts.iter().max_by_key(|(_, c, _)| *c) {
-        (first_layer, Some(triple))
+    // Pick the modal quantization triple, breaking equal-count ties toward the
+    // lowest layer index for deterministic selection.
+    if let Some(&(triple, _, modal_layer_idx)) =
+        counts.iter().max_by_key(|(_, c, idx)| (*c, std::cmp::Reverse(*idx)))
+    {
+        (modal_layer_idx, Some(triple))
     } else {
         (0, None)
     }
@@ -2551,7 +2555,9 @@ fn representative_ffn_layer(
 
 fn channel_probe_env_tuning() -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for name in ["LILY_G16_KERNELS", "LILY_QG_M8_F16"] {
+    for name in
+        ["LILY_BF16_GEMM", "LILY_G16_KERNELS", "LILY_M8_PINGPONG", "LILY_QG_M8_F16"]
+    {
         if let Ok(val) = std::env::var(name) {
             out.push((name.to_owned(), val));
         }
@@ -3011,7 +3017,7 @@ pub(crate) fn probe_dense_ffn_channel_calibration(
                         )?;
                         elementwise::cast_f32_to_bf16(ctx, &next, &sout_f32, &out_bf)?;
                         next.memory_barrier()?;
-                        next.commit_wait()?;
+                        ring.push(next.commit()?)?;
                         ring.drain()?;
                     }
                     _ => {
@@ -3056,7 +3062,7 @@ pub(crate) fn probe_dense_ffn_channel_calibration(
                         )?;
                         elementwise::cast_f32_to_bf16(ctx, &next, &sout_f32, &out_bf)?;
                         next.memory_barrier()?;
-                        next.commit_wait()?;
+                        ring.push(next.commit()?)?;
                         ring.drain()?;
                     }
                 }
@@ -3090,12 +3096,15 @@ pub(crate) fn probe_dense_ffn_channel_calibration(
         for cand_units in
             calibration::refinement_units(&initial_fit, units, low_units, high_units)
         {
-            if let Ok(pt) = probe_point(cand_units) {
+            if let Ok(pt) = probe_point(cand_units)
+                && calibration::validate_channel_point(&pt, units).is_ok()
+            {
                 samples.refine.push(pt);
             }
         }
         if let Some(bracket_units) = calibration::next_bracket_unit(&samples)
             && let Ok(pt) = probe_point(bracket_units)
+            && calibration::validate_channel_point(&pt, units).is_ok()
         {
             samples.refine.push(pt);
         }
@@ -3125,22 +3134,27 @@ impl AneDenseFfn {
         let ff = cfg.ff_dense;
 
         let staged_samples = if plan.can_calibrate_channel_split(ff) {
-            calibration::take_staged_channel_calibration(&plan.cache_key).or_else(|| {
-                if plan.explicit_calibrate {
-                    match probe_dense_ffn_channel_calibration(ctx, gguf, cfg, &plan) {
-                        Ok(samples) => Some(samples),
-                        Err(e) => {
-                            eprintln!(
-                                "ane_ffn: channel calibration probe failed ({e:#}); keeping default {:.1}%",
-                                100.0 * plan.default_ane_share,
-                            );
-                            None
+            match calibration::take_staged_channel_calibration(&plan.cache_key) {
+                calibration::StagedChannelCalibration::Ready(samples) => Some(*samples),
+                calibration::StagedChannelCalibration::AlreadyAttempted => None,
+                calibration::StagedChannelCalibration::None => {
+                    if plan.explicit_calibrate {
+                        match probe_dense_ffn_channel_calibration(ctx, gguf, cfg, &plan)
+                        {
+                            Ok(samples) => Some(samples),
+                            Err(e) => {
+                                eprintln!(
+                                    "ane_ffn: channel calibration probe failed ({e:#}); keeping default {:.1}%",
+                                    100.0 * plan.default_ane_share,
+                                );
+                                None
+                            }
                         }
+                    } else {
+                        None
                     }
-                } else {
-                    None
                 }
-            })
+            }
         } else {
             calibration::clear_staged_channel_calibration();
             None

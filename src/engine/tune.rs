@@ -20,8 +20,11 @@ use std::{
     env, fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
+
+static SUPPRESS_ANE_CHANNEL_CALIBRATION: AtomicBool = AtomicBool::new(false);
 
 pub(super) struct Cache {
     dir: PathBuf,
@@ -74,6 +77,7 @@ impl Cache {
             &ctx.calibration_fingerprint(),
             (files, opts, flags),
         );
+        SUPPRESS_ANE_CHANNEL_CALIBRATION.store(opts.lora.is_some(), Ordering::Release);
         Some(Self { dir: dir.into(), key })
     }
 
@@ -138,7 +142,9 @@ impl Cache {
     /// ANE programs. Never fails model loading on probe glitches.
     fn ane_ffn_channel_split(&self, ctx: &MetalContext, path: &Path) {
         crate::ane_ffn::calibration::clear_staged_channel_calibration();
-        if ctx.matrix_units() {
+        if ctx.matrix_units()
+            || SUPPRESS_ANE_CHANNEL_CALIBRATION.load(Ordering::Acquire)
+        {
             return;
         }
         let policy = match gpu_split_policy_from_env() {
@@ -171,6 +177,9 @@ impl Cache {
                 )
             })
         else {
+            crate::ane_ffn::calibration::mark_channel_calibration_attempted(
+                plan.cache_key,
+            );
             return;
         };
         if !from_cache && let Ok(fit) = fit_measured(&samples) {
@@ -341,6 +350,7 @@ impl Cache {
 
 impl Drop for Cache {
     fn drop(&mut self) {
+        SUPPRESS_ANE_CHANNEL_CALIBRATION.store(false, Ordering::Release);
         crate::ane_ffn::calibration::clear_staged_channel_calibration();
     }
 }

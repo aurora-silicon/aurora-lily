@@ -738,8 +738,14 @@ fn cache_key_invalidates_on_shape_quant_device_and_driver_changes() {
     add("ane_drm_minor", |k| k.ane_drm_minor = 4);
     add("ane_chip_family", |k| k.ane_chip_family = DRM_ANE_CHIP_H17);
     add("ane_cap_flags", |k| k.ane_cap_flags = 0x7);
-    add("env_tuning", |k| {
+    add("env_tuning_qg_m8_f16", |k| {
         k.env_tuning = vec![("LILY_QG_M8_F16".to_owned(), "1".to_owned())]
+    });
+    add("env_tuning_m8_pingpong", |k| {
+        k.env_tuning = vec![("LILY_M8_PINGPONG".to_owned(), "0".to_owned())]
+    });
+    add("env_tuning_bf16_gemm", |k| {
+        k.env_tuning = vec![("LILY_BF16_GEMM".to_owned(), "1".to_owned())]
     });
 
     for (label, k) in variants {
@@ -829,19 +835,31 @@ fn probe_unit_pair_and_channel_alignment_bounds() {
     assert_eq!(probe_unit_pair(24), Some((10, 19)));
     assert_eq!(probe_unit_pair(34), Some((14, 27)));
 
-    // Staged handoff consumes only matching key and clears on mismatch.
+    // Staged handoff consumes only matching key, tracks attempted keys to avoid
+    // redundant re-probing, and clears on mismatch.
     let key_a = sample_key();
     let mut key_b = sample_key();
     key_b.ff = 12288;
     let samples =
         synthetic_samples(18, 6.0, |s| 6.0 - 5.7 * s, |s| 0.2 + 1.1 * s, 0.20);
     stage_channel_calibration(samples.clone());
-    assert!(take_staged_channel_calibration(&key_b).is_none());
+    assert_eq!(take_staged_channel_calibration(&key_b), StagedChannelCalibration::None);
     // Mismatch also cleared the slot so a later lookup returns None.
-    assert!(take_staged_channel_calibration(&key_a).is_none());
+    assert_eq!(take_staged_channel_calibration(&key_a), StagedChannelCalibration::None);
     stage_channel_calibration(samples.clone());
-    assert_eq!(take_staged_channel_calibration(&key_a), Some(samples));
-    assert!(take_staged_channel_calibration(&key_a).is_none());
+    assert_eq!(
+        take_staged_channel_calibration(&key_a),
+        StagedChannelCalibration::Ready(Box::new(samples))
+    );
+    assert_eq!(take_staged_channel_calibration(&key_a), StagedChannelCalibration::None);
+    mark_channel_calibration_attempted(key_a.clone());
+    assert_eq!(
+        take_staged_channel_calibration(&key_a),
+        StagedChannelCalibration::AlreadyAttempted
+    );
+    assert_eq!(take_staged_channel_calibration(&key_a), StagedChannelCalibration::None);
+    mark_channel_calibration_attempted(key_a.clone());
+    assert_eq!(take_staged_channel_calibration(&key_b), StagedChannelCalibration::None);
 }
 
 #[test]
@@ -888,7 +906,7 @@ fn refinement_catches_ane_tiling_cliff_and_breaks_ties_toward_smaller_share() {
         },
     ];
     let refined = fit_measured(&samples).unwrap();
-    assert_eq!(refined.verified_units, Some(15));
+    assert_eq!(refined.verified, VerifiedSplit::Split { units: 15, split_ms: 5.95 });
     assert_eq!(
         choose_measured_channels(
             9216,
@@ -916,13 +934,13 @@ fn refinement_catches_ane_tiling_cliff_and_breaks_ties_toward_smaller_share() {
     samples.refine[0].split_ns = ms_samples(5.90);
     samples.refine[1].split_ns = ms_samples(5.95);
     let tied = fit_measured(&samples).unwrap();
-    assert_eq!(tied.verified_units, Some(15));
+    assert_eq!(tied.verified, VerifiedSplit::Split { units: 15, split_ms: 5.95 });
 
     // Case 3: When 16/18 is decisively faster (> CHUNK_NOISE) than 15/18, pick 16.
     samples.refine[0].split_ns = ms_samples(5.40);
     samples.refine[1].split_ns = ms_samples(6.10);
     let faster16 = fit_measured(&samples).unwrap();
-    assert_eq!(faster16.verified_units, Some(16));
+    assert_eq!(faster16.verified, VerifiedSplit::Split { units: 16, split_ms: 5.40 });
     assert_eq!(
         choose_measured_channels(
             9216,
@@ -983,7 +1001,10 @@ fn refinement_catches_ane_tiling_cliff_and_breaks_ties_toward_smaller_share() {
     });
     assert_eq!(next_bracket_unit(&unbracketed), None);
     let bracketed_fit = fit_measured(&unbracketed).unwrap();
-    assert_eq!(bracketed_fit.verified_units, Some(15));
+    assert_eq!(
+        bracketed_fit.verified,
+        VerifiedSplit::Split { units: 15, split_ms: 5.85 }
+    );
     assert_eq!(
         choose_measured_channels(
             9216,
@@ -994,4 +1015,97 @@ fn refinement_catches_ane_tiling_cliff_and_breaks_ties_toward_smaller_share() {
         ),
         (15 * 512, 3 * 512)
     );
+}
+
+#[test]
+fn verified_no_split_beats_gpu_refutes_linear_model_and_point_validation_works() {
+    // Two-point linear model predicts a winning split near 12/18 (~8.2 ms < 9.5 ms),
+    // but direct refinement shows actual splits are all >= 9.8 ms (> 0.95 * 10.0 ms).
+    // `NoSplitBeatsGpu` must NOT fall back to the refuted linear model!
+    let mut refuted = ChannelCalibrationSamples {
+        version: CHANNEL_CALIBRATION_VERSION,
+        key: sample_key(),
+        units: 18,
+        gpu_alone_ns: ms_samples(10.0),
+        low: ChannelPointSamples {
+            ane_units: 7,
+            gpu_ns: ms_samples(6.8),
+            ane_ns: ms_samples(5.2),
+            split_ns: ms_samples(9.9),
+        },
+        high: ChannelPointSamples {
+            ane_units: 14,
+            gpu_ns: ms_samples(2.5),
+            ane_ns: ms_samples(9.8),
+            split_ns: ms_samples(9.9),
+        },
+        refine: vec![ChannelPointSamples {
+            ane_units: 11,
+            gpu_ns: ms_samples(4.4),
+            ane_ns: ms_samples(10.5),
+            split_ns: ms_samples(10.5),
+        }],
+    };
+    let fit_gpu = fit_measured(&refuted).unwrap();
+    assert_eq!(fit_gpu.verified, VerifiedSplit::NoSplitBeatsGpu);
+    // Neither any split nor full ANE beats GPU-alone (10.0 ms) -> GPU-only (0, ff).
+    assert_eq!(
+        choose_measured_channels(
+            9216,
+            SplitPolicy::Auto,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&fit_gpu),
+        ),
+        (0, 9216)
+    );
+
+    // When direct refinement shows splits lose due to contention, yet full ANE
+    // (A(1.0) <= 0.95 * gpu_alone and >= max_measured_ane_ms) beats GPU-alone,
+    // `NoSplitBeatsGpu` selects full ANE (ff, 0).
+    refuted.low.ane_ns = ms_samples(3.0);
+    refuted.high.ane_ns = ms_samples(5.5);
+    refuted.refine = vec![ChannelPointSamples {
+        ane_units: 15,
+        gpu_ns: ms_samples(2.0),
+        ane_ns: ms_samples(6.0),
+        split_ns: ms_samples(9.8),
+    }];
+    let fit_full = fit_measured(&refuted).unwrap();
+    assert_eq!(fit_full.verified, VerifiedSplit::NoSplitBeatsGpu);
+    assert_eq!(
+        choose_measured_channels(
+            9216,
+            SplitPolicy::Auto,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&fit_full),
+        ),
+        (9216, 0)
+    );
+
+    // `validate_channel_point` rejects noisy / out-of-range optional refinement
+    // points so probe_point can drop a noisy optional point without invalidating
+    // the valid two-point fit, while `fit_measured` still rejects corrupt disk data.
+    let noisy_pt = ChannelPointSamples {
+        ane_units: 15,
+        gpu_ns: ms_samples(5.0),
+        ane_ns: ms_samples(5.0),
+        split_ns: [1_000_000, 2_000_000, 5_000_000, 9_000_000, 10_000_000],
+    };
+    assert!(validate_channel_point(&noisy_pt, 18).is_err());
+    let oob_pt = ChannelPointSamples {
+        ane_units: 18,
+        gpu_ns: ms_samples(5.0),
+        ane_ns: ms_samples(5.0),
+        split_ns: ms_samples(5.0),
+    };
+    assert!(validate_channel_point(&oob_pt, 18).is_err());
+    let mut corrupt = refuted.clone();
+    corrupt.refine = vec![noisy_pt];
+    assert!(fit_measured(&corrupt).is_err());
+    // Dropping the noisy optional point preserves the valid two-point fit.
+    corrupt.refine.clear();
+    let fallback_fit = fit_measured(&corrupt).unwrap();
+    assert_eq!(fallback_fit.verified, VerifiedSplit::Unverified);
 }

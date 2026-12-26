@@ -654,6 +654,18 @@ pub struct ChannelCalibrationSamples {
     pub refine: Vec<ChannelPointSamples>,
 }
 
+/// Outcome of direct hardware verification (`refine` points) in [`MeasuredFit`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VerifiedSplit {
+    /// No refinement points were probed; defer to the two-point analytical model.
+    Unverified,
+    /// A directly measured split beat GPU-alone by at least [`MINIMUM_GAIN`].
+    Split { units: u32, split_ms: f64 },
+    /// Refinement points were measured, but no measured split beat GPU-alone by
+    /// at least [`MINIMUM_GAIN`].
+    NoSplitBeatsGpu,
+}
+
 /// Validated two-point fit ready to feed into [`choose_measured_channels`] or
 /// [`split_channels_for_share`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -668,11 +680,10 @@ pub struct MeasuredFit {
     pub high_ane_ms: f64,
     pub low_split_ms: f64,
     pub high_split_ms: f64,
-    /// Directly verified winning unit count when `refine` points were measured
-    /// (catches non-linear ANE HWX tiling cliffs past the two-point fit).
-    pub verified_units: Option<u32>,
-    /// Directly measured concurrent split latency (ms) at `verified_units`.
-    pub verified_split_ms: Option<f64>,
+    /// Tri-state result of direct hardware verification when `refine` points
+    /// were measured (catches non-linear ANE HWX tiling cliffs past the
+    /// two-point fit and prevents falling back to a refuted linear prediction).
+    pub verified: VerifiedSplit,
     /// Maximum isolated ANE latency (ms) observed across all probed points.
     pub max_measured_ane_ms: f64,
 }
@@ -755,7 +766,7 @@ pub fn next_bracket_unit(samples: &ChannelCalibrationSamples) -> Option<u32> {
     let &(u_best, s_best) = measured.iter().min_by(|a, b| a.1.total_cmp(&b.1))?;
     let split_at = |u: u32| measured.iter().find(|&&(k, _)| k == u).map(|&(_, s)| s);
     let prev = (u_best > 1).then_some(u_best - 1);
-    let next = (u_best + 1 < samples.units).then_some(u_best + 1);
+    let next = u_best.checked_add(1).filter(|&n| n < samples.units);
     if let Some(p) = prev
         && split_at(p).is_none()
         && next.and_then(split_at).is_some_and(|sn| sn >= s_best)
@@ -797,24 +808,33 @@ pub fn choose_measured_channels(
     if unit == 0 || !ff.is_multiple_of(unit) || ff < 2 * unit {
         return (ff, 0);
     }
-    if let (Some(u), Some(split_ms)) = (fit.verified_units, fit.verified_split_ms) {
-        let i_ane = (u as usize) * unit;
-        if i_ane > 0 && i_ane < ff {
-            // Never let a linearly extrapolated full-ANE estimate undercut a
-            // higher measured ANE runtime (e.g. an ANE tiling cliff).
-            let full_ane_ms = fit.model.ane.eval(1.0).max(fit.max_measured_ane_ms);
-            let full_ane_beats_gpu = full_ane_ms > 0.0
-                && full_ane_ms.is_finite()
-                && fit.gpu_alone_ms.is_finite()
-                && full_ane_ms <= (1.0 - MINIMUM_GAIN) * fit.gpu_alone_ms;
-            if full_ane_beats_gpu
-                && split_ms.is_finite()
-                && full_ane_ms < split_ms * (1.0 - CHUNK_NOISE)
-            {
-                return (ff, 0);
+    // Never let a linearly extrapolated full-ANE estimate undercut a higher
+    // measured ANE runtime (e.g. an ANE tiling cliff).
+    let full_ane_ms = fit.model.ane.eval(1.0).max(fit.max_measured_ane_ms);
+    let full_ane_beats_gpu = full_ane_ms > 0.0
+        && full_ane_ms.is_finite()
+        && fit.gpu_alone_ms.is_finite()
+        && full_ane_ms <= (1.0 - MINIMUM_GAIN) * fit.gpu_alone_ms;
+    match fit.verified {
+        VerifiedSplit::Split { units: u, split_ms } => {
+            let i_ane = (u as usize) * unit;
+            if i_ane > 0 && i_ane < ff {
+                if full_ane_beats_gpu
+                    && split_ms.is_finite()
+                    && full_ane_ms < split_ms * (1.0 - CHUNK_NOISE)
+                {
+                    return (ff, 0);
+                }
+                return (i_ane, ff - i_ane);
             }
-            return (i_ane, ff - i_ane);
         }
+        VerifiedSplit::NoSplitBeatsGpu => {
+            // Direct refinement refuted splitting; choose full ANE iff it beats
+            // GPU-alone by MINIMUM_GAIN, otherwise GPU-only (never fall back to
+            // the refuted unrefined linear model).
+            return if full_ane_beats_gpu { (ff, 0) } else { (0, ff) };
+        }
+        VerifiedSplit::Unverified => {}
     }
     split_channels_for_share(
         ff,
@@ -824,6 +844,29 @@ pub fn choose_measured_channels(
         Some(&fit.model),
         Some(fit.gpu_alone_ms),
     )
+}
+
+/// Validates one probed point's unit bounds, trimmed sample spreads, and
+/// concurrent-split lower bound, returning `(gpu_ms, ane_ms, split_ms)`.
+pub fn validate_channel_point(
+    pt: &ChannelPointSamples,
+    units: u32,
+) -> Result<(f64, f64, f64)> {
+    ensure!(
+        pt.ane_units >= 1 && pt.ane_units < units,
+        "invalid refinement unit {} for units={units}",
+        pt.ane_units
+    );
+    let gpu_ms = sample_median_ms(&pt.gpu_ns)?;
+    let ane_ms = sample_median_ms(&pt.ane_ns)?;
+    let split_ms = sample_median_ms(&pt.split_ns)?;
+    let min_split = gpu_ms.max(ane_ms) * (1.0 - MAX_SAMPLE_SPREAD);
+    ensure!(
+        split_ms >= min_split,
+        "refinement split at {} faster than lower bound ({split_ms:.3}ms vs {min_split:.3}ms)",
+        pt.ane_units
+    );
+    Ok((gpu_ms, ane_ms, split_ms))
 }
 
 /// Validates a raw nanosecond sample array and returns its median in
@@ -952,29 +995,15 @@ pub fn fit_measured(samples: &ChannelCalibrationSamples) -> Result<MeasuredFit> 
     let model = Model { gpu, ane, halves: Line::default(), u, mixer: 0.0 };
 
     let mut max_measured_ane_ms = low_ane_ms.max(high_ane_ms);
-    let mut verified_units = None;
-    let mut verified_split_ms = None;
+    let mut verified = VerifiedSplit::Unverified;
     if !samples.refine.is_empty() {
         let mut measured = vec![
             (samples.low.ane_units, low_split_ms),
             (samples.high.ane_units, high_split_ms),
         ];
         for pt in &samples.refine {
-            ensure!(
-                pt.ane_units >= 1 && pt.ane_units < samples.units,
-                "invalid refinement unit {} for units={}",
-                pt.ane_units,
-                samples.units
-            );
-            let pt_gpu = sample_median_ms(&pt.gpu_ns)?;
-            let pt_ane = sample_median_ms(&pt.ane_ns)?;
-            let pt_split = sample_median_ms(&pt.split_ns)?;
-            let min_split = pt_gpu.max(pt_ane) * (1.0 - MAX_SAMPLE_SPREAD);
-            ensure!(
-                pt_split >= min_split,
-                "refinement split at {} faster than lower bound ({pt_split:.3}ms vs {min_split:.3}ms)",
-                pt.ane_units
-            );
+            let (_pt_gpu, pt_ane, pt_split) =
+                validate_channel_point(pt, samples.units)?;
             max_measured_ane_ms = max_measured_ane_ms.max(pt_ane);
             measured.push((pt.ane_units, pt_split));
         }
@@ -983,12 +1012,16 @@ pub fn fit_measured(samples: &ChannelCalibrationSamples) -> Result<MeasuredFit> 
             // Within CHUNK_NOISE of the fastest directly-measured split, pick
             // the smallest ANE share (faster on partial chunks, less ANE RAM).
             let limit = best_split * (1.0 + CHUNK_NOISE);
-            if let Some(&(u_win, s_win)) =
-                measured.iter().filter(|&&(_, s)| s <= limit).min_by_key(|&&(u, _)| u)
+            verified = match measured
+                .iter()
+                .filter(|&&(_, s)| s <= limit)
+                .min_by_key(|&&(u, _)| u)
             {
-                verified_units = Some(u_win);
-                verified_split_ms = Some(s_win);
-            }
+                Some(&(units, split_ms)) => VerifiedSplit::Split { units, split_ms },
+                None => VerifiedSplit::NoSplitBeatsGpu,
+            };
+        } else {
+            verified = VerifiedSplit::NoSplitBeatsGpu;
         }
     }
 
@@ -1003,38 +1036,72 @@ pub fn fit_measured(samples: &ChannelCalibrationSamples) -> Result<MeasuredFit> 
         high_ane_ms,
         low_split_ms,
         high_split_ms,
-        verified_units,
-        verified_split_ms,
+        verified,
         max_measured_ane_ms,
     })
 }
 
-static STAGED_CHANNEL_CALIBRATION: Mutex<Option<ChannelCalibrationSamples>> =
-    Mutex::new(None);
+enum StagedSlot {
+    Ready(Box<ChannelCalibrationSamples>),
+    Attempted(Box<AneChannelCacheKey>),
+}
+
+/// Result of consuming the process-scoped channel calibration handoff.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum StagedChannelCalibration {
+    /// Validated samples loaded from disk cache or freshly probed for this key.
+    Ready(Box<ChannelCalibrationSamples>),
+    /// `engine::tune::Cache` already attempted calibration for this exact key
+    /// (probe failed or was inconclusive); callers must not re-probe again.
+    AlreadyAttempted,
+    /// No calibration state was staged for this key.
+    None,
+}
+
+static STAGED_CHANNEL_CALIBRATION: Mutex<Option<StagedSlot>> = Mutex::new(None);
 
 /// Stages validated raw channel-calibration samples produced by
 /// `engine::tune::Cache` (either from disk cache or a fresh probe) for
 /// immediate consumption by [`crate::ane_ffn::AneDenseFfn::maybe_load`].
 pub(crate) fn stage_channel_calibration(samples: ChannelCalibrationSamples) {
     if let Ok(mut slot) = STAGED_CHANNEL_CALIBRATION.lock() {
-        *slot = Some(samples);
+        *slot = Some(StagedSlot::Ready(Box::new(samples)));
     }
 }
 
-/// Clears any staged channel-calibration samples.
+/// Records that `engine::tune::Cache` already attempted calibration for `key`
+/// without producing usable samples, so `AneDenseFfn::maybe_load` does not
+/// immediately run a redundant second probe under `LILY_ANE_GPU_SPLIT=calibrate`.
+pub(crate) fn mark_channel_calibration_attempted(key: AneChannelCacheKey) {
+    if let Ok(mut slot) = STAGED_CHANNEL_CALIBRATION.lock() {
+        *slot = Some(StagedSlot::Attempted(Box::new(key)));
+    }
+}
+
+/// Clears any staged channel-calibration state.
 pub(crate) fn clear_staged_channel_calibration() {
     if let Ok(mut slot) = STAGED_CHANNEL_CALIBRATION.lock() {
         *slot = None;
     }
 }
 
-/// Consumes staged channel-calibration samples iff they match `expected_key`,
-/// always clearing the staged slot so stale samples never leak into later loads.
+/// Consumes staged channel-calibration state iff it matches `expected_key`,
+/// always clearing the staged slot so stale state never leaks into later loads.
 pub(crate) fn take_staged_channel_calibration(
     expected_key: &AneChannelCacheKey,
-) -> Option<ChannelCalibrationSamples> {
-    let staged = STAGED_CHANNEL_CALIBRATION.lock().ok()?.take()?;
-    (staged.key == *expected_key).then_some(staged)
+) -> StagedChannelCalibration {
+    let Ok(mut guard) = STAGED_CHANNEL_CALIBRATION.lock() else {
+        return StagedChannelCalibration::None;
+    };
+    match guard.take() {
+        Some(StagedSlot::Ready(staged)) if staged.key == *expected_key => {
+            StagedChannelCalibration::Ready(staged)
+        }
+        Some(StagedSlot::Attempted(key)) if *key == *expected_key => {
+            StagedChannelCalibration::AlreadyAttempted
+        }
+        _ => StagedChannelCalibration::None,
+    }
 }
 
 /// GPU-alone FFN layer timing at one row count.
