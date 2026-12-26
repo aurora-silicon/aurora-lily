@@ -2465,11 +2465,17 @@ pub fn gemm_quant_i8_sets_prequantized(
         );
         crate::kernels::ensure_disjoint(scratch, c, "affine i8 scratch/output")?;
         crate::kernels::ensure_disjoint_quant(w, c, "affine i8 weight/output")?;
-        let kernel = match (w.bits, use_g64) {
-            (8, true) => "gemm_q8_nt_nax_i8_g64_m128",
-            (8, false) => "gemm_q8_nt_nax_i8_m128",
-            (_, true) => "gemm_q4_nt_nax_i8_g64_m128",
-            (_, false) => "gemm_q4_nt_nax_i8_m128",
+        let full_tile = w.bits == 8
+            && use_g64
+            && m.is_multiple_of(128)
+            && n.is_multiple_of(64)
+            && c.binding().1.is_multiple_of(4);
+        let kernel = match (w.bits, use_g64, full_tile) {
+            (8, true, true) => "gemm_q8_nt_nax_i8_g64_m128_full",
+            (8, true, false) => "gemm_q8_nt_nax_i8_g64_m128",
+            (8, false, _) => "gemm_q8_nt_nax_i8_m128",
+            (_, true, _) => "gemm_q4_nt_nax_i8_g64_m128",
+            (_, false, _) => "gemm_q4_nt_nax_i8_m128",
         };
         let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
         pass.dispatch_at(
@@ -2491,6 +2497,43 @@ pub fn gemm_quant_i8_sets_prequantized(
         )?;
     }
     Ok(())
+}
+
+/// Test-only helper to dispatch a specific Q8 g64 dense kernel variant by name
+/// against prequantized activations in `scratch`.
+#[cfg(all(target_os = "linux", test))]
+#[allow(clippy::too_many_arguments)]
+fn gemm_q8_g64_prequantized_named(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    scratch: &Tensor,
+    m: usize,
+    k: usize,
+    w: &QuantWeights,
+    c: &Tensor,
+    kernel: &'static str,
+) -> Result<()> {
+    let (n, wk) = check_quant(w)?;
+    ensure!(wk == k, "weight K {wk} != {k}");
+    let (aq_b, sx_b, qs_b) = i8_b_qs_g64_bindings(scratch, m, k)?;
+    let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &pipe,
+        &[
+            aq_b,
+            sx_b,
+            qs_b,
+            w.codes.binding(),
+            w.scales.binding(),
+            w.biases.binding(),
+            c.binding(),
+        ],
+        &[&u32_bytes(m), &u32_bytes(n), &u32_bytes(k), &u32_bytes(w.group_size)],
+        Grid::Threadgroups {
+            groups: (n.div_ceil(64), m.div_ceil(128), 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
 }
 
 /// Direct 2x INT8 NAX dense affine Q4/Q8 prefill GEMM across one or more

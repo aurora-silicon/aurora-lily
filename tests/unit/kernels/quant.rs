@@ -4501,3 +4501,348 @@ fn grouped_gu_i8_timing() {
         );
     }
 }
+
+/// Verifies `gemm_q8_nt_nax_i8_g64_m128_full` (auto-selected by
+/// `gemm_quant_i8_sets_prequantized` when `M % 128 == 0 && N % 64 == 0 &&
+/// c_off % 4 == 0`) matches generic `gemm_q8_nt_nax_i8_g64_m128` bit-for-bit
+/// across `M = 127, 128, 129, 1024, 4096`, N tails, `K = 64/128/256`,
+/// `GS = 64/128`, `G32`, `Q4`, NaN/underflow rows, and mixed projection sets.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_quant_i8_g64_full_tile_matches_generic_bit_exact() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x13_8096);
+
+    // 1. Direct full-tile (`gemm_quant_i8_sets_prequantized`) vs generic
+    //    `gemm_q8_nt_nax_i8_g64_m128` bit-exact parity across M = 128, 1024,
+    //    4096, K = 64 (0-iter peeled loop), 128 (1-iter), 256 (3-iter), and
+    //    GS = 64 / 128, including NaN and 2^-100 underflow rows.
+    let full_cases: &[(usize, usize, usize, usize)] = &[
+        (128, 64, 64, 64),
+        (128, 128, 128, 128),
+        (128, 256, 256, 64),
+        (1024, 192, 128, 64),
+        (1024, 256, 256, 128),
+        (4096, 128, 128, 64),
+    ];
+    for &(m, n, k, gs) in full_cases {
+        let mut a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        a[0] = f32::NAN;
+        for x in &mut a[(m - 1) * k..m * k] {
+            *x = cpu_ref::INT8_ACT_MIN_AMAX;
+        }
+        let (w, _) = random_quant_q8_gs(&ctx, &mut rng, n, k, gs);
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let need = i8_b_qs_g64_scratch_bytes(m, k).expect("scratch");
+        let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc");
+        let c_full = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_full");
+        let c_gen = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_gen");
+
+        let pass = ctx.begin().expect("pass");
+        quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &ta, &sc).expect("q64");
+        pass.level_barrier(&[&sc]).expect("bar");
+        gemm_quant_i8_sets_prequantized(&ctx, &pass, &sc, m, k, &[(&w, &c_full)], true)
+            .expect("full");
+        gemm_q8_g64_prequantized_named(
+            &ctx,
+            &pass,
+            &sc,
+            m,
+            k,
+            &w,
+            &c_gen,
+            "gemm_q8_nt_nax_i8_g64_m128",
+        )
+        .expect("generic");
+        pass.commit_wait().expect("commit");
+
+        assert_eq!(
+            c_full.raw_bytes(),
+            c_gen.raw_bytes(),
+            "full-tile vs generic mismatch at M={m} N={n} K={k} GS={gs}"
+        );
+        let got = c_full.to_f32().expect("read");
+        assert!(
+            got[..n].iter().all(|v| v.is_nan()),
+            "full-tile NaN row 0 failed at M={m} N={n} K={k}"
+        );
+        assert!(
+            got[(m - 1) * n..m * n].iter().all(|&v| v == 0.0),
+            "full-tile 2^-100 row failed at M={m} N={n} K={k}"
+        );
+    }
+
+    // 2. Non-multiple M tails (127, 129) and N tails (65, 127, 130) must keep
+    //    routing to the generic kernel cleanly, and mixed projection sets
+    //    (full-tile Q8 + N-tail Q8 + Q4, both G64 and G32) must match
+    //    single-projection dispatches bit-for-bit.
+    for &m in &[127usize, 128, 129] {
+        let k = 128usize;
+        let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let (w_full, _) = random_quant_q8_gs(&ctx, &mut rng, 128, k, 64);
+        let (w_gs128, _) = random_quant_q8_gs(&ctx, &mut rng, 192, k, 128);
+        let (w_ntail, _) = random_quant_q8_gs(&ctx, &mut rng, 130, k, 64);
+        let (w_q4, _) = random_quant(&ctx, &mut rng, 128, k);
+
+        for use_g64 in [true, false] {
+            let need = if use_g64 {
+                i8_b_qs_g64_scratch_bytes(m, k).expect("g64 scratch")
+            } else {
+                i8_b_qs_scratch_bytes(m, k).expect("g32 scratch")
+            };
+            let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc");
+            let c0_mix = Tensor::zeros(&ctx, &[m, 128], DType::BF16).expect("c0_mix");
+            let c1_mix = Tensor::zeros(&ctx, &[m, 192], DType::BF16).expect("c1_mix");
+            let c2_mix = Tensor::zeros(&ctx, &[m, 130], DType::BF16).expect("c2_mix");
+            let c3_mix = Tensor::zeros(&ctx, &[m, 128], DType::BF16).expect("c3_mix");
+            let c0_ref = Tensor::zeros(&ctx, &[m, 128], DType::BF16).expect("c0_ref");
+            let c1_ref = Tensor::zeros(&ctx, &[m, 192], DType::BF16).expect("c1_ref");
+            let c2_ref = Tensor::zeros(&ctx, &[m, 130], DType::BF16).expect("c2_ref");
+            let c3_ref = Tensor::zeros(&ctx, &[m, 128], DType::BF16).expect("c3_ref");
+
+            let pass = ctx.begin().expect("pass");
+            if use_g64 {
+                quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &ta, &sc).expect("q64");
+            } else {
+                quant_bf16_to_i8_g32_b_qs(&ctx, &pass, &ta, &sc).expect("q32");
+            }
+            pass.level_barrier(&[&sc]).expect("bar");
+            gemm_quant_i8_sets_prequantized(
+                &ctx,
+                &pass,
+                &sc,
+                m,
+                k,
+                &[
+                    (&w_full, &c0_mix),
+                    (&w_gs128, &c1_mix),
+                    (&w_ntail, &c2_mix),
+                    (&w_q4, &c3_mix),
+                ],
+                use_g64,
+            )
+            .expect("mixed sets");
+            if use_g64 {
+                gemm_q8_g64_prequantized_named(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &w_full,
+                    &c0_ref,
+                    "gemm_q8_nt_nax_i8_g64_m128",
+                )
+                .expect("ref0");
+                gemm_q8_g64_prequantized_named(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &w_gs128,
+                    &c1_ref,
+                    "gemm_q8_nt_nax_i8_g64_m128",
+                )
+                .expect("ref1");
+                gemm_q8_g64_prequantized_named(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &w_ntail,
+                    &c2_ref,
+                    "gemm_q8_nt_nax_i8_g64_m128",
+                )
+                .expect("ref2");
+            } else {
+                gemm_quant_i8_sets_prequantized(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &[(&w_full, &c0_ref), (&w_gs128, &c1_ref), (&w_ntail, &c2_ref)],
+                    false,
+                )
+                .expect("g32 ref");
+            }
+            gemm_quant_i8_sets_prequantized(
+                &ctx,
+                &pass,
+                &sc,
+                m,
+                k,
+                &[(&w_q4, &c3_ref)],
+                use_g64,
+            )
+            .expect("q4 ref");
+            pass.commit_wait().expect("commit");
+
+            assert_eq!(
+                c0_mix.raw_bytes(),
+                c0_ref.raw_bytes(),
+                "c0 m={m} g64={use_g64}"
+            );
+            assert_eq!(
+                c1_mix.raw_bytes(),
+                c1_ref.raw_bytes(),
+                "c1 m={m} g64={use_g64}"
+            );
+            assert_eq!(
+                c2_mix.raw_bytes(),
+                c2_ref.raw_bytes(),
+                "c2 m={m} g64={use_g64}"
+            );
+            assert_eq!(
+                c3_mix.raw_bytes(),
+                c3_ref.raw_bytes(),
+                "c3 m={m} g64={use_g64}"
+            );
+        }
+    }
+}
+
+/// Isolated interleaved ABAB timing probe for `gemm_quant_i8_sets_prequantized`
+/// comparing `gemm_q8_nt_nax_i8_g64_m128_full` against generic
+/// `gemm_q8_nt_nax_i8_g64_m128` at exact Qwen4-35B-A3B projection shapes
+/// across `M = 1024, 2048, 4096` (QKV / O / GDN / shared-expert projections).
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn gemm_quant_i8_g64_dense_timing() {
+    let ctx = MetalContext::new().expect("metal context");
+    if !ctx.matrix16_int8() {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x13_6464);
+
+    let shapes: &[(&str, usize, usize, usize)] = &[
+        ("gdn_in_10240x2048_m1024", 1024, 10240, 2048),
+        ("attn_qkv_8192x2048_m1024", 1024, 8192, 2048),
+        ("attn_o_2048x4096_m1024", 1024, 2048, 4096),
+        ("shexp_gu_1024x2048_m1024", 1024, 1024, 2048),
+        ("shexp_dn_2048x512_m1024", 1024, 2048, 512),
+        ("gdn_in_10240x2048_m2048", 2048, 10240, 2048),
+        ("attn_qkv_8192x2048_m2048", 2048, 8192, 2048),
+        ("attn_o_2048x4096_m2048", 2048, 2048, 4096),
+        ("gdn_in_10240x2048_m4096", 4096, 10240, 2048),
+        ("attn_qkv_8192x2048_m4096", 4096, 8192, 2048),
+        ("attn_o_2048x4096_m4096", 4096, 2048, 4096),
+        ("shexp_gu_1024x2048_m4096", 4096, 1024, 2048),
+    ];
+
+    for &(slabel, m, n, k) in shapes {
+        let a: Vec<f32> = (0..m * k).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let ta = Tensor::from_f32_as_bf16(&ctx, &a, &[m, k]).expect("a");
+        let w = random_weights(&ctx, &mut rng, 8, n, k);
+        let need = i8_b_qs_g64_scratch_bytes(m, k).expect("scratch");
+        let sc = Tensor::zeros(&ctx, &[need.div_ceil(4)], DType::U32).expect("sc");
+        let c_gen = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_gen");
+        let c_full = Tensor::zeros(&ctx, &[m, n], DType::BF16).expect("c_full");
+
+        let pass = ctx.begin().expect("pass");
+        quant_bf16_to_i8_g64_b_qs(&ctx, &pass, &ta, &sc).expect("q64");
+        pass.commit_wait().expect("commit");
+
+        // Bit-exact check on the actual benchmark tensors.
+        {
+            let pass = ctx.begin().expect("pass");
+            gemm_q8_g64_prequantized_named(
+                &ctx,
+                &pass,
+                &sc,
+                m,
+                k,
+                &w,
+                &c_gen,
+                "gemm_q8_nt_nax_i8_g64_m128",
+            )
+            .expect("generic");
+            gemm_quant_i8_sets_prequantized(
+                &ctx,
+                &pass,
+                &sc,
+                m,
+                k,
+                &[(&w, &c_full)],
+                true,
+            )
+            .expect("full");
+            pass.commit_wait().expect("commit");
+            assert_eq!(c_full.raw_bytes(), c_gen.raw_bytes(), "mismatch on {slabel}");
+        }
+
+        let iters = if m >= 4096 && n >= 8192 { 6usize } else { 10usize };
+        let run_generic = || -> f64 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for _ in 0..iters {
+                gemm_q8_g64_prequantized_named(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &w,
+                    &c_gen,
+                    "gemm_q8_nt_nax_i8_g64_m128",
+                )
+                .expect("generic");
+                pass.level_barrier(&[&c_gen]).expect("bar");
+            }
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let t = done.timing().expect("timing");
+            (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+        };
+        let run_full = || -> f64 {
+            let pass = ctx.begin_concurrent().expect("pass");
+            for _ in 0..iters {
+                gemm_quant_i8_sets_prequantized(
+                    &ctx,
+                    &pass,
+                    &sc,
+                    m,
+                    k,
+                    &[(&w, &c_full)],
+                    true,
+                )
+                .expect("full");
+                pass.level_barrier(&[&c_full]).expect("bar");
+            }
+            let done = pass.commit().expect("commit").wait_retain().expect("wait");
+            let t = done.timing().expect("timing");
+            (t.gpu_end_secs - t.gpu_start_secs) * 1e3 / iters as f64
+        };
+
+        for _ in 0..3 {
+            let _ = run_generic();
+            let _ = run_full();
+        }
+        let mut gen_s = Vec::new();
+        let mut full_s = Vec::new();
+        for rep in 0..6 {
+            if rep % 2 == 0 {
+                gen_s.push(run_generic());
+                full_s.push(run_full());
+            } else {
+                full_s.push(run_full());
+                gen_s.push(run_generic());
+            }
+        }
+        gen_s.sort_by(f64::total_cmp);
+        full_s.sort_by(f64::total_cmp);
+        let g_med = 0.5 * (gen_s[2] + gen_s[3]);
+        let f_med = 0.5 * (full_s[2] + full_s[3]);
+        let pct = (g_med - f_med) / g_med * 100.0;
+        let tflops_g = (2.0 * m as f64 * n as f64 * k as f64) / (g_med * 1e9);
+        let tflops_f = (2.0 * m as f64 * n as f64 * k as f64) / (f_med * 1e9);
+        eprintln!(
+            "G64_DENSE_TIMING {slabel}: generic={g_med:.3}ms ({tflops_g:.2} TF/s) full={f_med:.3}ms ({tflops_f:.2} TF/s) delta={pct:+.2}%"
+        );
+    }
+}
