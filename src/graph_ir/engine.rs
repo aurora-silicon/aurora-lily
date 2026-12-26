@@ -2211,6 +2211,101 @@ impl Prefill for GraphModel {
         }
     }
 
+    fn prefill_chunk_constraints(&self) -> Option<prefill::PrefillChunkConstraints> {
+        // Align non-tail slices to 64 tokens so durable prefix checkpoints
+        // (`PREFIX_BLOCK_TOKENS`), GDN chunked scans (`GDN_CHUNK`), and QSA
+        // block indexers stay on clean block boundaries. Large sparse MoE
+        // models (`Qwen4Exp` at `max_chunk >= 2048`) keep a 256-row floor to
+        // amortize full-model expert weight reads; other matrix-unit GDN
+        // models keep `GDN_CHUNK_MIN_ROWS` (128) so slices stay on the chunked
+        // scan instead of falling back to token-serial scan.
+        const ALIGNMENT: usize = 64;
+        let max_chunk = self.prefill_chunk;
+        let min_chunk = match &self.backend {
+            GraphBackend::Qwen4Exp(_) if max_chunk >= 2048 => 256,
+            GraphBackend::Qwen4Exp(_) if max_chunk >= 1024 => {
+                crate::kernels::gdn::GDN_CHUNK_MIN_ROWS
+            }
+            GraphBackend::Generic(graph)
+                if max_chunk >= 1024
+                    && graph
+                        .state_plans()
+                        .iter()
+                        .any(|p| matches!(p, LayerStatePlan::Gdn { .. })) =>
+            {
+                crate::kernels::gdn::GDN_CHUNK_MIN_ROWS
+            }
+            _ => ALIGNMENT,
+        };
+        Some(prefill::PrefillChunkConstraints::new(max_chunk, min_chunk, ALIGNMENT))
+    }
+
+    fn prefill_step_bounded(
+        &self,
+        ctx: &MetalContext,
+        state: &mut GraphState,
+        scratch: &mut GraphScratch,
+        tokens: &[u32],
+        vision: Option<&crate::engine::media::VisionInput<'_>>,
+        max_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        if tokens.is_empty() || stop() {
+            return Ok(0);
+        }
+        let mut limit = max_tokens.clamp(1, self.prefill_chunk).min(tokens.len());
+        if let GraphScratchInner::Generic(gsc) = &mut scratch.inner {
+            limit = limit.min(gsc.exec.get_mut().max_m().max(1));
+        }
+        let slice = &tokens[..limit];
+        match (&self.backend, &mut state.inner, &mut scratch.inner) {
+            (
+                GraphBackend::Qwen4Exp(exec),
+                GraphStateInner::Qwen4Exp(st),
+                GraphScratchInner::Qwen4Exp(sc),
+            ) => exec.prefill_until_vision(ctx, st, sc, slice, vision, stop),
+            _ => {
+                ensure!(vision.is_none(), "this model has no vision path");
+                self.prefill_inner(ctx, state, scratch, slice, None, stop)
+            }
+        }
+    }
+
+    fn prefill_step_media_bounded(
+        &self,
+        ctx: &MetalContext,
+        state: &mut GraphState,
+        scratch: &mut GraphScratch,
+        tokens: &[u32],
+        media: &[(crate::engine::media::MediaSpan, &[f32])],
+        max_tokens: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<usize> {
+        if tokens.is_empty() || stop() {
+            return Ok(0);
+        }
+        let bounded = max_tokens.clamp(1, self.prefill_chunk);
+        let limit = prefill::bound_media_slice(
+            state.pos(),
+            tokens.len(),
+            bounded,
+            media.iter().map(|(sp, _)| *sp),
+        );
+        if limit == 0 {
+            return Ok(0);
+        }
+        let first = std::cell::Cell::new(true);
+        let one_chunk = || stop() || !first.replace(false);
+        self.prefill_until_media(
+            ctx,
+            state,
+            scratch,
+            &tokens[..limit],
+            media,
+            &one_chunk,
+        )
+    }
+
     fn prefill_until_media(
         &self,
         ctx: &MetalContext,
