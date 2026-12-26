@@ -852,6 +852,9 @@ mod gpu_tests {
 
     #[test]
     fn batched_dflash2_repacked_q8_matches_single_request_b2_and_b4() -> Result<()> {
+        if !MetalContext::new()?.matrix_units() {
+            return Ok(());
+        }
         for is_causal in [true, false] {
             for lm_head_ty in [GgmlType::Bf16, GgmlType::Q8_0] {
                 let fx = SyntheticFixture::new_configured(
@@ -1103,14 +1106,24 @@ mod gpu_tests {
         let narrow_range = Some((low_rows, spec_from));
         let planted_mid_tok = 3000u32;
 
+        let repack_draft_q8 = MetalContext::new()?.matrix_units();
         for lm_head_ty in [GgmlType::Q8_0, GgmlType::Bf16] {
-            let fx =
-                SyntheticFixture::new_configured(true, true, vocab, true, lm_head_ty)?;
+            let fx = SyntheticFixture::new_configured(
+                true,
+                true,
+                vocab,
+                repack_draft_q8,
+                lm_head_ty,
+            )?;
             let params = SamplingParams::greedy();
             let h = fx.cfg.hidden_size;
 
             type SessionSpec = (usize, i64, u32, usize);
             let cases: &[(&[SessionSpec], &str)] = &[
+                (
+                    &[(7, 0, 12, 3), (45, -1, 33, 3), (280, 0, 55, 2), (570, 2, 88, 1)],
+                    "B=4 mixed odd (total_pred=9 single CMAT narrow)",
+                ),
                 (
                     &[(7, 0, 12, 3), (45, -1, 33, 3), (280, 0, 55, 3), (570, 2, 88, 3)],
                     "B=4x3 (total_pred=12 single CMAT narrow)",
@@ -1118,6 +1131,10 @@ mod gpu_tests {
                 (
                     &[(7, 0, 12, 3), (45, -1, 33, 2), (280, 0, 55, 3), (570, 2, 88, 2)],
                     "B=4 mixed (total_pred=10 single CMAT narrow)",
+                ),
+                (
+                    &[(8, 0, 15, 5), (50, 0, 44, 4), (275, -1, 66, 4), (555, 1, 91, 4)],
+                    "B=4 mixed odd tail (total_pred=17 chunked 16+1 narrow)",
                 ),
                 (
                     &[(8, 0, 15, 5), (50, 0, 44, 5), (275, -1, 66, 5), (555, 1, 91, 5)],
