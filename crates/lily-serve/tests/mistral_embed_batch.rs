@@ -34,15 +34,26 @@ enum CallRecord {
 struct MockBackend {
     calls: Mutex<Vec<CallRecord>>,
     delay: Duration,
+    fail_text: Option<String>,
+    drop_last_text: bool,
+    drop_last_image: bool,
+    on_first_text_call: Option<(mpsc::SyncSender<()>, Mutex<mpsc::Receiver<()>>)>,
 }
 
 impl MockBackend {
     fn new() -> Self {
-        Self { calls: Mutex::new(Vec::new()), delay: Duration::ZERO }
+        Self {
+            calls: Mutex::new(Vec::new()),
+            delay: Duration::ZERO,
+            fail_text: None,
+            drop_last_text: false,
+            drop_last_image: false,
+            on_first_text_call: None,
+        }
     }
 
     fn with_delay(delay: Duration) -> Self {
-        Self { calls: Mutex::new(Vec::new()), delay }
+        Self { delay, ..Self::new() }
     }
 
     fn calls(&self) -> Vec<CallRecord> {
@@ -110,6 +121,10 @@ impl EmbedBackend for MockBackend {
         VOCAB
     }
 
+    fn eos_token_id(&self) -> u32 {
+        EOS
+    }
+
     fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
         if text.starts_with("BAD_TEXT") {
             bail!("simulated tokenizer failure for {text:?}");
@@ -150,17 +165,35 @@ impl EmbedBackend for MockBackend {
         if !self.delay.is_zero() {
             std::thread::sleep(self.delay);
         }
-        self.calls.lock().expect("lock").push(CallRecord::Text {
-            seqs: seqs.iter().map(|s| s.to_vec()).collect(),
-            gpu_norm: normalize,
-        });
-        Ok(seqs
+        let call_idx = {
+            let mut calls = self.calls.lock().expect("lock");
+            let idx = calls.len();
+            calls.push(CallRecord::Text {
+                seqs: seqs.iter().map(|s| s.to_vec()).collect(),
+                gpu_norm: normalize,
+            });
+            idx
+        };
+        if call_idx == 0
+            && let Some((entered_tx, release_rx)) = &self.on_first_text_call
+        {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().expect("lock").recv();
+        }
+        if let Some(msg) = &self.fail_text {
+            bail!("{msg}");
+        }
+        let mut out: Vec<Vec<f32>> = seqs
             .iter()
             .map(|s| {
                 let raw = token_seq_raw_embedding(s);
                 if normalize { l2_norm(raw) } else { raw }
             })
-            .collect())
+            .collect();
+        if self.drop_last_text && !out.is_empty() {
+            out.pop();
+        }
+        Ok(out)
     }
 
     fn embed_images(
@@ -175,13 +208,17 @@ impl EmbedBackend for MockBackend {
             patch_counts: images.iter().map(PreprocessedImage::num_patches).collect(),
             gpu_norm: normalize,
         });
-        Ok(images
+        let mut out: Vec<Vec<f32>> = images
             .iter()
             .map(|img| {
                 let raw = image_raw_embedding(img);
                 if normalize { l2_norm(raw) } else { raw }
             })
-            .collect())
+            .collect();
+        if self.drop_last_image && !out.is_empty() {
+            out.pop();
+        }
+        Ok(out)
     }
 
     fn embed_videos(
@@ -680,12 +717,25 @@ fn per_job_preprocessing_error_isolation() {
         make_job(vec![PreparedItem::Text("BAD_TEXT boom".into())], true, DIM);
     let (j_bad_oov, r_bad_oov) =
         make_job(vec![PreparedItem::Tokens(vec![1, 999_999, EOS])], true, DIM);
+    let (j_bad_no_eos, r_bad_no_eos) =
+        make_job(vec![PreparedItem::NormalizedTokens(vec![1, 42, 43])], true, DIM);
     let (j_bad_img, r_bad_img) = make_job(
         vec![PreparedItem::Image(PreprocessedImage {
             patches_bf16: vec![],
             grid_h: 0,
             grid_w: 0,
             resized_hw: (0, 0),
+            row_width: 1,
+        })],
+        true,
+        DIM,
+    );
+    let (j_bad_img_buf, r_bad_img_buf) = make_job(
+        vec![PreparedItem::Image(PreprocessedImage {
+            patches_bf16: vec![1, 2], // 2 elements != 2*2*1 = 4
+            grid_h: 2,
+            grid_w: 2,
+            resized_hw: (28, 28),
             row_width: 1,
         })],
         true,
@@ -705,7 +755,17 @@ fn per_job_preprocessing_error_isolation() {
     let (j_ok2, r_ok2) =
         make_job(vec![PreparedItem::Text("good second".into())], true, DIM);
 
-    for job in [j_ok1, j_bad_tok, j_bad_oov, j_bad_img, j_bad_vid, j_bad_dim, j_ok2] {
+    for job in [
+        j_ok1,
+        j_bad_tok,
+        j_bad_oov,
+        j_bad_no_eos,
+        j_bad_img,
+        j_bad_img_buf,
+        j_bad_vid,
+        j_bad_dim,
+        j_ok2,
+    ] {
         tx.send(job).expect("send");
     }
     drop(tx);
@@ -727,7 +787,17 @@ fn per_job_preprocessing_error_isolation() {
     assert!(r_ok2.recv().expect("ok2").is_ok());
     assert!(r_bad_tok.recv().expect("bad_tok").is_err());
     assert!(r_bad_oov.recv().expect("bad_oov").is_err());
+    let no_eos_err = r_bad_no_eos.recv().expect("bad_no_eos").unwrap_err();
+    assert!(
+        format!("{no_eos_err:#}").contains("eos_token_id"),
+        "unexpected missing-EOS error: {no_eos_err:#}"
+    );
     assert!(r_bad_img.recv().expect("bad_img").is_err());
+    let bad_buf_err = r_bad_img_buf.recv().expect("bad_img_buf").unwrap_err();
+    assert!(
+        format!("{bad_buf_err:#}").contains("buffer length"),
+        "unexpected malformed image buffer error: {bad_buf_err:#}"
+    );
     assert!(r_bad_vid.recv().expect("bad_vid").is_err());
     assert!(r_bad_dim.recv().expect("bad_dim").is_err());
 }
@@ -895,4 +965,244 @@ fn concurrent_clients_coalesce_with_exact_parity() {
         "expected strong cross-request coalescing under 32 concurrent clients, got {} calls for {total_requests} requests",
         calls.len()
     );
+}
+
+#[test]
+fn pending_stashed_job_cancelled_while_first_batch_runs_is_skipped() {
+    let caps = BatchCaps {
+        max_items: 16,
+        max_tokens: 6,
+        max_image_patches: 64,
+        max_video_frames: 16,
+    };
+    let (entered_tx, entered_rx) = mpsc::sync_channel(1);
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let backend = Arc::new(MockBackend {
+        on_first_text_call: Some((entered_tx, Mutex::new(release_rx))),
+        ..MockBackend::new()
+    });
+
+    // Pre-enqueue A (4 tok), B (4 tok), C (4 tok). When the worker drains batch 1,
+    // A (4 tok) is admitted and B (4 tok, 4+4 > 6) is stashed in `Coalescer::pending`.
+    let seq_a = vec![1, 10, 11, EOS];
+    let seq_b = vec![1, 20, 21, EOS];
+    let seq_c = vec![1, 30, 31, EOS];
+    let (tx, rx) = mpsc::sync_channel(8);
+    let (ja, ra) =
+        make_job(vec![PreparedItem::NormalizedTokens(seq_a.clone())], true, DIM);
+    let (jb, rb) =
+        make_job(vec![PreparedItem::NormalizedTokens(seq_b.clone())], true, DIM);
+    let (jc, rc) =
+        make_job(vec![PreparedItem::NormalizedTokens(seq_c.clone())], true, DIM);
+    tx.send(ja).expect("send a");
+    tx.send(jb).expect("send b");
+    tx.send(jc).expect("send c");
+    drop(tx);
+
+    let b = Arc::clone(&backend);
+    let handle = std::thread::spawn(move || run_worker_loop(b.as_ref(), rx, caps));
+
+    // Wait until batch 1 ([A]) is inside the backend, proving B is already
+    // stashed in `Coalescer::pending`. Cancel B before releasing batch 1.
+    entered_rx.recv().expect("batch 1 entered");
+    drop(rb);
+    release_tx.send(()).expect("release batch 1");
+
+    handle.join().expect("worker join");
+
+    // B must be dropped via `is_cancelled_prepared` without invoking the backend.
+    assert_eq!(
+        backend.calls(),
+        vec![
+            CallRecord::Text { seqs: vec![seq_a], gpu_norm: true },
+            CallRecord::Text { seqs: vec![seq_c], gpu_norm: true },
+        ]
+    );
+    assert!(ra.recv().expect("a").is_ok());
+    assert!(rc.recv().expect("c").is_ok());
+}
+
+#[test]
+fn single_oversized_sequence_and_multimodal_subchunking() {
+    // 1. Single text sequence of 10 tokens > max_tokens (4), proving `end = start + 1`
+    //    always makes forward progress, followed by a normal request in FIFO order.
+    let caps = BatchCaps {
+        max_items: 8,
+        max_tokens: 4,
+        max_image_patches: 16,
+        max_video_frames: 4,
+    };
+    let backend = MockBackend::new();
+    let (tx, rx) = mpsc::sync_channel(8);
+
+    let long_seq = vec![1, 10, 11, 12, 13, 14, 15, 16, 17, EOS]; // 10 tokens > 4
+    let short_seq = vec![1, 20, EOS]; // 3 tokens
+    let (j_long, r_long) =
+        make_job(vec![PreparedItem::NormalizedTokens(long_seq.clone())], true, DIM);
+    let (j_short, r_short) =
+        make_job(vec![PreparedItem::NormalizedTokens(short_seq.clone())], true, DIM);
+
+    // 2. Single oversized image request: 3 images of 8 patches each (24 > max_image_patches=16)
+    //    -> sub-chunks into [8, 8] and [8].
+    let img0 = fake_image(2, 4, 1);
+    let img1 = fake_image(2, 4, 2);
+    let img2 = fake_image(2, 4, 3);
+    let (j_imgs, r_imgs) = make_job(
+        vec![
+            PreparedItem::Image(img0.clone()),
+            PreparedItem::Image(img1.clone()),
+            PreparedItem::Image(img2.clone()),
+        ],
+        true,
+        DIM,
+    );
+
+    // 3. Single oversized video request: 3 clips of 2 frames each (6 > max_video_frames=4)
+    //    -> sub-chunks into [2, 2] and [2].
+    let vid0 = fake_video(2, 2, 2, 10);
+    let vid1 = fake_video(2, 2, 2, 20);
+    let vid2 = fake_video(2, 2, 2, 30);
+    let (j_vids, r_vids) = make_job(
+        vec![
+            PreparedItem::Video(vid0.clone()),
+            PreparedItem::Video(vid1.clone()),
+            PreparedItem::Video(vid2.clone()),
+        ],
+        true,
+        DIM,
+    );
+
+    for job in [j_long, j_short, j_imgs, j_vids] {
+        tx.send(job).expect("send");
+    }
+    drop(tx);
+
+    run_worker_loop(&backend, rx, caps);
+
+    assert_eq!(
+        backend.calls(),
+        vec![
+            CallRecord::Text { seqs: vec![long_seq.clone()], gpu_norm: true },
+            CallRecord::Text { seqs: vec![short_seq.clone()], gpu_norm: true },
+            CallRecord::Images { patch_counts: vec![8, 8], gpu_norm: true },
+            CallRecord::Images { patch_counts: vec![8], gpu_norm: true },
+            CallRecord::Videos { frame_counts: vec![2, 2], gpu_norm: true },
+            CallRecord::Videos { frame_counts: vec![2], gpu_norm: true },
+        ]
+    );
+
+    let rep_long = r_long.recv().expect("long").expect("ok");
+    assert_eq!(rep_long.prompt_tokens, 10);
+    assert_eq!(rep_long.embeddings[0], l2_norm(token_seq_raw_embedding(&long_seq)));
+
+    let rep_short = r_short.recv().expect("short").expect("ok");
+    assert_eq!(rep_short.prompt_tokens, 3);
+    assert_eq!(rep_short.embeddings[0], l2_norm(token_seq_raw_embedding(&short_seq)));
+
+    let rep_imgs = r_imgs.recv().expect("imgs").expect("ok");
+    assert_eq!(rep_imgs.prompt_tokens, 6); // 3 * (8 / 4)
+    assert_eq!(rep_imgs.embeddings[0], l2_norm(image_raw_embedding(&img0)));
+    assert_eq!(rep_imgs.embeddings[1], l2_norm(image_raw_embedding(&img1)));
+    assert_eq!(rep_imgs.embeddings[2], l2_norm(image_raw_embedding(&img2)));
+
+    let rep_vids = r_vids.recv().expect("vids").expect("ok");
+    assert_eq!(rep_vids.prompt_tokens, 6); // 3 * 2 * (4 / 4)
+    assert_eq!(rep_vids.embeddings[0], l2_norm(video_raw_embedding(&vid0)));
+    assert_eq!(rep_vids.embeddings[1], l2_norm(video_raw_embedding(&vid1)));
+    assert_eq!(rep_vids.embeddings[2], l2_norm(video_raw_embedding(&vid2)));
+}
+
+#[test]
+fn mid_execution_tower_error_isolation_and_mismatched_output_count() {
+    let caps = default_batch_caps(true);
+
+    // Part A: Mixed Image-lane super-batch where job 1 has [Text, Image] and
+    // job 2 has [Image] only. A text-tower failure must fail ONLY job 1 while
+    // job 2 still receives its exact image embedding.
+    let backend_err = MockBackend {
+        fail_text: Some("simulated text tower failure".to_owned()),
+        ..MockBackend::new()
+    };
+    let (tx, rx) = mpsc::sync_channel(8);
+    let img1 = fake_image(2, 2, 11);
+    let img2 = fake_image(2, 2, 22);
+    let (j_mixed, r_mixed) = make_job(
+        vec![
+            PreparedItem::NormalizedTokens(vec![1, 50, EOS]),
+            PreparedItem::Image(img1),
+        ],
+        true,
+        DIM,
+    );
+    let (j_img_only, r_img_only) =
+        make_job(vec![PreparedItem::Image(img2.clone())], true, DIM);
+    tx.send(j_mixed).expect("send mixed");
+    tx.send(j_img_only).expect("send img_only");
+    drop(tx);
+
+    run_worker_loop(&backend_err, rx, caps);
+
+    // Both jobs coalesced into one Image-lane super-batch (2 images packed).
+    assert_eq!(
+        backend_err.calls(),
+        vec![
+            CallRecord::Text { seqs: vec![vec![1, 50, EOS]], gpu_norm: true },
+            CallRecord::Images { patch_counts: vec![4, 4], gpu_norm: true },
+        ]
+    );
+    let mixed_err = r_mixed.recv().expect("mixed").unwrap_err();
+    assert!(
+        format!("{mixed_err:#}").contains("simulated text tower failure"),
+        "unexpected mixed job error: {mixed_err:#}"
+    );
+    let img_rep =
+        r_img_only.recv().expect("img_only").expect("image-only job must succeed");
+    assert_eq!(img_rep.prompt_tokens, 1);
+    assert_eq!(img_rep.embeddings, vec![l2_norm(image_raw_embedding(&img2))]);
+
+    // Part B: Mismatched backend output count on both direct scatter path and
+    // sub-chunked path propagates clean errors without panicking.
+    let backend_short_direct =
+        MockBackend { drop_last_text: true, ..MockBackend::new() };
+    let (tx2, rx2) = mpsc::sync_channel(8);
+    let (ja, ra) =
+        make_job(vec![PreparedItem::NormalizedTokens(vec![1, 10, EOS])], true, DIM);
+    let (jb, rb) =
+        make_job(vec![PreparedItem::NormalizedTokens(vec![1, 20, EOS])], true, DIM);
+    tx2.send(ja).expect("send a");
+    tx2.send(jb).expect("send b");
+    drop(tx2);
+
+    run_worker_loop(&backend_short_direct, rx2, caps);
+    let err_a = ra.recv().expect("a").unwrap_err();
+    let err_b = rb.recv().expect("b").unwrap_err();
+    assert!(format!("{err_a:#}").contains("returned 1 embeddings for 2"));
+    assert!(format!("{err_b:#}").contains("returned 1 embeddings for 2"));
+
+    // Sub-chunked path mismatch: 3 images with max_image_patches=8 -> chunk 1
+    // has 2 images (8 patches), backend drops 1 -> caught by chunk len ensure!
+    let small_caps = BatchCaps {
+        max_items: 8,
+        max_tokens: 64,
+        max_image_patches: 8,
+        max_video_frames: 8,
+    };
+    let backend_short_chunk =
+        MockBackend { drop_last_image: true, ..MockBackend::new() };
+    let (tx3, rx3) = mpsc::sync_channel(4);
+    let (jc, rc) = make_job(
+        vec![
+            PreparedItem::Image(fake_image(2, 2, 1)),
+            PreparedItem::Image(fake_image(2, 2, 2)),
+            PreparedItem::Image(fake_image(2, 2, 3)),
+        ],
+        true,
+        DIM,
+    );
+    tx3.send(jc).expect("send c");
+    drop(tx3);
+
+    run_worker_loop(&backend_short_chunk, rx3, small_caps);
+    let err_c = rc.recv().expect("c").unwrap_err();
+    assert!(format!("{err_c:#}").contains("returned 1 embeddings for 2 image inputs"));
 }

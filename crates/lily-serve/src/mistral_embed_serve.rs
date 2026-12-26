@@ -132,6 +132,7 @@ pub struct EmbedJob {
 }
 
 /// Engine response for a single [`EmbedJob`].
+#[derive(Debug)]
 pub struct EmbedReply {
     pub embeddings: Vec<Vec<f32>>,
     pub prompt_tokens: usize,
@@ -146,6 +147,7 @@ pub trait EmbedBackend {
     fn projection_dim(&self) -> usize;
     fn spatial_merge_size(&self) -> usize;
     fn text_vocab_size(&self) -> usize;
+    fn eos_token_id(&self) -> u32;
     fn encode_text(&self, text: &str) -> Result<Vec<u32>>;
     fn normalize_token_ids(&self, ids: Vec<u32>) -> Result<Vec<u32>>;
     fn embed_token_batches(
@@ -176,6 +178,10 @@ impl EmbedBackend for MistralEmbedModel {
 
     fn text_vocab_size(&self) -> usize {
         self.config().text_vocab_size
+    }
+
+    fn eos_token_id(&self) -> u32 {
+        self.config().eos_token_id
     }
 
     fn encode_text(&self, text: &str) -> Result<Vec<u32>> {
@@ -430,6 +436,7 @@ fn prepare_job_items(
     ensure!(merge > 0, "invalid spatial_merge_size {merge}");
     let merge_sq = merge * merge;
     let vocab_size = backend.text_vocab_size();
+    let eos = backend.eos_token_id();
 
     let mut ready = Vec::with_capacity(items.len());
     let mut prompt_tokens = 0usize;
@@ -463,12 +470,20 @@ fn prepare_job_items(
             }
             PreparedItem::NormalizedTokens(ids) => {
                 ensure!(!ids.is_empty(), "empty token id sequence");
+                let mut has_eos = false;
                 for &id in &ids {
                     ensure!(
                         (id as usize) < vocab_size,
                         "token id {id} out of range (vocab_size {vocab_size})"
                     );
+                    if id == eos {
+                        has_eos = true;
+                    }
                 }
+                ensure!(
+                    has_eos,
+                    "normalized token sequence missing eos_token_id={eos}"
+                );
                 prompt_tokens = prompt_tokens
                     .checked_add(ids.len())
                     .context("prompt token count overflow")?;
@@ -523,13 +538,27 @@ fn prepare_job_items(
 }
 
 fn validate_preprocessed_image(img: &PreprocessedImage, merge: usize) -> Result<()> {
-    let patches = img.num_patches();
+    let patches = img
+        .grid_h
+        .checked_mul(img.grid_w)
+        .context("preprocessed image patch grid overflow")?;
     ensure!(patches > 0, "preprocessed image has zero patches");
     ensure!(
         img.grid_h.is_multiple_of(merge) && img.grid_w.is_multiple_of(merge),
         "preprocessed image grid {}x{} is not divisible by spatial_merge_size {merge}",
         img.grid_h,
         img.grid_w
+    );
+    ensure!(img.row_width > 0, "preprocessed image has zero row_width");
+    let expected_len = patches
+        .checked_mul(img.row_width)
+        .context("preprocessed image buffer length overflow")?;
+    ensure!(
+        img.patches_bf16.len() == expected_len,
+        "preprocessed image buffer length {} != expected {} ({patches} patches * row_width {})",
+        img.patches_bf16.len(),
+        expected_len,
+        img.row_width
     );
     Ok(())
 }
@@ -743,7 +772,14 @@ fn run_text_chunked(
             end += 1;
         }
         let refs: Vec<&[u32]> = seqs[start..end].iter().map(Vec::as_slice).collect();
-        out.extend(backend.embed_token_batches(&refs, gpu_norm)?);
+        let chunk = backend.embed_token_batches(&refs, gpu_norm)?;
+        ensure!(
+            chunk.len() == end - start,
+            "backend returned {} embeddings for {} text inputs",
+            chunk.len(),
+            end - start
+        );
+        out.extend(chunk);
         start = end;
     }
     Ok(out)
@@ -772,7 +808,14 @@ fn run_images_chunked(
             patches += imgs[end].num_patches();
             end += 1;
         }
-        out.extend(backend.embed_images(&imgs[start..end], gpu_norm)?);
+        let chunk = backend.embed_images(&imgs[start..end], gpu_norm)?;
+        ensure!(
+            chunk.len() == end - start,
+            "backend returned {} embeddings for {} image inputs",
+            chunk.len(),
+            end - start
+        );
+        out.extend(chunk);
         start = end;
     }
     Ok(out)
@@ -801,7 +844,14 @@ fn run_videos_chunked(
             frames += vids[end].frames.len();
             end += 1;
         }
-        out.extend(backend.embed_videos(&vids[start..end], gpu_norm)?);
+        let chunk = backend.embed_videos(&vids[start..end], gpu_norm)?;
+        ensure!(
+            chunk.len() == end - start,
+            "backend returned {} embeddings for {} video inputs",
+            chunk.len(),
+            end - start
+        );
+        out.extend(chunk);
         start = end;
     }
     Ok(out)
@@ -1025,6 +1075,11 @@ fn parse_input_value(
                 let norm = tokenizer.normalize_token_ids(ids, cfg.text_vocab_size)?;
                 return Ok(vec![PreparedItem::NormalizedTokens(norm)]);
             }
+            ensure!(
+                arr.len() <= MAX_BATCH_ITEMS,
+                "input batch of {} items exceeds limit of {MAX_BATCH_ITEMS}",
+                arr.len()
+            );
             let mut items = Vec::with_capacity(arr.len());
             for elem in arr {
                 match elem {
