@@ -89,16 +89,6 @@ fn rejects_shape_dtype_byte_length_mismatch() {
     assert!(Checkpoint::open_file(&path).is_err());
     let _ = std::fs::remove_file(&path);
 
-    // Unsupported dtypes (Other) still open without failing unrelated tensors.
-    let bytes = build_shard(
-        r#"{"x":{"dtype":"I64","shape":[1],"data_offsets":[0,8]}}"#,
-        &[0u8; 8],
-    );
-    let path = temp_file("other-dtype", &bytes);
-    let ckpt = Checkpoint::open_file(&path).unwrap();
-    assert!(ckpt.read("x").is_err());
-    let _ = std::fs::remove_file(&path);
-
     // 0-D scalar (shape: []) and zero-element (shape: [0]) tensors are valid.
     let scalar_payload = 42.0f32.to_le_bytes();
     let bytes = build_shard(
@@ -109,6 +99,21 @@ fn rejects_shape_dtype_byte_length_mismatch() {
     let ckpt = Checkpoint::open_file(&path).unwrap();
     assert_eq!(ckpt.read("s").unwrap(), scalar_payload);
     assert!(ckpt.read("z").unwrap().is_empty());
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn unknown_dtype_does_not_prevent_reading_i64() {
+    let value = (-42i64).to_le_bytes();
+    let bytes = build_shard(
+        r#"{"x":{"dtype":"TEST_UNKNOWN","shape":[1],"data_offsets":[0,8]},
+            "y":{"dtype":"I64","shape":[1],"data_offsets":[8,16]}}"#,
+        &[[0u8; 8], value].concat(),
+    );
+    let path = temp_file("other-dtype", &bytes);
+    let ckpt = Checkpoint::open_file(&path).unwrap();
+    assert!(ckpt.read("x").is_err());
+    assert_eq!(ckpt.read("y").unwrap(), value);
     let _ = std::fs::remove_file(&path);
 }
 
