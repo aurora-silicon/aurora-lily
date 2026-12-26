@@ -34,8 +34,9 @@ use half::f16;
 use rayon::prelude::*;
 
 use crate::ane::{
-    AneH16Program, AneH16SharedSurface, AneSurfaceMapping, DRM_ANE_ABI_V3,
-    dup_fd_cloexec, hwx_surface_descs, probe_devices, sync_file_wait_and_check,
+    AneDeviceInfo, AneH16Program, AneH16SharedSurface, AneSurfaceMapping,
+    DRM_ANE_ABI_V3, dup_fd_cloexec, hwx_surface_descs, probe_devices,
+    sync_file_wait_and_check,
 };
 use crate::ane_hwx::{
     AneTarget, WeightMatrix, compile_geglu_ffn, compile_gelu_mlp, compile_linear_fp16,
@@ -43,8 +44,10 @@ use crate::ane_hwx::{
     quantize_weights_per_channel_int4, quantize_weights_per_channel_int8,
     surface_alloc_bytes, surface_row_stride,
 };
-use crate::gguf::Gguf;
-use crate::kernels::ane as ane_k;
+use crate::gguf::{GgmlType, Gguf};
+use crate::kernels::{
+    ane as ane_k, dflash2, elementwise, gemm, glm53::QWeight, qwen_gguf,
+};
 use crate::metal::{Buffer, ComputePass, ExternalSemaphore, MetalContext, PendingPass};
 use crate::qwen36::config::Config as Qwen36Config;
 use crate::tensor::{DType, Tensor};
@@ -2126,11 +2129,13 @@ fn write_tensor_f32_prefix(t: &Tensor, src: &[f32]) -> Result<()> {
     t.view(0, &[src.len()])?.write_bytes(bytemuck::cast_slice(src))
 }
 
+#[allow(clippy::large_enum_variant)]
 enum GateUpProj {
     Fused(AneLinear),
     Split { gate: AneLinear, up: AneLinear },
 }
 
+#[allow(clippy::large_enum_variant)]
 enum AneFfnLayer {
     /// Single fused SwiGLU subgraph (`gate -> SiLU -> up -> PE mul -> down`)
     /// executing entirely on ANE with L2-resident intermediates and `__DATA,__bss`
@@ -2175,21 +2180,37 @@ pub struct AneDenseFfn {
     /// Vulkan (`i_ane..ff`, `i_ane + i_gpu == ff`).
     pub i_gpu: usize,
     pub split_policy: calibration::SplitPolicy,
-    /// Calibrated per-chip default ANE share for auto split ratios.
+    /// Calibrated per-chip default ANE share for auto channel-split ratios.
     pub default_ane_share: f64,
+    /// Per-chip default ANE share for token-row split fallback (kept distinct
+    /// from calibrated channel fraction).
+    default_token_ane_share: f64,
     pub quant: AneQuant,
     pub dmabuf_sync: bool,
     ffn_layers: Vec<std::cell::RefCell<AneFfnLayer>>,
     mixer_layers: Vec<Option<std::cell::RefCell<AneMixerLayer>>>,
 }
 
-fn read_gguf_f32(file: &mut File, gguf: &Gguf, name: &str) -> Result<Vec<f32>> {
+fn read_gguf_raw(
+    file: &mut File,
+    gguf: &Gguf,
+    name: &str,
+) -> Result<(GgmlType, Vec<u8>, usize)> {
     let info = gguf.tensor(name).with_context(|| format!("missing tensor {name}"))?;
     file.seek(SeekFrom::Start(info.offset))?;
     let mut raw = vec![0u8; usize::try_from(info.bytes)?];
     file.read_exact(&mut raw)?;
-    let mut out = vec![0.0f32; info.row_len() * info.rows()];
-    crate::gguf::dequantize(info.ty, &raw, &mut out)?;
+    let numel = info
+        .row_len()
+        .checked_mul(info.rows())
+        .ok_or_else(|| anyhow!("tensor {name} element count overflow"))?;
+    Ok((info.ty, raw, numel))
+}
+
+fn read_gguf_f32(file: &mut File, gguf: &Gguf, name: &str) -> Result<Vec<f32>> {
+    let (ty, raw, numel) = read_gguf_raw(file, gguf, name)?;
+    let mut out = vec![0.0f32; numel];
+    crate::gguf::dequantize(ty, &raw, &mut out)?;
     Ok(out)
 }
 
@@ -2458,6 +2479,631 @@ pub fn compile_gelu_mlp_weights(
     Ok(compiled.hwx)
 }
 
+/// Resolved ANE dense FFN setup shared between startup calibration
+/// (`engine::tune`) and full-model loading (`AneDenseFfn::maybe_load`).
+pub(crate) struct DenseFfnPlan {
+    pub dev: AneDeviceInfo,
+    pub dmabuf_sync: bool,
+    pub no_subgraph: bool,
+    pub prefill_cfg: AnePrefillConfig,
+    pub chunk_m: usize,
+    pub min_rows: usize,
+    pub max_layers: usize,
+    pub max_mixer_layers: usize,
+    pub split_policy: calibration::SplitPolicy,
+    pub explicit_calibrate: bool,
+    pub default_ane_share: f64,
+    pub default_token_ane_share: f64,
+    pub split_unit: usize,
+    pub rep_layer: usize,
+    pub gate_ty: Option<GgmlType>,
+    pub up_ty: Option<GgmlType>,
+    pub down_ty: Option<GgmlType>,
+    pub cache_key: calibration::AneChannelCacheKey,
+}
+
+impl DenseFfnPlan {
+    /// Returns true when this configuration is eligible for measured two-point
+    /// channel-split calibration (requires `dma-buf`+`SYNC_FD` overlap, fused
+    /// subgraph path, `SplitPolicy::Auto`, and at least 3 aligned channel units).
+    pub(crate) fn can_calibrate_channel_split(&self, ff: usize) -> bool {
+        self.dmabuf_sync
+            && !self.no_subgraph
+            && calibration::policy_allows_calibration(self.split_policy)
+            && self.max_layers > 0
+            && self.split_unit > 0
+            && ff.is_multiple_of(self.split_unit)
+            && self.gate_ty.is_some()
+            && self.up_ty.is_some()
+            && self.down_ty.is_some()
+            && calibration::probe_unit_pair((ff / self.split_unit) as u32).is_some()
+    }
+}
+
+fn representative_ffn_layer(
+    gguf: &Gguf,
+    max_layers: usize,
+) -> (usize, Option<(GgmlType, GgmlType, GgmlType)>) {
+    let mut counts: Vec<((GgmlType, GgmlType, GgmlType), usize, usize)> = Vec::new();
+    for il in 0..max_layers {
+        let Some(g) = gguf.tensor(&format!("blk.{il}.ffn_gate.weight")) else {
+            continue;
+        };
+        let Some(u) = gguf.tensor(&format!("blk.{il}.ffn_up.weight")) else {
+            continue;
+        };
+        let Some(d) = gguf.tensor(&format!("blk.{il}.ffn_down.weight")) else {
+            continue;
+        };
+        let triple = (g.ty, u.ty, d.ty);
+        if let Some(entry) = counts.iter_mut().find(|(t, _, _)| *t == triple) {
+            entry.1 += 1;
+        } else {
+            counts.push((triple, 1, il));
+        }
+    }
+    if let Some(&(triple, _, first_layer)) = counts.iter().max_by_key(|(_, c, _)| *c) {
+        (first_layer, Some(triple))
+    } else {
+        (0, None)
+    }
+}
+
+fn channel_probe_env_tuning() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for name in ["LILY_G16_KERNELS", "LILY_QG_M8_F16"] {
+        if let Ok(val) = std::env::var(name) {
+            out.push((name.to_owned(), val));
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// Probes device capabilities, parses ANE FFN environment overrides, and builds
+/// the cache key for measured channel-split calibration without loading any
+/// weights.
+pub(crate) fn plan_dense_ffn(
+    ctx: &MetalContext,
+    gguf: &Gguf,
+    cfg: &Qwen36Config,
+) -> Result<Option<DenseFfnPlan>> {
+    let env_prefill = std::env::var("LILY_ANE_PREFILL").ok();
+    let env_mixer = std::env::var("LILY_ANE_PREFILL_MIXER").ok();
+    if let Some(raw) = env_prefill.as_deref()
+        && parse_prefill_env(Some(raw), env_mixer.as_deref()).is_none()
+    {
+        return Ok(None);
+    }
+
+    let no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(false);
+    let no_subgraph = std::env::var("LILY_ANE_NO_SUBGRAPH")
+        .ok()
+        .and_then(|v| parse_bool_env(&v))
+        .unwrap_or(false);
+
+    let devs = match probe_devices() {
+        Ok(d) => d,
+        Err(e) => {
+            if env_prefill.is_some() {
+                eprintln!("ane_ffn: probing /dev/accel failed ({e:#}); staying on GPU");
+            }
+            return Ok(None);
+        }
+    };
+    let dev = devs.into_iter().find(|d| {
+        d.abi_version == DRM_ANE_ABI_V3
+            && d.supports_h16_in_place()
+            && d.wedged != Some(true)
+            && AneTarget::from_chip_family(d.chip_family).is_ok()
+    });
+    let Some(dev) = dev else {
+        if env_prefill.is_some() {
+            eprintln!(
+                "ane_ffn: no healthy ABI v3 H16/H17 ANE node found; staying on GPU"
+            );
+        }
+        return Ok(None);
+    };
+
+    let vk_caps = ctx.external_interop_caps();
+    let dmabuf_sync = !no_dmabuf
+        && dev.supports_h16_dmabuf_sync()
+        && vk_caps.dma_buf
+        && vk_caps.queue_family_foreign
+        && vk_caps.sync_file_import
+        && vk_caps.sync_file_export;
+
+    let auto_supported = !ctx.matrix_units() && dmabuf_sync;
+    let Some(prefill_cfg) = resolve_prefill_config(
+        env_prefill.as_deref(),
+        env_mixer.as_deref(),
+        auto_supported,
+    ) else {
+        return Ok(None);
+    };
+    let n_layer = cfg.n_layer;
+    let hidden = cfg.hidden;
+    let ff = cfg.ff_dense;
+
+    let default_chunk_m = if dmabuf_sync && dev.supports_h16_external_surfaces() {
+        DEFAULT_SHARED_POOL_CHUNK_M
+    } else {
+        DEFAULT_CHUNK_M
+    };
+    let chunk_m = std::env::var("LILY_ANE_PREFILL_M")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(default_chunk_m);
+    let min_rows = std::env::var("LILY_ANE_PREFILL_MIN_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MIN_ROWS);
+    let max_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(n_layer)
+        .min(n_layer);
+    let max_mixer_layers = std::env::var("LILY_ANE_PREFILL_MIXER_LAYERS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(max_layers)
+        .min(n_layer);
+
+    let split_policy = match calibration::gpu_split_policy_from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ane_ffn: {e:#}; keeping full ANE FFN");
+            calibration::SplitPolicy::FullAne
+        }
+    };
+    if split_policy == calibration::SplitPolicy::GpuOnly {
+        eprintln!("ane_ffn: LILY_ANE_GPU_SPLIT=0.0; staying on GPU");
+        return Ok(None);
+    }
+    let explicit_calibrate = calibration::explicit_calibrate_from_env();
+    let default_ane_share =
+        calibration::default_auto_ane_share(dev.chip_family, ctx.matrix_units());
+    let default_token_ane_share =
+        calibration::default_token_split_ane_share(dev.chip_family, ctx.matrix_units());
+
+    // Align `i_ane` to both ANE tiling and every loaded layer's `ffn_down`
+    // GGUF block size so the GPU slice `down[:, i_ane..ff]` is a lossless,
+    // zero-requant raw-block copy even on mixed-quant checkpoints.
+    let mut down_block_values = 1usize;
+    for il in 0..max_layers {
+        let name = format!("blk.{il}.ffn_down.weight");
+        if let Some(info) = gguf.tensor(&name) {
+            let bv = info.ty.block_values();
+            down_block_values = calibration::lcm(down_block_values, bv).unwrap_or(bv);
+        }
+    }
+    let split_unit = calibration::ane_split_unit(ff, down_block_values);
+    let (rep_layer, rep_tys) = representative_ffn_layer(gguf, max_layers);
+    let (gate_ty, up_ty, down_ty) = match rep_tys {
+        Some((g, u, d)) => (Some(g), Some(u), Some(d)),
+        None => (None, None, None),
+    };
+    let fmt_ty = |t: Option<GgmlType>| {
+        t.map_or_else(|| "none".to_owned(), |ty| format!("{ty:?}"))
+    };
+    let cache_key = calibration::AneChannelCacheKey {
+        vk_fingerprint: ctx.calibration_fingerprint(),
+        ane_driver_name: dev.driver_name.clone(),
+        ane_driver_desc: dev.driver_desc.clone(),
+        ane_drm_major: dev.drm_major,
+        ane_drm_minor: dev.drm_minor,
+        ane_abi_version: dev.abi_version,
+        ane_chip_family: dev.chip_family,
+        ane_cap_flags: dev.cap_flags,
+        dmabuf_sync,
+        no_subgraph,
+        chunk_m,
+        ane_quant: prefill_cfg.quant.name().to_owned(),
+        hidden,
+        ff,
+        split_unit,
+        gate_ty: fmt_ty(gate_ty),
+        up_ty: fmt_ty(up_ty),
+        down_ty: fmt_ty(down_ty),
+        env_tuning: channel_probe_env_tuning(),
+    };
+
+    Ok(Some(DenseFfnPlan {
+        dev,
+        dmabuf_sync,
+        no_subgraph,
+        prefill_cfg,
+        chunk_m,
+        min_rows,
+        max_layers,
+        max_mixer_layers,
+        split_policy,
+        explicit_calibrate,
+        default_ane_share,
+        default_token_ane_share,
+        split_unit,
+        rep_layer,
+        gate_ty,
+        up_ty,
+        down_ty,
+        cache_key,
+    }))
+}
+
+fn dispatch_probe_qweight(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &QWeight,
+    x: &Tensor,
+    y: &Tensor,
+    m: usize,
+) -> Result<()> {
+    if q.ty == GgmlType::Bf16 && q.row_bytes == q.cols * 2 {
+        if !ctx.matrix_units() && !ctx.matrix8_bf16() && q.cols.is_multiple_of(32) {
+            return qwen_gguf::sgemm_part(ctx, pass, x, q, y, m, q.cols, q.rows, 0);
+        }
+        let x2 = x.view(0, &[m, q.cols])?;
+        return gemm::gemm_bf16_nt_raw(ctx, pass, &x2, q, y);
+    }
+    ensure!(
+        qwen_gguf::sgemm_supports_type(q.ty) && q.cols.is_multiple_of(32),
+        "unsupported GGUF weight type {:?} (cols={}) for ANE channel probe",
+        q.ty,
+        q.cols
+    );
+    qwen_gguf::sgemm_part(ctx, pass, x, q, y, m, q.cols, q.rows, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_probe_gpu_ffn(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    gate: &QWeight,
+    up: &QWeight,
+    down: &QWeight,
+    inp_bf: &Tensor,
+    sg: &Tensor,
+    su: &Tensor,
+    sa: &Tensor,
+    so_bf: &Tensor,
+    cast_out_f32: Option<&Tensor>,
+    m: usize,
+    hidden: usize,
+) -> Result<()> {
+    dispatch_probe_qweight(ctx, pass, gate, inp_bf, sg, m)?;
+    dispatch_probe_qweight(ctx, pass, up, inp_bf, su, m)?;
+    pass.memory_barrier()?;
+    elementwise::silu_mul_bf16(ctx, pass, sg, su, sa)?;
+    pass.memory_barrier()?;
+    dispatch_probe_qweight(ctx, pass, down, sa, so_bf, m)?;
+    pass.memory_barrier()?;
+    if let Some(sout_f32) = cast_out_f32 {
+        dflash2::cast_bf16_to_f32(ctx, pass, so_bf, sout_f32, m * hidden)?;
+        pass.memory_barrier()?;
+    }
+    Ok(())
+}
+
+/// Runs a bounded single-layer two-point calibration probe on `plan.rep_layer`
+/// BEFORE compiling or loading all layers' ANE programs.
+///
+/// Measures GPU-alone (100% channels) and, sequentially at `low` and `high`
+/// split points (so at most one temporary ANE program is resident at a time),
+/// interleaved isolated GPU slice, isolated ANE slice, and concurrent GPU+ANE
+/// split latencies. Uses synthetic finite inputs only; never reads user prompts.
+pub(crate) fn probe_dense_ffn_channel_calibration(
+    ctx: &MetalContext,
+    gguf: &Gguf,
+    cfg: &Qwen36Config,
+    plan: &DenseFfnPlan,
+) -> Result<calibration::ChannelCalibrationSamples> {
+    let hidden = cfg.hidden;
+    let ff = cfg.ff_dense;
+    let m = plan.chunk_m;
+    let split_unit = plan.split_unit;
+    ensure!(
+        plan.can_calibrate_channel_split(ff),
+        "dense FFN plan is not eligible for channel-split calibration"
+    );
+    let units = u32::try_from(ff / split_unit)?;
+    let (low_units, high_units) =
+        calibration::probe_unit_pair(units).ok_or_else(|| {
+            anyhow!("cannot pick two channel probe points for units={units}")
+        })?;
+
+    let il = plan.rep_layer;
+    let mut file = File::open(&gguf.path).with_context(|| {
+        format!("opening {} for ANE channel probe", gguf.path.display())
+    })?;
+    let (gate_ty, gate_raw, gate_numel) =
+        read_gguf_raw(&mut file, gguf, &format!("blk.{il}.ffn_gate.weight"))?;
+    let (up_ty, up_raw, up_numel) =
+        read_gguf_raw(&mut file, gguf, &format!("blk.{il}.ffn_up.weight"))?;
+    let (down_ty, down_raw, down_numel) =
+        read_gguf_raw(&mut file, gguf, &format!("blk.{il}.ffn_down.weight"))?;
+    let expected = ff
+        .checked_mul(hidden)
+        .ok_or_else(|| anyhow!("FFN weight size overflow ({ff} x {hidden})"))?;
+    ensure!(
+        gate_numel == expected && up_numel == expected && down_numel == expected,
+        "layer {il} dense FFN weight shape mismatch during probe"
+    );
+
+    // Deterministic synthetic finite BF16 input (never zero, never prompt data).
+    let inp_bf = Tensor::zeros(ctx, &[m, hidden], DType::BF16)?;
+    let synth_u16: Vec<u16> = (0..m * hidden)
+        .map(|i| {
+            let v = (((i % 97) as f32) - 48.0) * 0.01;
+            half::bf16::from_f32(v).to_bits()
+        })
+        .collect();
+    inp_bf.write_bytes(bytemuck::cast_slice(&synth_u16))?;
+    drop(synth_u16);
+
+    let xn_f32 = Tensor::zeros(ctx, &[m, hidden], DType::F32)?;
+    let sout_f32 = Tensor::zeros(ctx, &[m, hidden], DType::F32)?;
+    let so_bf = Tensor::zeros(ctx, &[m, hidden], DType::BF16)?;
+    let out_bf = Tensor::zeros(ctx, &[m, hidden], DType::BF16)?;
+    let sg_full = Tensor::zeros(ctx, &[m, ff], DType::BF16)?;
+    let su_full = Tensor::zeros(ctx, &[m, ff], DType::BF16)?;
+    let sa_full = Tensor::zeros(ctx, &[m, ff], DType::BF16)?;
+
+    // 1. Measure GPU-alone (100% of channels on Borealis) once, then release
+    //    `down_full_q` while keeping `gate_full_q`/`up_full_q` for zero-copy
+    //    row-range views during the two split probes.
+    let gate_full_q = QWeight::from_bytes(ctx, &gate_raw, gate_ty, hidden, ff)?;
+    let up_full_q = QWeight::from_bytes(ctx, &up_raw, up_ty, hidden, ff)?;
+    let down_full_q = QWeight::from_bytes(ctx, &down_raw, down_ty, ff, hidden)?;
+    let mut gpu_alone_ns = [0u64; calibration::PROBE_SAMPLES];
+    for round in 0..=calibration::PROBE_SAMPLES {
+        let t0 = Instant::now();
+        let pass = ctx.begin_concurrent()?;
+        encode_probe_gpu_ffn(
+            ctx,
+            &pass,
+            &gate_full_q,
+            &up_full_q,
+            &down_full_q,
+            &inp_bf,
+            &sg_full,
+            &su_full,
+            &sa_full,
+            &so_bf,
+            None,
+            m,
+            hidden,
+        )?;
+        pass.commit_wait()?;
+        if round > 0 {
+            gpu_alone_ns[round - 1] = t0.elapsed().as_nanos() as u64;
+        }
+    }
+    drop(down_full_q);
+
+    // 2. Dequantize the single representative layer once for compiling the two
+    //    temporary ANE probe subgraphs, dropping raw gate/up bytes immediately.
+    let mut gate_f32 = vec![0.0f32; expected];
+    crate::gguf::dequantize(gate_ty, &gate_raw, &mut gate_f32)?;
+    drop(gate_raw);
+    let mut up_f32 = vec![0.0f32; expected];
+    crate::gguf::dequantize(up_ty, &up_raw, &mut up_f32)?;
+    drop(up_raw);
+    let mut down_f32 = vec![0.0f32; expected];
+    crate::gguf::dequantize(down_ty, &down_raw, &mut down_f32)?;
+
+    let shared_pool = if plan.dev.supports_h16_external_surfaces() {
+        let surf_bytes = surface_alloc_bytes(hidden, m);
+        AneSharedSurfacePair::create(ctx, &plan.dev.path, surf_bytes, surf_bytes).ok()
+    } else {
+        None
+    };
+
+    // 3. Probe `low_units` and `high_units` sequentially so at most one probe
+    //    ANE program and one sliced `down_s` buffer exist at a time.
+    let probe_point = |ane_units: u32| -> Result<calibration::ChannelPointSamples> {
+        let i_ane = (ane_units as usize) * split_unit;
+        let i_gpu = ff - i_ane;
+
+        let (ga, ua, da) = calibration::slice_f32_channel_range(
+            &gate_f32, &up_f32, &down_f32, hidden, ff, 0, i_ane,
+        )?;
+        let hwx = compile_swiglu_ffn_weights(
+            plan.dev.chip_family,
+            plan.prefill_cfg.quant,
+            m,
+            hidden,
+            i_ane,
+            &ga,
+            &ua,
+            &da,
+        )?;
+        drop((ga, ua, da));
+        let mut prog = AneLinear::load_hwx_with_shared_surfaces(
+            ctx,
+            &plan.dev.path,
+            &hwx,
+            m,
+            hidden,
+            hidden,
+            plan.dmabuf_sync,
+            shared_pool.as_ref(),
+        )?;
+        drop(hwx);
+
+        let g_off = i_ane * gate_full_q.row_bytes;
+        let g_bytes = i_gpu * gate_full_q.row_bytes;
+        let u_off = i_ane * up_full_q.row_bytes;
+        let u_bytes = i_gpu * up_full_q.row_bytes;
+        let gate_s = QWeight::new(
+            gate_full_q.t.view(g_off, &[g_bytes])?,
+            gate_ty,
+            hidden,
+            i_gpu,
+        )?;
+        let up_s =
+            QWeight::new(up_full_q.t.view(u_off, &[u_bytes])?, up_ty, hidden, i_gpu)?;
+        let down_s_raw = calibration::slice_quant_cols(
+            &down_raw, down_ty, hidden, ff, i_ane, i_gpu,
+        )?;
+        let down_s = QWeight::from_bytes(ctx, &down_s_raw, down_ty, i_gpu, hidden)?;
+        drop(down_s_raw);
+
+        let sg = sg_full.view(0, &[m, i_gpu])?;
+        let su = su_full.view(0, &[m, i_gpu])?;
+        let sa = sa_full.view(0, &[m, i_gpu])?;
+
+        let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+        let mut gpu_ns = [0u64; calibration::PROBE_SAMPLES];
+        let mut ane_ns = [0u64; calibration::PROBE_SAMPLES];
+        let mut split_ns = [0u64; calibration::PROBE_SAMPLES];
+
+        // Interleave GPU-slice, ANE-slice, and concurrent split with rotating
+        // order across rounds to cancel clock ramp or thermal drift bias.
+        for round in 0..=calibration::PROBE_SAMPLES {
+            for step in 0..3usize {
+                let kind = (round + step) % 3;
+                let t0 = Instant::now();
+                match kind {
+                    0 => {
+                        let pass = ctx.begin_concurrent()?;
+                        encode_probe_gpu_ffn(
+                            ctx,
+                            &pass,
+                            &gate_s,
+                            &up_s,
+                            &down_s,
+                            &inp_bf,
+                            &sg,
+                            &su,
+                            &sa,
+                            &so_bf,
+                            Some(&sout_f32),
+                            m,
+                            hidden,
+                        )?;
+                        pass.commit_wait()?;
+                    }
+                    1 => {
+                        let pass = ctx.begin_concurrent()?;
+                        dflash2::cast_bf16_to_f32(
+                            ctx,
+                            &pass,
+                            &inp_bf,
+                            &xn_f32,
+                            m * hidden,
+                        )?;
+                        pass.memory_barrier()?;
+                        let next = prog.run(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| c.begin_concurrent(),
+                            &xn_f32,
+                            m,
+                            &[(&sout_f32, 0, hidden)],
+                            |_| Ok(()),
+                        )?;
+                        elementwise::cast_f32_to_bf16(ctx, &next, &sout_f32, &out_bf)?;
+                        next.memory_barrier()?;
+                        next.commit_wait()?;
+                        ring.drain()?;
+                    }
+                    _ => {
+                        let pass = ctx.begin_concurrent()?;
+                        dflash2::cast_bf16_to_f32(
+                            ctx,
+                            &pass,
+                            &inp_bf,
+                            &xn_f32,
+                            m * hidden,
+                        )?;
+                        pass.memory_barrier()?;
+                        let (next, handle) = prog.kick_f32(
+                            ctx,
+                            pass,
+                            &mut ring,
+                            |c| c.begin_concurrent(),
+                            &xn_f32,
+                            m,
+                        )?;
+                        encode_probe_gpu_ffn(
+                            ctx,
+                            &next,
+                            &gate_s,
+                            &up_s,
+                            &down_s,
+                            &inp_bf,
+                            &sg,
+                            &su,
+                            &sa,
+                            &so_bf,
+                            Some(&sout_f32),
+                            m,
+                            hidden,
+                        )?;
+                        let next = prog.finish_f32_add(
+                            ctx,
+                            next,
+                            |c| c.begin_concurrent(),
+                            &sout_f32,
+                            handle,
+                        )?;
+                        elementwise::cast_f32_to_bf16(ctx, &next, &sout_f32, &out_bf)?;
+                        next.memory_barrier()?;
+                        next.commit_wait()?;
+                        ring.drain()?;
+                    }
+                }
+                if round > 0 {
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    match kind {
+                        0 => gpu_ns[round - 1] = ns,
+                        1 => ane_ns[round - 1] = ns,
+                        _ => split_ns[round - 1] = ns,
+                    }
+                }
+            }
+        }
+        ring.wait_all()?;
+        Ok(calibration::ChannelPointSamples { ane_units, gpu_ns, ane_ns, split_ns })
+    };
+
+    let low = probe_point(low_units)?;
+    let high = probe_point(high_units)?;
+
+    let mut samples = calibration::ChannelCalibrationSamples {
+        version: calibration::CHANNEL_CALIBRATION_VERSION,
+        key: plan.cache_key.clone(),
+        units,
+        gpu_alone_ns,
+        low,
+        high,
+        refine: Vec::new(),
+    };
+    if let Ok(initial_fit) = calibration::fit_measured(&samples) {
+        for cand_units in
+            calibration::refinement_units(&initial_fit, units, low_units, high_units)
+        {
+            if let Ok(pt) = probe_point(cand_units) {
+                samples.refine.push(pt);
+            }
+        }
+        if let Some(bracket_units) = calibration::next_bracket_unit(&samples)
+            && let Ok(pt) = probe_point(bracket_units)
+        {
+            samples.refine.push(pt);
+        }
+    }
+
+    Ok(samples)
+}
+
 impl AneDenseFfn {
     /// Probes device capabilities and honors `LILY_ANE_PREFILL` (and
     /// `LILY_ANE_PREFILL_MIXER` / `LILY_ANE_NO_DMABUF`) overrides. When
@@ -2470,134 +3116,73 @@ impl AneDenseFfn {
         gguf: &Gguf,
         cfg: &Qwen36Config,
     ) -> Result<Option<Self>> {
-        let env_prefill = std::env::var("LILY_ANE_PREFILL").ok();
-        let env_mixer = std::env::var("LILY_ANE_PREFILL_MIXER").ok();
-        if let Some(raw) = env_prefill.as_deref()
-            && parse_prefill_env(Some(raw), env_mixer.as_deref()).is_none()
-        {
-            return Ok(None);
-        }
-
-        let no_dmabuf = std::env::var("LILY_ANE_NO_DMABUF")
-            .ok()
-            .and_then(|v| parse_bool_env(&v))
-            .unwrap_or(false);
-        let no_subgraph = std::env::var("LILY_ANE_NO_SUBGRAPH")
-            .ok()
-            .and_then(|v| parse_bool_env(&v))
-            .unwrap_or(false);
-
-        let devs = match probe_devices() {
-            Ok(d) => d,
-            Err(e) => {
-                if env_prefill.is_some() {
-                    eprintln!(
-                        "ane_ffn: probing /dev/accel failed ({e:#}); staying on GPU"
-                    );
-                }
-                return Ok(None);
-            }
-        };
-        let dev = devs.into_iter().find(|d| {
-            d.abi_version == DRM_ANE_ABI_V3
-                && d.supports_h16_in_place()
-                && d.wedged != Some(true)
-                && AneTarget::from_chip_family(d.chip_family).is_ok()
-        });
-        let Some(dev) = dev else {
-            if env_prefill.is_some() {
-                eprintln!(
-                    "ane_ffn: no healthy ABI v3 H16/H17 ANE node found; staying on GPU"
-                );
-            }
+        let Some(plan) = plan_dense_ffn(ctx, gguf, cfg)? else {
+            calibration::clear_staged_channel_calibration();
             return Ok(None);
         };
-
-        let vk_caps = ctx.external_interop_caps();
-        let dmabuf_sync = !no_dmabuf
-            && dev.supports_h16_dmabuf_sync()
-            && vk_caps.dma_buf
-            && vk_caps.queue_family_foreign
-            && vk_caps.sync_file_import
-            && vk_caps.sync_file_export;
-
-        let auto_supported = !ctx.matrix_units() && dmabuf_sync;
-        let Some(prefill_cfg) = resolve_prefill_config(
-            env_prefill.as_deref(),
-            env_mixer.as_deref(),
-            auto_supported,
-        ) else {
-            return Ok(None);
-        };
-        let quant = prefill_cfg.quant;
         let n_layer = cfg.n_layer;
         let hidden = cfg.hidden;
         let ff = cfg.ff_dense;
 
-        let default_chunk_m = if dmabuf_sync && dev.supports_h16_external_surfaces() {
-            DEFAULT_SHARED_POOL_CHUNK_M
+        let staged_samples = if plan.can_calibrate_channel_split(ff) {
+            calibration::take_staged_channel_calibration(&plan.cache_key).or_else(|| {
+                if plan.explicit_calibrate {
+                    match probe_dense_ffn_channel_calibration(ctx, gguf, cfg, &plan) {
+                        Ok(samples) => Some(samples),
+                        Err(e) => {
+                            eprintln!(
+                                "ane_ffn: channel calibration probe failed ({e:#}); keeping default {:.1}%",
+                                100.0 * plan.default_ane_share,
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            })
         } else {
-            DEFAULT_CHUNK_M
+            calibration::clear_staged_channel_calibration();
+            None
         };
-        let chunk_m = std::env::var("LILY_ANE_PREFILL_M")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(default_chunk_m);
-        let min_rows = std::env::var("LILY_ANE_PREFILL_MIN_ROWS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MIN_ROWS);
-        let max_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(n_layer)
-            .min(n_layer);
-        let max_mixer_layers = std::env::var("LILY_ANE_PREFILL_MIXER_LAYERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(max_layers)
-            .min(n_layer);
+        let measured_fit = staged_samples.and_then(|samples| {
+            match calibration::fit_measured(&samples) {
+                Ok(fit) => Some(fit),
+                Err(e) => {
+                    eprintln!(
+                        "ane_ffn: measured channel calibration inconclusive ({e:#}); keeping default {:.1}%",
+                        100.0 * plan.default_ane_share,
+                    );
+                    None
+                }
+            }
+        });
 
-        let split_policy = match calibration::gpu_split_policy_from_env() {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("ane_ffn: {e:#}; keeping full ANE FFN");
-                calibration::SplitPolicy::FullAne
-            }
-        };
-        if split_policy == calibration::SplitPolicy::GpuOnly {
-            eprintln!("ane_ffn: LILY_ANE_GPU_SPLIT=0.0; staying on GPU");
-            return Ok(None);
-        }
-        let default_ane_share =
-            calibration::default_auto_ane_share(dev.chip_family, ctx.matrix_units());
-        // Align `i_ane` to both ANE tiling and every loaded layer's `ffn_down`
-        // GGUF block size so the GPU slice `down[:, i_ane..ff]` is a lossless,
-        // zero-requant raw-block copy even on mixed-quant checkpoints.
-        let mut down_block_values = 1usize;
-        for il in 0..max_layers {
-            let name = format!("blk.{il}.ffn_down.weight");
-            if let Some(info) = gguf.tensor(&name) {
-                let bv = info.ty.block_values();
-                down_block_values =
-                    calibration::lcm(down_block_values, bv).unwrap_or(bv);
-            }
-        }
-        let split_unit = calibration::ane_split_unit(ff, down_block_values);
+        let dev = plan.dev;
+        let dmabuf_sync = plan.dmabuf_sync;
+        let no_subgraph = plan.no_subgraph;
+        let prefill_cfg = plan.prefill_cfg;
+        let quant = prefill_cfg.quant;
+        let chunk_m = plan.chunk_m;
+        let min_rows = plan.min_rows;
+        let max_layers = plan.max_layers;
+        let max_mixer_layers = plan.max_mixer_layers;
+        let split_policy = plan.split_policy;
+        let default_ane_share = plan.default_ane_share;
+        let default_token_ane_share = plan.default_token_ane_share;
+        let split_unit = plan.split_unit;
+
         let (i_ane, i_gpu) =
             if !dmabuf_sync && split_policy == calibration::SplitPolicy::Auto {
                 // Without `dma-buf` + `SYNC_FD` there is no concurrent GPU/ANE overlap.
                 (ff, 0)
             } else {
-                calibration::split_channels_for_share(
+                calibration::choose_measured_channels(
                     ff,
                     split_policy,
                     split_unit,
                     default_ane_share,
-                    None,
-                    None,
+                    measured_fit.as_ref(),
                 )
             };
         if i_ane == 0 {
@@ -2608,10 +3193,26 @@ impl AneDenseFfn {
             return Ok(None);
         }
         if i_gpu > 0 {
+            if let Some(fit) = measured_fit {
+                eprintln!(
+                    "ane_ffn: channel-split enabled ({}, calibrated, u={:.3}): ANE={i_ane}/{ff} ({:.1}%, default {:.1}%), GPU={i_gpu}/{ff} (unit={split_unit})",
+                    split_policy.label(),
+                    fit.model.u,
+                    100.0 * (i_ane as f64) / (ff as f64),
+                    100.0 * default_ane_share,
+                );
+            } else {
+                eprintln!(
+                    "ane_ffn: channel-split enabled ({}): ANE={i_ane}/{ff} ({:.1}%), GPU={i_gpu}/{ff} (unit={split_unit})",
+                    split_policy.label(),
+                    100.0 * (i_ane as f64) / (ff as f64),
+                );
+            }
+        } else if let Some(fit) = measured_fit {
             eprintln!(
-                "ane_ffn: channel-split enabled ({}): ANE={i_ane}/{ff} ({:.1}%), GPU={i_gpu}/{ff} (unit={split_unit})",
-                split_policy.label(),
-                100.0 * (i_ane as f64) / (ff as f64),
+                "ane_ffn: calibrated channel-split selected full ANE ({ff}/{ff}, u={:.3}, default {:.1}%)",
+                fit.model.u,
+                100.0 * default_ane_share,
             );
         }
 
@@ -2890,7 +3491,8 @@ impl AneDenseFfn {
             };
             used_mixer_pool = mixer_pool.is_some();
 
-            for il in 0..max_mixer_layers {
+            for (il, slot) in mixer_layers.iter_mut().enumerate().take(max_mixer_layers)
+            {
                 let (in_proj, out_proj, stopped) = if cfg.recurrent[il] {
                     Self::load_gdn_mixer_layer(
                         ctx,
@@ -2925,7 +3527,7 @@ impl AneDenseFfn {
                 if count > 0 {
                     mixer_loaded_layers += 1;
                     mixer_loaded_projs += count;
-                    mixer_layers[il] = Some(std::cell::RefCell::new(AneMixerLayer {
+                    *slot = Some(std::cell::RefCell::new(AneMixerLayer {
                         in_proj,
                         out_proj,
                     }));
@@ -2945,6 +3547,7 @@ impl AneDenseFfn {
             i_gpu,
             split_policy,
             default_ane_share,
+            default_token_ane_share,
             quant,
             dmabuf_sync,
             ffn_layers,
@@ -3349,7 +3952,7 @@ impl AneDenseFfn {
         calibration::token_split_ane_rows(
             self.dmabuf_sync,
             self.split_policy,
-            self.default_ane_share,
+            self.default_token_ane_share,
             self.chunk_m,
             32,
             128,
@@ -3991,6 +4594,7 @@ pub fn fused_swiglu_fp16_surfaces(
 
 /// Computes `dst[c, r] = gelu_erf(src[c, r])` directly in ANE channel-major
 /// `[1, channels, 1, chunk_m]` 64B-strided FP16 layout with zero transpose.
+#[allow(clippy::excessive_precision)]
 pub fn gelu_erf_fp16_surfaces(
     src_surf: &[u8],
     src_stride: usize,

@@ -475,3 +475,523 @@ fn partial_channel_swiglu_compiles_valid_hwx() {
         }
     }
 }
+
+fn sample_key() -> AneChannelCacheKey {
+    AneChannelCacheKey {
+        vk_fingerprint: "vk-test-m4-v1".to_owned(),
+        ane_driver_name: "ane".to_owned(),
+        ane_driver_desc: "Apple Neural Engine".to_owned(),
+        ane_drm_major: 1,
+        ane_drm_minor: 3,
+        ane_abi_version: 3,
+        ane_chip_family: DRM_ANE_CHIP_H16,
+        ane_cap_flags: 0x3,
+        dmabuf_sync: true,
+        no_subgraph: false,
+        chunk_m: 512,
+        ane_quant: "int4".to_owned(),
+        hidden: 2560,
+        ff: 9216,
+        split_unit: 512,
+        gate_ty: "Q4K".to_owned(),
+        up_ty: "Q4K".to_owned(),
+        down_ty: "Q4K".to_owned(),
+        env_tuning: Vec::new(),
+    }
+}
+
+fn ms_samples(ms: f64) -> [u64; PROBE_SAMPLES] {
+    let ns = (ms * 1e6).round() as u64;
+    [ns; PROBE_SAMPLES]
+}
+
+fn synthetic_samples(
+    units: u32,
+    gpu_alone_ms: f64,
+    g_fn: impl Fn(f64) -> f64,
+    a_fn: impl Fn(f64) -> f64,
+    u_true: f64,
+) -> ChannelCalibrationSamples {
+    let (low_u, high_u) = probe_unit_pair(units).unwrap();
+    let make_pt = |ane_units: u32| {
+        let s = f64::from(ane_units) / f64::from(units);
+        let g = g_fn(s);
+        let a = a_fn(s);
+        let split = a.max(g + u_true * a);
+        ChannelPointSamples {
+            ane_units,
+            gpu_ns: ms_samples(g),
+            ane_ns: ms_samples(a),
+            split_ns: ms_samples(split),
+        }
+    };
+    ChannelCalibrationSamples {
+        version: CHANNEL_CALIBRATION_VERSION,
+        key: sample_key(),
+        units,
+        gpu_alone_ns: ms_samples(gpu_alone_ms),
+        low: make_pt(low_u),
+        high: make_pt(high_u),
+        refine: Vec::new(),
+    }
+}
+
+#[test]
+fn measured_two_point_fit_gpu_bound_ane_bound_and_contention_heavy() {
+    // 1. GPU-bound device (M4 Air profile: fast ANE, slower 10-core GPU, so
+    //    even at high_share=0.78 GPU still dominates). Measuring isolated ANE
+    //    times recovers exact A(s), G(s), and contention u without misattributing
+    //    high.split to ANE.
+    let gpu_bound =
+        synthetic_samples(18, 6.0, |s| 6.0 - 5.7 * s, |s| 0.20 + 1.10 * s, 0.20);
+    let fit_gb = fit_measured(&gpu_bound).unwrap();
+    assert!((fit_gb.model.gpu.at0 - 6.0).abs() < 1e-3);
+    assert!((fit_gb.model.gpu.slope + 5.7).abs() < 1e-3);
+    assert!((fit_gb.model.ane.at0 - 0.20).abs() < 1e-3);
+    assert!((fit_gb.model.ane.slope - 1.10).abs() < 1e-3);
+    assert!((fit_gb.model.u - 0.20).abs() < 1e-3);
+    let (i_ane_gb, i_gpu_gb) = split_channels_for_share(
+        9216,
+        SplitPolicy::Auto,
+        512,
+        DEFAULT_AUTO_ANE_SHARE,
+        Some(&fit_gb.model),
+        Some(fit_gb.gpu_alone_ms),
+    );
+    assert_eq!(i_ane_gb + i_gpu_gb, 9216);
+    assert_eq!(i_ane_gb % 512, 0);
+    // Crossover is near s = 0.888 (~16/18 units = 8192).
+    assert!(
+        (15 * 512..=17 * 512).contains(&i_ane_gb),
+        "expected high ANE allocation on GPU-bound device, got {i_ane_gb}/9216"
+    );
+
+    // 2. ANE-bound device (fast GPU, slower ANE): crossover lies below 0.5 and
+    //    calibrated split shifts most channels back onto the GPU.
+    let ane_bound =
+        synthetic_samples(24, 2.0, |s| 2.0 - 1.8 * s, |s| 0.15 + 3.6 * s, 0.10);
+    let fit_ab = fit_measured(&ane_bound).unwrap();
+    let (i_ane_ab, i_gpu_ab) = split_channels_for_share(
+        12288,
+        SplitPolicy::Auto,
+        512,
+        DEFAULT_AUTO_ANE_SHARE,
+        Some(&fit_ab.model),
+        Some(fit_ab.gpu_alone_ms),
+    );
+    assert_eq!(i_ane_ab + i_gpu_ab, 12288);
+    assert_eq!(i_ane_ab % 512, 0);
+    assert!(
+        i_ane_ab > 0 && i_ane_ab < 12288 / 2,
+        "expected <50% ANE share on ANE-bound device, got {i_ane_ab}/12288"
+    );
+
+    // 3. Extremely slow ANE (neither split nor full ANE beats GPU by >=5%):
+    //    calibration selects GPU-only (0, ff).
+    let ane_too_slow =
+        synthetic_samples(18, 2.0, |s| 2.0 - 1.5 * s, |s| 0.5 + 30.0 * s, 0.2);
+    let fit_slow = fit_measured(&ane_too_slow).unwrap();
+    assert_eq!(
+        split_channels_for_share(
+            9216,
+            SplitPolicy::Auto,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&fit_slow.model),
+            Some(fit_slow.gpu_alone_ms),
+        ),
+        (0, 9216)
+    );
+
+    // 4. Contention-heavy device: strong bandwidth contention u=0.80 pushes
+    //    the split higher than the contention-free optimum; if GPU launch
+    //    overhead + contention makes every split slower than full ANE while
+    //    full ANE still beats GPU-alone, full ANE (ff, 0) wins cleanly.
+    let low_u_s =
+        synthetic_samples(24, 10.0, |s| 10.0 - 9.5 * s, |s| 0.2 + 10.0 * s, 0.05);
+    let high_u_s =
+        synthetic_samples(24, 10.0, |s| 10.0 - 9.5 * s, |s| 0.2 + 10.0 * s, 0.75);
+    let fit_low_u = fit_measured(&low_u_s).unwrap();
+    let fit_high_u = fit_measured(&high_u_s).unwrap();
+    assert!((fit_low_u.model.u - 0.05).abs() < 1e-3);
+    assert!((fit_high_u.model.u - 0.75).abs() < 1e-3);
+    let (ane_low_u, _) = split_channels_for_share(
+        12288,
+        SplitPolicy::Auto,
+        512,
+        DEFAULT_AUTO_ANE_SHARE,
+        Some(&fit_low_u.model),
+        Some(fit_low_u.gpu_alone_ms),
+    );
+    let (ane_high_u, _) = split_channels_for_share(
+        12288,
+        SplitPolicy::Auto,
+        512,
+        DEFAULT_AUTO_ANE_SHARE,
+        Some(&fit_high_u.model),
+        Some(fit_high_u.gpu_alone_ms),
+    );
+    assert!(
+        ane_high_u > ane_low_u,
+        "higher bandwidth contention should shift share higher ({ane_high_u} vs {ane_low_u})"
+    );
+
+    // Full ANE beats every partial split when fixed GPU slice overhead +
+    // contention exceeds A(1.0) = 1.3 ms while GPU-alone is 6.0 ms.
+    let full_ane_wins = synthetic_samples(
+        18,
+        6.0,
+        |s| 6.0 - 4.8 * s, // G(1.0) = 1.2 ms fixed overhead + u*A > 1.3 ms
+        |s| 0.2 + 1.1 * s, // A(1.0) = 1.3 ms
+        0.80,
+    );
+    let fit_full = fit_measured(&full_ane_wins).unwrap();
+    assert_eq!(
+        split_channels_for_share(
+            9216,
+            SplitPolicy::Auto,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&fit_full.model),
+            Some(fit_full.gpu_alone_ms),
+        ),
+        (9216, 0)
+    );
+}
+
+#[test]
+fn measured_fit_rejects_noisy_inverted_and_corrupt_samples() {
+    let base = synthetic_samples(18, 6.0, |s| 6.0 - 5.5 * s, |s| 0.2 + 1.2 * s, 0.2);
+    assert!(fit_measured(&base).is_ok());
+
+    // Single extreme outlier in 5 samples is tolerated (trimmed inner 3 tight).
+    let mut one_spike = base.clone();
+    one_spike.low.gpu_ns[4] = one_spike.low.gpu_ns[0] * 3;
+    assert!(fit_measured(&one_spike).is_ok());
+
+    // Sustained jitter (inner spread > MAX_SAMPLE_SPREAD) is rejected.
+    let mut noisy = base.clone();
+    noisy.low.split_ns = [1_000_000, 1_100_000, 2_000_000, 2_800_000, 3_000_000];
+    assert!(fit_measured(&noisy).is_err());
+
+    // Zero or absurdly huge sample rejected.
+    let mut zero_s = base.clone();
+    zero_s.gpu_alone_ns[2] = 0;
+    assert!(fit_measured(&zero_s).is_err());
+
+    // Inverted GPU scaling (higher ANE share -> slower GPU) rejected.
+    let mut inv_gpu = base.clone();
+    inv_gpu.high.gpu_ns = ms_samples(4.5);
+    inv_gpu.low.gpu_ns = ms_samples(3.0);
+    assert!(fit_measured(&inv_gpu).is_err());
+
+    // Inverted ANE scaling (higher ANE share -> faster ANE) rejected.
+    let mut inv_ane = base.clone();
+    inv_ane.low.ane_ns = ms_samples(1.5);
+    inv_ane.high.ane_ns = ms_samples(1.0);
+    assert!(fit_measured(&inv_ane).is_err());
+
+    // Low GPU slice far slower than GPU-alone rejected.
+    let mut bad_alone = base.clone();
+    bad_alone.gpu_alone_ns = ms_samples(1.0);
+    assert!(fit_measured(&bad_alone).is_err());
+
+    // Impossible concurrent split (much faster than max(gpu, ane)) rejected.
+    let mut bad_split = base.clone();
+    bad_split.low.split_ns = ms_samples(0.5);
+    assert!(fit_measured(&bad_split).is_err());
+
+    // Wrong schema version rejected.
+    let mut bad_ver = base.clone();
+    bad_ver.version = CHANNEL_CALIBRATION_VERSION + 1;
+    assert!(fit_measured(&bad_ver).is_err());
+
+    // Invalid unit ordering rejected.
+    let mut bad_units = base;
+    bad_units.low.ane_units = bad_units.high.ane_units;
+    assert!(fit_measured(&bad_units).is_err());
+}
+
+#[test]
+fn cache_key_invalidates_on_shape_quant_device_and_driver_changes() {
+    let base = sample_key();
+    let base_stem = base.cache_filename_stem();
+    assert_eq!(base_stem, base.clone().cache_filename_stem());
+    assert!(base_stem.starts_with("ane-ffn-channel-v1-"));
+
+    let mut variants: Vec<(&str, AneChannelCacheKey)> = Vec::new();
+    let mut add = |label: &'static str, f: fn(&mut AneChannelCacheKey)| {
+        let mut k = base.clone();
+        f(&mut k);
+        variants.push((label, k));
+    };
+
+    add("hidden", |k| k.hidden = 4096);
+    add("ff", |k| k.ff = 12288);
+    add("split_unit", |k| k.split_unit = 256);
+    add("chunk_m", |k| k.chunk_m = 256);
+    add("ane_quant", |k| k.ane_quant = "int8".to_owned());
+    add("gate_ty", |k| k.gate_ty = "Q8_0".to_owned());
+    add("up_ty", |k| k.up_ty = "Q6K".to_owned());
+    add("down_ty", |k| k.down_ty = "Q6K".to_owned());
+    add("vk_fingerprint", |k| k.vk_fingerprint = "vk-test-m4-v2".to_owned());
+    add("ane_drm_minor", |k| k.ane_drm_minor = 4);
+    add("ane_chip_family", |k| k.ane_chip_family = DRM_ANE_CHIP_H17);
+    add("ane_cap_flags", |k| k.ane_cap_flags = 0x7);
+    add("env_tuning", |k| {
+        k.env_tuning = vec![("LILY_QG_M8_F16".to_owned(), "1".to_owned())]
+    });
+
+    for (label, k) in variants {
+        assert_ne!(
+            k.cache_filename_stem(),
+            base_stem,
+            "cache key failed to invalidate on {label} change"
+        );
+    }
+
+    // Raw JSON persistence round-trip yields identical fit & channel split.
+    let samples =
+        synthetic_samples(18, 6.0, |s| 6.0 - 5.7 * s, |s| 0.2 + 1.1 * s, 0.20);
+    let json = serde_json::to_vec(&samples).unwrap();
+    let restored: ChannelCalibrationSamples = serde_json::from_slice(&json).unwrap();
+    assert_eq!(restored, samples);
+    assert_eq!(fit_measured(&restored).unwrap(), fit_measured(&samples).unwrap());
+}
+
+#[test]
+fn explicit_user_policies_bypass_calibration_and_override_model() {
+    assert!(policy_allows_calibration(SplitPolicy::Auto));
+    assert!(!policy_allows_calibration(SplitPolicy::FullAne));
+    assert!(!policy_allows_calibration(SplitPolicy::GpuOnly));
+    assert!(!policy_allows_calibration(SplitPolicy::Explicit(0.5)));
+
+    assert!(is_explicit_calibrate_env(Some("calibrate"), None));
+    assert!(is_explicit_calibrate_env(None, Some("CALIBRATE")));
+    assert!(!is_explicit_calibrate_env(Some("0.5"), Some("calibrate")));
+    assert!(!is_explicit_calibrate_env(Some("auto"), None));
+    assert!(!is_explicit_calibrate_env(None, None));
+
+    // Even when a measured model is supplied, explicit user policies ignore it.
+    let samples =
+        synthetic_samples(18, 6.0, |s| 6.0 - 5.7 * s, |s| 0.2 + 1.1 * s, 0.20);
+    let fit = fit_measured(&samples).unwrap();
+    assert_eq!(
+        split_channels_for_share(
+            9216,
+            SplitPolicy::Explicit(0.5),
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&fit.model),
+            Some(fit.gpu_alone_ms),
+        ),
+        (9 * 512, 9 * 512)
+    );
+    assert_eq!(
+        split_channels_for_share(
+            9216,
+            SplitPolicy::FullAne,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&fit.model),
+            Some(fit.gpu_alone_ms),
+        ),
+        (9216, 0)
+    );
+    assert_eq!(
+        split_channels_for_share(
+            9216,
+            SplitPolicy::GpuOnly,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&fit.model),
+            Some(fit.gpu_alone_ms),
+        ),
+        (0, 9216)
+    );
+}
+
+#[test]
+fn probe_unit_pair_and_channel_alignment_bounds() {
+    assert_eq!(probe_unit_pair(0), None);
+    assert_eq!(probe_unit_pair(1), None);
+    assert_eq!(probe_unit_pair(2), None);
+    for units in 3u32..=64 {
+        let (low, high) = probe_unit_pair(units).unwrap();
+        assert!(
+            low >= 1 && low < high && high < units,
+            "units={units}: ({low}, {high})"
+        );
+        assert!(low <= high.div_ceil(2), "units={units}: low={low} > ceil({high}/2)");
+    }
+    // Concrete Qwen3.5 dense shapes: 4B (18 units), 9B (24 units), 27B (34 units).
+    assert_eq!(probe_unit_pair(18), Some((7, 14)));
+    assert_eq!(probe_unit_pair(24), Some((10, 19)));
+    assert_eq!(probe_unit_pair(34), Some((14, 27)));
+
+    // Staged handoff consumes only matching key and clears on mismatch.
+    let key_a = sample_key();
+    let mut key_b = sample_key();
+    key_b.ff = 12288;
+    let samples =
+        synthetic_samples(18, 6.0, |s| 6.0 - 5.7 * s, |s| 0.2 + 1.1 * s, 0.20);
+    stage_channel_calibration(samples.clone());
+    assert!(take_staged_channel_calibration(&key_b).is_none());
+    // Mismatch also cleared the slot so a later lookup returns None.
+    assert!(take_staged_channel_calibration(&key_a).is_none());
+    stage_channel_calibration(samples.clone());
+    assert_eq!(take_staged_channel_calibration(&key_a), Some(samples));
+    assert!(take_staged_channel_calibration(&key_a).is_none());
+}
+
+#[test]
+fn refinement_catches_ane_tiling_cliff_and_breaks_ties_toward_smaller_share() {
+    // Reproduce M4 Air Qwen3.5-4B (2560x9216, units=18, unit=512) two-point
+    // observations: linear extrapolation predicts 16/18 (8192), while direct
+    // refinement reveals an ANE tiling cliff at 16/18 vs 15/18 (7680).
+    let mut samples = ChannelCalibrationSamples {
+        version: CHANNEL_CALIBRATION_VERSION,
+        key: sample_key(),
+        units: 18,
+        gpu_alone_ns: ms_samples(32.82),
+        low: ChannelPointSamples {
+            ane_units: 7,
+            gpu_ns: ms_samples(19.66),
+            ane_ns: ms_samples(3.11),
+            split_ns: ms_samples(20.05),
+        },
+        high: ChannelPointSamples {
+            ane_units: 14,
+            gpu_ns: ms_samples(7.36),
+            ane_ns: ms_samples(5.37),
+            split_ns: ms_samples(7.62),
+        },
+        refine: Vec::new(),
+    };
+    let initial = fit_measured(&samples).unwrap();
+    let cands = refinement_units(&initial, 18, 7, 14);
+    assert_eq!(cands, vec![16, 15]);
+
+    // Case 1: ANE hits a tiling cliff at 16/18 (6.65 ms vs 5.95 ms at 15/18).
+    samples.refine = vec![
+        ChannelPointSamples {
+            ane_units: 16,
+            gpu_ns: ms_samples(4.10),
+            ane_ns: ms_samples(6.60),
+            split_ns: ms_samples(6.65),
+        },
+        ChannelPointSamples {
+            ane_units: 15,
+            gpu_ns: ms_samples(5.55),
+            ane_ns: ms_samples(5.68),
+            split_ns: ms_samples(5.95),
+        },
+    ];
+    let refined = fit_measured(&samples).unwrap();
+    assert_eq!(refined.verified_units, Some(15));
+    assert_eq!(
+        choose_measured_channels(
+            9216,
+            SplitPolicy::Auto,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&refined),
+        ),
+        (15 * 512, 3 * 512)
+    );
+    // Explicit user policy still overrides refined calibration.
+    assert_eq!(
+        choose_measured_channels(
+            9216,
+            SplitPolicy::Explicit(0.5),
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&refined),
+        ),
+        (9 * 512, 9 * 512)
+    );
+
+    // Case 2: Within CHUNK_NOISE (2%) tie, prefer smaller ANE share (15 over 16).
+    samples.refine[0].ane_ns = ms_samples(5.85);
+    samples.refine[0].split_ns = ms_samples(5.90);
+    samples.refine[1].split_ns = ms_samples(5.95);
+    let tied = fit_measured(&samples).unwrap();
+    assert_eq!(tied.verified_units, Some(15));
+
+    // Case 3: When 16/18 is decisively faster (> CHUNK_NOISE) than 15/18, pick 16.
+    samples.refine[0].split_ns = ms_samples(5.40);
+    samples.refine[1].split_ns = ms_samples(6.10);
+    let faster16 = fit_measured(&samples).unwrap();
+    assert_eq!(faster16.verified_units, Some(16));
+    assert_eq!(
+        choose_measured_channels(
+            9216,
+            SplitPolicy::Auto,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&faster16),
+        ),
+        (16 * 512, 2 * 512)
+    );
+
+    // Raw JSON round-trip preserves `refine` and produces identical selection.
+    let json = serde_json::to_vec(&samples).unwrap();
+    let roundtrip: ChannelCalibrationSamples = serde_json::from_slice(&json).unwrap();
+    assert_eq!(fit_measured(&roundtrip).unwrap(), faster16);
+
+    // Bracket check: when two-point extrapolation overshoots a cliff (17/18
+    // slower than 16/18, and 15/18 is unprobed), `next_bracket_unit` steps down
+    // to 15/18; once 15/18 is bracketed by 14/18 and 16/18, returns None.
+    let mut unbracketed = ChannelCalibrationSamples {
+        version: CHANNEL_CALIBRATION_VERSION,
+        key: sample_key(),
+        units: 18,
+        gpu_alone_ns: ms_samples(32.80),
+        low: ChannelPointSamples {
+            ane_units: 7,
+            gpu_ns: ms_samples(19.66),
+            ane_ns: ms_samples(3.15),
+            split_ns: ms_samples(20.06),
+        },
+        high: ChannelPointSamples {
+            ane_units: 14,
+            gpu_ns: ms_samples(7.36),
+            ane_ns: ms_samples(4.61),
+            split_ns: ms_samples(7.62),
+        },
+        refine: vec![
+            ChannelPointSamples {
+                ane_units: 17,
+                gpu_ns: ms_samples(2.13),
+                ane_ns: ms_samples(6.98),
+                split_ns: ms_samples(6.89),
+            },
+            ChannelPointSamples {
+                ane_units: 16,
+                gpu_ns: ms_samples(3.87),
+                ane_ns: ms_samples(6.34),
+                split_ns: ms_samples(6.51),
+            },
+        ],
+    };
+    assert_eq!(next_bracket_unit(&unbracketed), Some(15));
+    unbracketed.refine.push(ChannelPointSamples {
+        ane_units: 15,
+        gpu_ns: ms_samples(5.55),
+        ane_ns: ms_samples(4.95),
+        split_ns: ms_samples(5.85),
+    });
+    assert_eq!(next_bracket_unit(&unbracketed), None);
+    let bracketed_fit = fit_measured(&unbracketed).unwrap();
+    assert_eq!(bracketed_fit.verified_units, Some(15));
+    assert_eq!(
+        choose_measured_channels(
+            9216,
+            SplitPolicy::Auto,
+            512,
+            DEFAULT_AUTO_ANE_SHARE,
+            Some(&bracketed_fit),
+        ),
+        (15 * 512, 3 * 512)
+    );
+}
