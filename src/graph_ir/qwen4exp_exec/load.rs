@@ -3562,19 +3562,6 @@ impl Qwen4ExpGraphExec {
 
     #[cfg(target_os = "linux")]
     fn configure_draft_depth(&mut self, ctx: &MetalContext) {
-        if self.loop_sidecar.is_some() {
-            self.default_drafts = 0;
-            return;
-        }
-        let resident = ctx.matrix_units()
-            && self.mtp.is_some()
-            && self.expert_cache.is_none()
-            && self.memory_limit.is_none()
-            && matches!(self.kv_format(), KvFormat::Q8 | KvFormat::Q4)
-            && self.verify_max_drafts == MAX_DRAFTS;
-        if !resident {
-            return;
-        }
         let affine_expert_ok =
             |a: &QuantWeights| matches!(a.bits, 4 | 8) && a.group_size == 64;
         let affine = self.cfg.gguf_down_cols.is_none()
@@ -3618,23 +3605,28 @@ impl Qwen4ExpGraphExec {
                     })
                 })
             });
-        if !resident_q8 && !affine {
-            return;
+        let outcome = resolve_default_draft_depth(DraftDepthConfig {
+            has_loop_sidecar: self.loop_sidecar.is_some(),
+            matrix_units: ctx.matrix_units(),
+            has_mtp: self.mtp.is_some(),
+            dflash2_max_drafts: self.dflash2.as_ref().map(|df| df.config.max_drafts()),
+            expert_cache: self.expert_cache.is_some(),
+            has_memory_limit: self.memory_limit.is_some(),
+            kv_format: self.kv_format(),
+            verify_max_drafts: self.verify_max_drafts,
+            spec_max_drafts: self.spec_max_drafts,
+            current_default_drafts: self.default_drafts,
+            affine,
+            resident_q8,
+            wide_row_invariant: self.wide_row_invariant,
+            draft_gate: self.draft_gate,
+            adaptive_depth: adaptive_depth_env(),
+        });
+        self.default_drafts = outcome.default_drafts;
+        if outcome.set_mtp_wide_row_invariant {
+            self.mtp_wide_row_invariant = true;
         }
-        if resident_q8 && self.dflash2.is_none() {
-            self.default_drafts = 3;
-        }
-        if !(affine || self.wide_row_invariant) || !adaptive_depth_env() {
-            return;
-        }
-        let wide = GEMV_MAX_ROWS_WIDE - 1;
-        self.default_drafts = match &self.dflash2 {
-            Some(df) if self.draft_gate => wide.min(df.config.max_drafts()),
-            Some(_) => return,
-            None => wide,
-        };
-        self.mtp_wide_row_invariant = true;
-        self.spec_max_drafts = self.spec_max_drafts.max(self.default_drafts);
+        self.spec_max_drafts = outcome.spec_max_drafts;
     }
 
     fn trunk_wide_row_invariant(
@@ -3928,4 +3920,106 @@ fn resolve_copy_verify_max(
         gdn_max_rows,
         dflash2_mat_cap,
     )
+}
+
+/// Inputs governing default speculative draft depth selection for a loaded
+/// [`Qwen4ExpGraphExec`]. Kept free of GPU handles so host unit tests can
+/// cover resident GGUF (`Q4_K`/`Q5_K`/`Q6_K`/`IQ4_XS`/`Q8_0`), DFlash2-only,
+/// affine, expert-cache, loop-sidecar, and non-NAX configurations directly.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct DraftDepthConfig {
+    pub(super) has_loop_sidecar: bool,
+    pub(super) matrix_units: bool,
+    pub(super) has_mtp: bool,
+    pub(super) dflash2_max_drafts: Option<usize>,
+    pub(super) expert_cache: bool,
+    pub(super) has_memory_limit: bool,
+    pub(super) kv_format: KvFormat,
+    pub(super) verify_max_drafts: usize,
+    pub(super) spec_max_drafts: usize,
+    pub(super) current_default_drafts: usize,
+    pub(super) affine: bool,
+    pub(super) resident_q8: bool,
+    pub(super) wide_row_invariant: bool,
+    pub(super) draft_gate: bool,
+    pub(super) adaptive_depth: bool,
+}
+
+/// Resolved default draft depth and speculative cap updates produced by
+/// [`resolve_default_draft_depth`].
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DraftDepthOutcome {
+    pub(super) default_drafts: usize,
+    pub(super) spec_max_drafts: usize,
+    pub(super) set_mtp_wide_row_invariant: bool,
+}
+
+/// Pure host decision logic for [`Qwen4ExpGraphExec::configure_draft_depth`].
+///
+/// Resident Qwen4 GGUF checkpoints with wide verify support (`Q4_K`, `Q5_K`,
+/// `Q6_K`, `IQ4_XS`, `Q8_0`) and a loaded DFlash2 assistant select up to
+/// `GEMV_MAX_ROWS_WIDE - 1` (`7`) default drafts when confidence gating and
+/// adaptive depth are active, even when no MTP head is loaded. Preserves
+/// existing loop-sidecar, non-NAX, expert-cache, affine, resident-Q8 MTP, and
+/// `--mtp-drafts 0` (`spec_max_drafts == 0`) behavior.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn resolve_default_draft_depth(cfg: DraftDepthConfig) -> DraftDepthOutcome {
+    if cfg.has_loop_sidecar {
+        return DraftDepthOutcome {
+            default_drafts: 0,
+            spec_max_drafts: cfg.spec_max_drafts,
+            set_mtp_wide_row_invariant: false,
+        };
+    }
+    let unchanged = DraftDepthOutcome {
+        default_drafts: cfg.current_default_drafts,
+        spec_max_drafts: cfg.spec_max_drafts,
+        set_mtp_wide_row_invariant: false,
+    };
+    let has_drafter = cfg.has_mtp || cfg.dflash2_max_drafts.is_some();
+    let resident = cfg.matrix_units
+        && has_drafter
+        && cfg.spec_max_drafts > 0
+        && !cfg.expert_cache
+        && !cfg.has_memory_limit
+        && matches!(cfg.kv_format, KvFormat::Q8 | KvFormat::Q4)
+        && cfg.verify_max_drafts == MAX_DRAFTS;
+    if !resident {
+        return unchanged;
+    }
+    let resident_gguf_dflash2 =
+        cfg.dflash2_max_drafts.is_some() && cfg.wide_row_invariant;
+    if !cfg.resident_q8 && !cfg.affine && !resident_gguf_dflash2 {
+        return unchanged;
+    }
+    let mut default_drafts = cfg.current_default_drafts;
+    if cfg.resident_q8 && cfg.dflash2_max_drafts.is_none() {
+        default_drafts = 3;
+    }
+    if !(cfg.affine || cfg.wide_row_invariant) || !cfg.adaptive_depth {
+        return DraftDepthOutcome {
+            default_drafts,
+            spec_max_drafts: cfg.spec_max_drafts,
+            set_mtp_wide_row_invariant: false,
+        };
+    }
+    let wide = GEMV_MAX_ROWS_WIDE - 1;
+    let next_default = match cfg.dflash2_max_drafts {
+        Some(df_max) if cfg.draft_gate => wide.min(df_max),
+        Some(_) => {
+            return DraftDepthOutcome {
+                default_drafts,
+                spec_max_drafts: cfg.spec_max_drafts,
+                set_mtp_wide_row_invariant: false,
+            };
+        }
+        None => wide,
+    };
+    DraftDepthOutcome {
+        default_drafts: next_default,
+        spec_max_drafts: cfg.spec_max_drafts.max(next_default),
+        set_mtp_wide_row_invariant: true,
+    }
 }

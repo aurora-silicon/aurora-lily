@@ -181,6 +181,41 @@ impl Qwen4BatchDraftScratch {
 const DEFAULT_WIDE_VERIFY_CLIFF: f32 = crate::env_tuning::WIDE_VERIFY_CLIFF_DEFAULT;
 const WIDE_VERIFY_MARGINAL_RATIO: f32 = 0.45;
 
+/// Measured single-pass (`n <= 16`) marginal verify cost for resident GGUF
+/// NAX batches (`qg_cmat_q8_0` + `hc_read_fast_q8_0` + `lm_head` stay flat
+/// across `m = 9..=16`, while chunked `down2` MoE adds ~3-4% per row over a
+/// `c=4` plain batch). Using solo `VerifyCost::DEFAULT` (`0.16`) over-pruned
+/// `c=4` batches down to ~2.1 drafts/req even at 95%+ acceptance.
+pub(crate) const GGUF_BATCH_VERIFY_COST: VerifyCost =
+    VerifyCost { first: 1.04, marginal: 0.04 };
+
+/// Computes `(effective_spare, per_req_draft_cap)` for GGUF batched DFlash2
+/// drafting (`2..=DEFAULT_MAX_BATCH` sessions).
+///
+/// On GGUF NAX, `n = 16` (`GEMV_MAX_ROWS_CMAT`) is the exact single-pass
+/// ceiling of `qg_cmat_q8_0`, `hc_read_fast_q8_0`, and `lm_head`; crossing
+/// `16 -> 17..32` doubles all dense/HC/`lm_head` passes (+14 ms/step) and
+/// regresses `c=4` throughput. Bounding neural batched verify to `n <= 16`
+/// and capping each request's DFlash2 `lm_head` draft pass to `effective_spare`
+/// (with `ceil(effective_spare / active_count)` per request) eliminates wasted
+/// `lm_head` reads in `run_dflash2_draft_batch` while keeping full 7-draft
+/// depth at `c <= 2` (`16` rows) and optimal 3-draft depth at `c = 4` (`16`
+/// rows).
+pub(crate) fn gguf_batch_draft_plan(
+    total_spare: usize,
+    batch_width: usize,
+    active_count: usize,
+) -> (usize, usize) {
+    let narrow_spare =
+        crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT.saturating_sub(batch_width);
+    let effective_spare = total_spare.min(narrow_spare);
+    if effective_spare == 0 || active_count == 0 {
+        return (0, 0);
+    }
+    let per_req_cap = effective_spare.div_ceil(active_count);
+    (effective_spare, per_req_cap)
+}
+
 #[inline]
 fn wide_verify_cliff_env() -> f32 {
     crate::env_tuning::knobs().wide_verify_cliff
@@ -505,6 +540,8 @@ impl Qwen4ExpGraphExec {
         };
         let base = if self.cfg.num_experts >= 512 {
             VerifyCost::LARGE_MOE
+        } else if self.cfg.gguf_down_cols.is_some() && self.wide_row_invariant {
+            GGUF_BATCH_VERIFY_COST
         } else {
             VerifyCost::DEFAULT
         };
@@ -587,6 +624,31 @@ impl Qwen4ExpGraphExec {
             return Ok(None);
         }
 
+        let total_rows = self.max_verify_batch_rows(bs, Some(bsc));
+        let (raw_spare, batch_width) = match budget {
+            Some((spare, width)) => {
+                let bw = width.max(requests.len());
+                (spare.min(total_rows.saturating_sub(bw)), bw)
+            }
+            None => (total_rows.saturating_sub(requests.len()), requests.len()),
+        };
+        let total_spare =
+            if self.cfg.gguf_down_cols.is_some() && self.wide_row_invariant {
+                let (eff_spare, per_req_cap) =
+                    gguf_batch_draft_plan(raw_spare, batch_width, active_count);
+                if eff_spare == 0 || per_req_cap == 0 {
+                    return Ok(None);
+                }
+                max_n = 0;
+                for c in &mut caps {
+                    *c = (*c).min(per_req_cap);
+                    max_n = max_n.max(*c);
+                }
+                eff_spare
+            } else {
+                raw_spare
+            };
+
         let mut df_reqs = Vec::with_capacity(requests.len());
         for (req, &cap) in requests.iter().zip(&caps) {
             let dst = req
@@ -618,14 +680,6 @@ impl Qwen4ExpGraphExec {
             |pass, ids, x| self.embed_draft_rows(ctx, pass, ids, x),
         )?;
 
-        let total_rows = self.max_verify_batch_rows(bs, Some(bsc));
-        let (total_spare, batch_width) = match budget {
-            Some((spare, width)) => {
-                let bw = width.max(requests.len());
-                (spare.min(total_rows.saturating_sub(bw)), bw)
-            }
-            None => (total_rows.saturating_sub(requests.len()), requests.len()),
-        };
         let gate = self.batch_verify_cost_gate(max_n);
         let (tokens, _alloc) = select_wide_verify_budget(
             &proposals,
@@ -683,6 +737,81 @@ impl Qwen4ExpGraphExec {
                 }
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hc_read_verify_batch(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        hc: &HcW,
+        hyper: &Tensor,
+        out: &HcScratch,
+        m: usize,
+        dequant: &Tensor,
+        prev_branch: Option<&Tensor>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let (h, g) = (self.cfg.hidden_size, self.cfg.hc_count);
+            if m > crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT
+                && !self.hc_unfused
+                && let Some((down, up, inject)) = hc.gguf_parts()
+                && crate::kernels::qwen_gguf::hc_read_fast_supports(
+                    ctx, down, up, inject, h, g,
+                )
+                && crate::kernels::qwen_gguf::hc_read_fast_max_rows(
+                    ctx, down, up, inject, &out.hn, &out.act, h, g,
+                ) == crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT
+                && hyper.binding().1.is_multiple_of(16)
+                && hc.norm.binding().1.is_multiple_of(16)
+                && out.hn.binding().1.is_multiple_of(16)
+                && prev_branch.is_none_or(|b| b.binding().1.is_multiple_of(16))
+            {
+                let chunk = crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT;
+                for r0 in (0..m).step_by(chunk) {
+                    let rc = chunk.min(m - r0);
+                    let hyper_r = slice_rows(hyper, r0, rc)?;
+                    let hn_r = slice_rows(&out.hn, r0, rc)?;
+                    let act_r = slice_rows(&out.act, r0, rc)?;
+                    let inj_r = slice_rows(&out.inj, r0, rc)?;
+                    let mixed_r = slice_rows(&out.mixed, r0, rc)?;
+                    let prev_r =
+                        prev_branch.map(|b| slice_rows(b, r0, rc)).transpose()?;
+                    crate::kernels::qwen_gguf::hc_read_fast_q8_0(
+                        ctx,
+                        pass,
+                        &hyper_r,
+                        prev_r.as_ref(),
+                        &hc.norm,
+                        down,
+                        inject,
+                        up,
+                        &hn_r,
+                        &act_r,
+                        &inj_r,
+                        &mixed_r,
+                        h,
+                        g,
+                        self.cfg.rms_norm_eps,
+                        NORM_WEIGHT_BIAS,
+                        rc,
+                    )?;
+                }
+                return pass.level_barrier(&[&out.mixed]);
+            }
+        }
+        self.hc_read_rows_with_inject(
+            ctx,
+            pass,
+            hc,
+            hyper,
+            out,
+            m,
+            dequant,
+            prev_branch,
+            true,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1380,7 +1509,7 @@ impl Qwen4ExpGraphExec {
         let pass = if forced_serial {
             ctx.begin()?
         } else if cfg!(target_os = "linux")
-            && self.cfg.gguf_down_cols.is_none()
+            && (self.cfg.gguf_down_cols.is_none() || self.wide_row_invariant)
             && ctx.matrix_units()
             && n <= BATCH_VERIFY_MAX_ROWS
         {
@@ -1402,8 +1531,22 @@ impl Qwen4ExpGraphExec {
         pass.level_barrier(&[&ps.hyper])?;
 
         let mut gdn_index = 0usize;
+        let mut pending_branch_inject = false;
         for (li, layer) in self.layers.iter().enumerate() {
             if let (Some(w), Some(p)) = (&layer.ple, &ps.ple) {
+                if pending_branch_inject {
+                    hc_inject_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        &ps.branch_out,
+                        &ps.hc.inj,
+                        h,
+                        g,
+                    )?;
+                    pass.level_barrier(&[&ps.hyper])?;
+                    pending_branch_inject = false;
+                }
                 let ple_cfg = cfg.ple.as_ref().context("PLE weights without config")?;
                 let wide = cfg.hc_width();
                 let eps = cfg.rms_norm_eps;
@@ -1491,7 +1634,7 @@ impl Qwen4ExpGraphExec {
                 pass.level_barrier(&[&ps.hyper])?;
             }
 
-            self.hc_read_rows_with_inject(
+            self.hc_read_verify_batch(
                 ctx,
                 &pass,
                 &layer.attn_hc,
@@ -1499,9 +1642,9 @@ impl Qwen4ExpGraphExec {
                 &ps.hc,
                 n,
                 dequant,
-                None,
-                true,
+                pending_branch_inject.then_some(&ps.branch_out),
             )?;
+            pending_branch_inject = false;
             if let Some(tap) = df.config.tap_index_at_layer_entry(li) {
                 pack_aux_bf16(ctx, &pass, &ps.hc.mixed, aux_buf, h, k_taps, tap, 0, n)?;
             }
@@ -1758,23 +1901,15 @@ impl Qwen4ExpGraphExec {
                     )?
                 }
             };
-            if mixer_injected {
+            let mlp_prev_branch = if mixer_injected {
                 pass.level_barrier(&[&ps.hyper])?;
+                None
             } else {
                 pass.level_barrier(&[&ps.branch_out])?;
-                hc_inject_bf16(
-                    ctx,
-                    &pass,
-                    &ps.hyper,
-                    &ps.branch_out,
-                    &ps.hc.inj,
-                    h,
-                    g,
-                )?;
-                pass.level_barrier(&[&ps.hyper])?;
-            }
+                Some(&ps.branch_out)
+            };
 
-            self.hc_read_rows_with_inject(
+            self.hc_read_verify_batch(
                 ctx,
                 &pass,
                 &layer.mlp_hc,
@@ -1782,8 +1917,7 @@ impl Qwen4ExpGraphExec {
                 &ps.hc,
                 n,
                 dequant,
-                None,
-                true,
+                mlp_prev_branch,
             )?;
             let moe_injected = prefill_moe(
                 ctx,
@@ -1802,30 +1936,35 @@ impl Qwen4ExpGraphExec {
                 },
                 &ps.moe,
             )?;
-            if moe_injected {
-                pass.level_barrier(&[&ps.hyper])?;
-            } else {
-                pass.level_barrier(&[&ps.branch_out])?;
-                hc_inject_bf16(
-                    ctx,
-                    &pass,
-                    &ps.hyper,
-                    &ps.branch_out,
-                    &ps.hc.inj,
-                    h,
-                    g,
-                )?;
-                pass.level_barrier(&[&ps.hyper])?;
-            }
             if let Some(tap) = df.config.tap_index_at_layer_exit(li) {
+                if moe_injected {
+                    pass.level_barrier(&[&ps.hyper])?;
+                } else {
+                    pass.level_barrier(&[&ps.branch_out])?;
+                    hc_inject_bf16(
+                        ctx,
+                        &pass,
+                        &ps.hyper,
+                        &ps.branch_out,
+                        &ps.hc.inj,
+                        h,
+                        g,
+                    )?;
+                    pass.level_barrier(&[&ps.hyper])?;
+                }
                 pack_aux_hc_mean_bf16(
                     ctx, &pass, &ps.hyper, aux_buf, h, g, k_taps, tap, 0, n,
                 )?;
                 pass.level_barrier(&[aux_buf])?;
+            } else if moe_injected {
+                pass.level_barrier(&[&ps.hyper])?;
+            } else {
+                pass.level_barrier(&[&ps.branch_out])?;
+                pending_branch_inject = true;
             }
         }
 
-        self.hc_read_rows_with_inject(
+        self.hc_read_verify_batch(
             ctx,
             &pass,
             &self.final_mixer,
@@ -1833,8 +1972,7 @@ impl Qwen4ExpGraphExec {
             &ps.hc,
             n,
             dequant,
-            None,
-            true,
+            pending_branch_inject.then_some(&ps.branch_out),
         )?;
         let logits_cap = bsc.verify_logits.shape()[0];
         let head_chunk = match &self.lm_head {

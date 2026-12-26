@@ -3,7 +3,7 @@
 //! (router → top-k → counting sort → grouped GEMMs → combine), plus the
 //! scratch buffers both paths own.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 
 use crate::kernels::elementwise::{
     gather_rows_bf16, silu_mul_bf16, silu_mul_rows_bf16, split_cols_bf16,
@@ -350,12 +350,100 @@ pub(crate) fn linear_gemv_sets(
     Ok(())
 }
 
+/// Maximum row count routed through chunked cooperative-matrix GGUF GEMV
+/// (`qg_cmat_q8_0` / `qg_cmat_bf16`, `<= 16` rows per chunk) on NAX GPUs
+/// before handing off to the larger-tile `qg_gemm_q8_0_nt_nax_i8_direct` /
+/// BF16 prefill GEMMs. Measured on M5 Max (2026-12-26): at `m = 20..32`,
+/// `qg_gemm_q8_0_nt_nax_i8_direct` (64x64 tile, zero split-K) underfills 40
+/// cores and takes 29.0 ms vs 8.8..10.8 ms for two balanced `qg_cmat_q8_0`
+/// chunks.
+#[cfg(target_os = "linux")]
+pub(crate) const GGUF_CMAT_CHUNK_MAX_ROWS: usize = 64;
+
+/// Splits `m` (`17..=64`) into `<= 4` even-offset row chunks of size `<= 16`
+/// so balanced `m = 20..=32` shapes keep every chunk in `9..=16` (routing both
+/// halves to `qg_cmat_q8_0` / `qg_cmat_bf16` rather than leaving a 5..8-row
+/// tail on the slower wide `r1_i8_m5..m8` GEMV), while `m = 17..=19` pairs a
+/// full 16-row CMAT chunk with a fast `1..=3`-row tail.
+#[cfg(target_os = "linux")]
+pub(crate) fn gguf_cmat_chunk_plan(m: usize) -> ([usize; 4], usize) {
+    let mut chunks = [0usize; 4];
+    let mut len = 0usize;
+    let mut rem = m;
+    while rem > 32 && len < 2 {
+        chunks[len] = qwen_gguf::GEMV_MAX_ROWS_CMAT;
+        len += 1;
+        rem -= qwen_gguf::GEMV_MAX_ROWS_CMAT;
+    }
+    if rem <= qwen_gguf::GEMV_MAX_ROWS_CMAT {
+        chunks[len] = rem;
+        len += 1;
+    } else if rem <= 19 {
+        chunks[len] = qwen_gguf::GEMV_MAX_ROWS_CMAT;
+        chunks[len + 1] = rem - qwen_gguf::GEMV_MAX_ROWS_CMAT;
+        len += 2;
+    } else {
+        let first = rem.div_ceil(2).next_multiple_of(2);
+        chunks[len] = first;
+        chunks[len + 1] = rem - first;
+        len += 2;
+    }
+    (chunks, len)
+}
+
+#[cfg(target_os = "linux")]
+fn gguf_project_sets_cmat_chunked(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    a: &Tensor,
+    gguf: &[(&GgufLinear, &Tensor)],
+    m: usize,
+) -> Result<bool> {
+    if !ctx.matrix_units()
+        || m <= qwen_gguf::GEMV_MAX_ROWS_CMAT
+        || m > GGUF_CMAT_CHUNK_MAX_ROWS
+        || a.dtype() != DType::BF16
+        || a.shape().len() != 2
+    {
+        return Ok(false);
+    }
+    let k = a.shape()[1];
+    if !k.is_multiple_of(32) || !gguf.iter().all(|(_, y)| y.dtype() == DType::BF16) {
+        return Ok(false);
+    }
+    let (chunks, n_chunks) = gguf_cmat_chunk_plan(m);
+    for &rows in &chunks[..n_chunks] {
+        if rows > qwen_gguf::GEMV_MAX_ROWS
+            && !gguf.iter().all(|(g, _)| {
+                g.parts.iter().all(|p| qwen_gguf::gemv_supports_part(ctx, p, a, rows))
+            })
+        {
+            return Ok(false);
+        }
+    }
+    let mut r0 = 0usize;
+    for &rows in &chunks[..n_chunks] {
+        let a_r = a.view(r0 * k, &[rows, k])?;
+        let mut y_views: Vec<Tensor> = Vec::with_capacity(gguf.len());
+        for &(g, y) in gguf {
+            let n_total = g.out_features();
+            y_views.push(y.view(r0 * n_total, &[rows * n_total])?);
+        }
+        let chunk_sets: Vec<(&GgufLinear, &Tensor)> =
+            gguf.iter().zip(y_views.iter()).map(|(&(g, _), yr)| (g, yr)).collect();
+        gguf_gemv_sets(ctx, pass, &a_r, &chunk_sets, rows)?;
+        r0 += rows;
+    }
+    Ok(true)
+}
+
 /// Up to [`qwen_gguf::GEMV_MAX_ROWS`] rows (or [`qwen_gguf::GEMV_MAX_ROWS_WIDE`]
-/// / [`qwen_gguf::GEMV_MAX_ROWS_CMAT`] when every part supports it) of `a`
-/// through GGUF layers that read it, by the GEMV in as few dispatches as their
-/// types and widths allow (dispatches of one level run one after another here);
-/// `false`, with nothing encoded, for more rows or affine weights (the caller
-/// then projects them one by one).
+/// / [`qwen_gguf::GEMV_MAX_ROWS_CMAT`] when every part supports it, and
+/// chunked `<= 16`-row CMAT dispatches up to [`GGUF_CMAT_CHUNK_MAX_ROWS`] on
+/// NAX GPUs) of `a` through GGUF layers that read it, by the GEMV in as few
+/// dispatches as their types and widths allow (dispatches of one level run one
+/// after another here); `false`, with nothing encoded, for more rows or affine
+/// weights (the caller then projects them one by one).
 pub(crate) fn gguf_project_sets(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -363,9 +451,6 @@ pub(crate) fn gguf_project_sets(
     sets: &[(&LinearWeights, &Tensor)],
 ) -> Result<bool> {
     let m = a.shape()[0];
-    if m > qwen_gguf::GEMV_MAX_ROWS_CMAT {
-        return Ok(false);
-    }
     let Some(gguf) = sets
         .iter()
         .map(|(w, y)| w.gguf().map(|g| (g, *y)))
@@ -373,6 +458,14 @@ pub(crate) fn gguf_project_sets(
     else {
         return Ok(false);
     };
+    #[cfg(target_os = "linux")]
+    if m > qwen_gguf::GEMV_MAX_ROWS_CMAT {
+        return gguf_project_sets_cmat_chunked(ctx, pass, a, &gguf, m);
+    }
+    #[cfg(not(target_os = "linux"))]
+    if m > qwen_gguf::GEMV_MAX_ROWS_CMAT {
+        return Ok(false);
+    }
     if m > qwen_gguf::GEMV_MAX_ROWS
         && !gguf.iter().all(|(g, _)| {
             g.parts.iter().all(|p| qwen_gguf::gemv_supports_part(ctx, p, a, m))
@@ -750,6 +843,10 @@ fn gguf_project_mat(
         && g.parts.iter().all(|p| qwen_gguf::gemv_supports_part(ctx, p, a, m));
     if wide_ok {
         return gguf_gemv_sets(ctx, pass, a, &[(g, c)], m);
+    }
+    #[cfg(target_os = "linux")]
+    if gguf_project_sets_cmat_chunked(ctx, pass, a, &[(g, c)], m)? {
+        return Ok(());
     }
     // Repacked Q8_0 weights cannot take the raw dequant/sgemm fallbacks
     // below: use the INT8 prefill GEMM when eligible, else chunk through
@@ -2466,9 +2563,90 @@ fn gguf_decode_moe(
     Ok(false)
 }
 
-/// Rows from which GGUF experts in prefill take the grouped GEMMs on the
-/// matrix units rather than the gathers.
-const GGUF_GROUPED_MIN_ROWS: usize = 16;
+/// Rows from which GGUF experts in prefill/verify take the grouped GEMMs on
+/// the matrix units rather than chunked `gate_up2` + `down2` gathers.
+/// Measured on M5 Max (2026-12-26) across `m = 8..=32` on `Qwen4-35B-A3B`:
+/// chunked `down2` beats grouped NAX from `m = 9` through `m = 20` (-2.1 to
+/// -5.2 ms), ties at `m = 24` (43.3 vs 43.6 ms), and grouped NAX wins from
+/// `m >= 28` (-2.7 to -4.2 ms).
+pub(crate) const GGUF_GROUPED_MIN_ROWS: usize = 24;
+
+/// High-level routing tier chosen by [`gguf_prefill_moe`] for `m` rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GgufMoeRoute {
+    VerifyGrouped,
+    GroupedSgemm,
+    GroupedI8,
+    GroupedMixedDownI8,
+    GroupedBf16,
+    UngroupedChunkedDown,
+    UngroupedDirect,
+}
+
+/// Pure host routing decision for [`gguf_prefill_moe`], kept separate from
+/// GPU handles so unit tests can verify `m = 1..=8`, `m = 9..=23` (chunked
+/// `down2`), and `m >= 24` (grouped NAX) directly.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn select_gguf_moe_route(
+    m: usize,
+    verify_grouped_ok: bool,
+    g16_sgemm_ok: bool,
+    grouped_i8_ok: bool,
+    grouped_mixed_down_i8_ok: bool,
+    grouped_bf16_ok: bool,
+    inline_slot: bool,
+    down_ty: crate::gguf::GgmlType,
+    inter: usize,
+) -> GgufMoeRoute {
+    if verify_grouped_ok {
+        return GgufMoeRoute::VerifyGrouped;
+    }
+    if g16_sgemm_ok && m >= 8 {
+        return GgufMoeRoute::GroupedSgemm;
+    }
+    if m >= GGUF_GROUPED_MIN_ROWS {
+        if grouped_i8_ok {
+            return GgufMoeRoute::GroupedI8;
+        }
+        if grouped_mixed_down_i8_ok {
+            return GgufMoeRoute::GroupedMixedDownI8;
+        }
+        if grouped_bf16_ok {
+            return GgufMoeRoute::GroupedBf16;
+        }
+    }
+    if !inline_slot
+        && m > qwen_gguf::GEMV_MAX_ROWS_WIDE
+        && gguf_ungrouped_down_chunk_rows(down_ty, inter).is_some()
+    {
+        GgufMoeRoute::UngroupedChunkedDown
+    } else {
+        GgufMoeRoute::UngroupedDirect
+    }
+}
+
+/// Maximum rows per chunk for ungrouped `moe_down_slotted` / `moe_down_hc_inject`
+/// when `m > GEMV_MAX_ROWS_WIDE` (`m = 9..=23`) so `Q6_K` (`<= 4` rows) and
+/// `Q4_K`/`Q5_K`/`Q8_0`/`IQ4_XS`/`BF16` (`<= 8` rows) stay on the fast
+/// `qg_g16_moe_down2_*` kernels instead of falling onto scalar
+/// `qg_moe_down_*`.
+pub(crate) fn gguf_ungrouped_down_chunk_rows(
+    down_ty: crate::gguf::GgmlType,
+    inter: usize,
+) -> Option<usize> {
+    if inter != 512 {
+        return None;
+    }
+    match down_ty {
+        crate::gguf::GgmlType::Q6K => Some(qwen_gguf::GEMV_MAX_ROWS),
+        crate::gguf::GgmlType::Q8_0
+        | crate::gguf::GgmlType::Q4K
+        | crate::gguf::GgmlType::Q5K
+        | crate::gguf::GgmlType::Iq4Xs
+        | crate::gguf::GgmlType::Bf16 => Some(qwen_gguf::GEMV_MAX_ROWS_WIDE),
+        _ => None,
+    }
+}
 
 /// [`prefill_moe`] over GGUF weights: the router and the shared expert by
 /// [`project_mat`], the routed experts of every row through the decode
@@ -2533,8 +2711,57 @@ fn gguf_prefill_moe(
             &ms.router_logits,
             io.dequant,
         )?;
-        project_mat(ctx, pass, io.x, &shared.gate_proj, io.mlp_gate, io.dequant)?;
-        project_mat(ctx, pass, io.x, &shared.up_proj, io.mlp_up, io.dequant)?;
+        #[cfg(target_os = "linux")]
+        let shared_i8_batched = qwen_gguf::i8_dense_enabled(ctx)
+            && io.x.dtype() == DType::BF16
+            && io.x.shape().len() == 2
+            && io.x.shape()[1].is_multiple_of(64)
+            && io.mlp_gate.dtype() == DType::BF16
+            && io.mlp_up.dtype() == DType::BF16
+            && qwen_gguf::gemm_q8_0_i8_scratch_bytes(m, io.x.shape()[1])
+                .is_some_and(|need| io.dequant.byte_len() >= need)
+            && shared.gate_proj.out_features() + shared.up_proj.out_features()
+                >= I8_DENSE_MIN_N
+            && [(&shared.gate_proj, io.mlp_gate), (&shared.up_proj, io.mlp_up)]
+                .iter()
+                .all(|(w, _)| {
+                    w.gguf().is_some_and(|g| {
+                        !g.parts.is_empty()
+                            && g.parts.iter().all(|p| {
+                                p.ty == crate::gguf::GgmlType::Q8_0
+                                    && p.cols == io.x.shape()[1]
+                            })
+                    })
+                });
+        #[cfg(not(target_os = "linux"))]
+        let shared_i8_batched = false;
+        if shared_i8_batched {
+            #[cfg(target_os = "linux")]
+            if let (Some(g_gate), Some(g_up)) =
+                (shared.gate_proj.gguf(), shared.up_proj.gguf())
+            {
+                qwen_gguf::gemm_q8_0_i8_sets(
+                    ctx,
+                    pass,
+                    io.x,
+                    &[
+                        (g_gate.parts.as_slice(), io.mlp_gate),
+                        (g_up.parts.as_slice(), io.mlp_up),
+                    ],
+                    io.dequant,
+                )?;
+                apply_linear_sets_lora(
+                    ctx,
+                    pass,
+                    io.x,
+                    &[(&shared.gate_proj, io.mlp_gate), (&shared.up_proj, io.mlp_up)],
+                    m,
+                )?;
+            }
+        } else {
+            project_mat(ctx, pass, io.x, &shared.gate_proj, io.mlp_gate, io.dequant)?;
+            project_mat(ctx, pass, io.x, &shared.up_proj, io.mlp_up, io.dequant)?;
+        }
         project_mat(ctx, pass, io.x, &moe_w.shared_gate, &ms.shared_gate, io.dequant)?;
     }
     pass.level_barrier(&[&ms.router_logits, io.mlp_gate, io.mlp_up, &ms.shared_gate])?;
@@ -2669,41 +2896,156 @@ fn gguf_prefill_moe(
         )?;
         resolve_experts_wait(pass, pending_experts)?;
     }
-    if let Some(sc) = verify_grouped_sc {
-        if !shared_out_ready {
-            pass.level_barrier(&[&ms.shared_out])?;
-        }
-        let shared_add =
-            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate };
-        #[cfg(target_os = "linux")]
-        if let Some(hc) = io.hc_inject
-            && qwen_gguf::moe_combine_hc_inject_enabled()
-        {
-            qwen_gguf::moe_verify_grouped_hc_inject(
-                ctx,
-                pass,
-                gate,
-                up,
-                down,
-                inter,
-                dims.hidden,
-                io.x,
-                &ms.indices,
-                &ms.scores,
-                shared_add,
-                io.out,
-                sc,
-                moe_w.slot_of.as_ref(),
-                m,
-                k,
-                dims.num_experts,
-                fused_router_group,
-                hc,
-            )?;
-            return Ok(true);
-        }
-        if fused_router_group {
-            qwen_gguf::moe_verify_grouped_pregrouped(
+    let g16_sgemm_ok = ms.gguf.as_ref().is_some_and(|sc| {
+        qwen_gguf::use_g16_kernels(ctx)
+            && qwen_gguf::moe_grouped_sgemm_supports(gate.ty, down.ty)
+            && gate.cols.is_multiple_of(32)
+            && down.cols.is_multiple_of(32)
+            && down.cols == sc.down_cols()
+    });
+    #[cfg(target_os = "linux")]
+    let grouped_i8_ok = ms.gguf.as_ref().is_some_and(|sc| {
+        qwen_gguf::i8_moe_enabled(ctx)
+            && qwen_gguf::moe_grouped_i8_supports(gate.ty, down.ty)
+            && gate.ty == up.ty
+            && inter <= down.cols
+            && down.cols == sc.down_cols()
+            && inter.is_multiple_of(64)
+            && dims.hidden.is_multiple_of(64)
+            && gate.cols.is_multiple_of(
+                if matches!(
+                    gate.ty,
+                    crate::gguf::GgmlType::Q4K
+                        | crate::gguf::GgmlType::Q5K
+                        | crate::gguf::GgmlType::Q2K
+                        | crate::gguf::GgmlType::Iq2Xxs
+                ) {
+                    256
+                } else {
+                    64
+                },
+            )
+            && down.cols.is_multiple_of(
+                if matches!(
+                    down.ty,
+                    crate::gguf::GgmlType::Q4K
+                        | crate::gguf::GgmlType::Q5K
+                        | crate::gguf::GgmlType::Q2K
+                ) {
+                    256
+                } else {
+                    64
+                },
+            )
+            && gate.t.binding().1.is_multiple_of(2)
+            && up.t.binding().1.is_multiple_of(2)
+            && down.t.binding().1.is_multiple_of(2)
+            && io.dequant.binding().1.is_multiple_of(8)
+            && sc.act.binding().1.is_multiple_of(8)
+            && qwen_gguf::moe_grouped_i8_x_bytes_for(m, gate.cols, gate.ty)
+                .is_some_and(|need| io.dequant.byte_len() >= need)
+    });
+    #[cfg(not(target_os = "linux"))]
+    let grouped_i8_ok = false;
+    #[cfg(target_os = "linux")]
+    let grouped_mixed_down_i8_ok = ms.gguf.as_ref().is_some_and(|sc| {
+        qwen_gguf::i8_moe_enabled(ctx)
+            && qwen_gguf::moe_grouped_mixed_down_i8_supports(gate.ty, down.ty)
+            && gate.ty == up.ty
+            && gate.cols.is_multiple_of(64)
+            && down.cols.is_multiple_of(256)
+            && down.cols == sc.down_cols()
+            && inter <= down.cols
+            && inter.is_multiple_of(64)
+            && dims.hidden.is_multiple_of(64)
+            && down.t.binding().1.is_multiple_of(2)
+            && io.dequant.binding().1.is_multiple_of(8)
+            && qwen_gguf::moe_grouped_mixed_down_i8_act_bytes(m * k, inter)
+                .is_some_and(|need| io.dequant.byte_len() >= need)
+    });
+    #[cfg(not(target_os = "linux"))]
+    let grouped_mixed_down_i8_ok = false;
+    let grouped_bf16_ok = ms.gguf.as_ref().is_some_and(|sc| {
+        ctx.matrix_units()
+            && qwen_gguf::moe_grouped_supports(gate.ty, down.ty)
+            && gate.cols.is_multiple_of(64)
+            && down.cols.is_multiple_of(64)
+            && down.cols == sc.down_cols()
+            && inter.is_multiple_of(32)
+            && dims.hidden.is_multiple_of(64)
+    });
+    let inline_slot = moe_w.slot_of.is_some()
+        && qwen_gguf::moe_supports_inline_slot_of(gate, down, inter, m);
+    let route = select_gguf_moe_route(
+        m,
+        verify_grouped_sc.is_some(),
+        g16_sgemm_ok,
+        grouped_i8_ok,
+        grouped_mixed_down_i8_ok,
+        grouped_bf16_ok,
+        inline_slot,
+        down.ty,
+        inter,
+    );
+    match route {
+        GgufMoeRoute::VerifyGrouped => {
+            let sc = verify_grouped_sc
+                .context("VerifyGrouped route selected without scratch")?;
+            if !shared_out_ready {
+                pass.level_barrier(&[&ms.shared_out])?;
+            }
+            let shared_add =
+                qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate };
+            #[cfg(target_os = "linux")]
+            if let Some(hc) = io.hc_inject
+                && qwen_gguf::moe_combine_hc_inject_enabled()
+            {
+                qwen_gguf::moe_verify_grouped_hc_inject(
+                    ctx,
+                    pass,
+                    gate,
+                    up,
+                    down,
+                    inter,
+                    dims.hidden,
+                    io.x,
+                    &ms.indices,
+                    &ms.scores,
+                    shared_add,
+                    io.out,
+                    sc,
+                    moe_w.slot_of.as_ref(),
+                    m,
+                    k,
+                    dims.num_experts,
+                    fused_router_group,
+                    hc,
+                )?;
+                return Ok(true);
+            }
+            if fused_router_group {
+                qwen_gguf::moe_verify_grouped_pregrouped(
+                    ctx,
+                    pass,
+                    gate,
+                    up,
+                    down,
+                    inter,
+                    dims.hidden,
+                    io.x,
+                    &ms.indices,
+                    &ms.scores,
+                    shared_add,
+                    io.out,
+                    sc,
+                    moe_w.slot_of.as_ref(),
+                    m,
+                    k,
+                    dims.num_experts,
+                )?;
+                return Ok(false);
+            }
+            qwen_gguf::moe_verify_grouped(
                 ctx,
                 pass,
                 gate,
@@ -2724,194 +3066,128 @@ fn gguf_prefill_moe(
             )?;
             return Ok(false);
         }
-        qwen_gguf::moe_verify_grouped(
-            ctx,
-            pass,
-            gate,
-            up,
-            down,
-            inter,
-            dims.hidden,
-            io.x,
-            &ms.indices,
-            &ms.scores,
-            shared_add,
-            io.out,
-            sc,
-            moe_w.slot_of.as_ref(),
-            m,
-            k,
-            dims.num_experts,
-        )?;
-        return Ok(false);
+        GgufMoeRoute::GroupedSgemm => {
+            let sc = ms
+                .gguf
+                .as_ref()
+                .context("GroupedSgemm route selected without scratch")?;
+            pass.level_barrier(&[&ms.shared_out])?;
+            qwen_gguf::moe_grouped_sgemm(
+                ctx,
+                pass,
+                gate,
+                up,
+                down,
+                inter,
+                dims.hidden,
+                io.x,
+                &ms.indices,
+                &ms.scores,
+                qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+                io.out,
+                sc,
+                moe_w.slot_of.as_ref(),
+                m,
+                k,
+                dims.num_experts,
+            )?;
+            return Ok(false);
+        }
+        GgufMoeRoute::GroupedI8 => {
+            #[cfg(target_os = "linux")]
+            {
+                let sc = ms
+                    .gguf
+                    .as_ref()
+                    .context("GroupedI8 route selected without scratch")?;
+                pass.level_barrier(&[&ms.shared_out])?;
+                qwen_gguf::moe_grouped_i8(
+                    ctx,
+                    pass,
+                    gate,
+                    up,
+                    down,
+                    inter,
+                    dims.hidden,
+                    io.x,
+                    &ms.indices,
+                    &ms.scores,
+                    qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+                    io.out,
+                    sc,
+                    io.dequant,
+                    moe_w.slot_of.as_ref(),
+                    m,
+                    k,
+                    dims.num_experts,
+                )?;
+                return Ok(false);
+            }
+            #[cfg(not(target_os = "linux"))]
+            unreachable!("GroupedI8 is disabled on non-Linux");
+        }
+        GgufMoeRoute::GroupedMixedDownI8 => {
+            #[cfg(target_os = "linux")]
+            {
+                let sc = ms
+                    .gguf
+                    .as_ref()
+                    .context("GroupedMixedDownI8 route selected without scratch")?;
+                pass.level_barrier(&[&ms.shared_out])?;
+                qwen_gguf::moe_grouped_mixed_down_i8(
+                    ctx,
+                    pass,
+                    gate,
+                    up,
+                    down,
+                    inter,
+                    dims.hidden,
+                    io.x,
+                    &ms.indices,
+                    &ms.scores,
+                    qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+                    io.out,
+                    sc,
+                    io.dequant,
+                    moe_w.slot_of.as_ref(),
+                    m,
+                    k,
+                    dims.num_experts,
+                )?;
+                return Ok(false);
+            }
+            #[cfg(not(target_os = "linux"))]
+            unreachable!("GroupedMixedDownI8 is disabled on non-Linux");
+        }
+        GgufMoeRoute::GroupedBf16 => {
+            let sc = ms
+                .gguf
+                .as_ref()
+                .context("GroupedBf16 route selected without scratch")?;
+            pass.level_barrier(&[&ms.shared_out])?;
+            qwen_gguf::moe_grouped(
+                ctx,
+                pass,
+                gate,
+                up,
+                down,
+                inter,
+                dims.hidden,
+                io.x,
+                &ms.indices,
+                &ms.scores,
+                qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
+                io.out,
+                sc,
+                moe_w.slot_of.as_ref(),
+                m,
+                k,
+                dims.num_experts,
+            )?;
+            return Ok(false);
+        }
+        GgufMoeRoute::UngroupedChunkedDown | GgufMoeRoute::UngroupedDirect => {}
     }
-    if let Some(sc) = &ms.gguf
-        && qwen_gguf::use_g16_kernels(ctx)
-        && m >= 8
-        && qwen_gguf::moe_grouped_sgemm_supports(gate.ty, down.ty)
-        && gate.cols.is_multiple_of(32)
-        && down.cols.is_multiple_of(32)
-        && down.cols == sc.down_cols()
-    {
-        pass.level_barrier(&[&ms.shared_out])?;
-        qwen_gguf::moe_grouped_sgemm(
-            ctx,
-            pass,
-            gate,
-            up,
-            down,
-            inter,
-            dims.hidden,
-            io.x,
-            &ms.indices,
-            &ms.scores,
-            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
-            io.out,
-            sc,
-            moe_w.slot_of.as_ref(),
-            m,
-            k,
-            dims.num_experts,
-        )?;
-        return Ok(false);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(sc) = &ms.gguf
-        && qwen_gguf::i8_moe_enabled(ctx)
-        && m >= GGUF_GROUPED_MIN_ROWS
-        && qwen_gguf::moe_grouped_i8_supports(gate.ty, down.ty)
-        && gate.ty == up.ty
-        && inter <= down.cols
-        && down.cols == sc.down_cols()
-        && inter.is_multiple_of(64)
-        && dims.hidden.is_multiple_of(64)
-        && gate.cols.is_multiple_of(
-            if matches!(
-                gate.ty,
-                crate::gguf::GgmlType::Q4K
-                    | crate::gguf::GgmlType::Q2K
-                    | crate::gguf::GgmlType::Iq2Xxs
-            ) {
-                256
-            } else {
-                64
-            },
-        )
-        && down.cols.is_multiple_of(
-            if matches!(
-                down.ty,
-                crate::gguf::GgmlType::Q4K | crate::gguf::GgmlType::Q2K
-            ) {
-                256
-            } else {
-                64
-            },
-        )
-        && gate.t.binding().1.is_multiple_of(2)
-        && up.t.binding().1.is_multiple_of(2)
-        && down.t.binding().1.is_multiple_of(2)
-        && io.dequant.binding().1.is_multiple_of(8)
-        && sc.act.binding().1.is_multiple_of(8)
-        && qwen_gguf::moe_grouped_i8_x_bytes_for(m, gate.cols, gate.ty)
-            .is_some_and(|need| io.dequant.byte_len() >= need)
-    {
-        pass.level_barrier(&[&ms.shared_out])?;
-        qwen_gguf::moe_grouped_i8(
-            ctx,
-            pass,
-            gate,
-            up,
-            down,
-            inter,
-            dims.hidden,
-            io.x,
-            &ms.indices,
-            &ms.scores,
-            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
-            io.out,
-            sc,
-            io.dequant,
-            moe_w.slot_of.as_ref(),
-            m,
-            k,
-            dims.num_experts,
-        )?;
-        return Ok(false);
-    }
-    #[cfg(target_os = "linux")]
-    if let Some(sc) = &ms.gguf
-        && qwen_gguf::i8_moe_enabled(ctx)
-        && m >= GGUF_GROUPED_MIN_ROWS
-        && qwen_gguf::moe_grouped_mixed_down_i8_supports(gate.ty, down.ty)
-        && gate.ty == up.ty
-        && gate.cols.is_multiple_of(64)
-        && down.cols.is_multiple_of(256)
-        && down.cols == sc.down_cols()
-        && inter <= down.cols
-        && inter.is_multiple_of(64)
-        && dims.hidden.is_multiple_of(64)
-        && down.t.binding().1.is_multiple_of(2)
-        && io.dequant.binding().1.is_multiple_of(8)
-        && qwen_gguf::moe_grouped_mixed_down_i8_act_bytes(m * k, inter)
-            .is_some_and(|need| io.dequant.byte_len() >= need)
-    {
-        pass.level_barrier(&[&ms.shared_out])?;
-        qwen_gguf::moe_grouped_mixed_down_i8(
-            ctx,
-            pass,
-            gate,
-            up,
-            down,
-            inter,
-            dims.hidden,
-            io.x,
-            &ms.indices,
-            &ms.scores,
-            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
-            io.out,
-            sc,
-            io.dequant,
-            moe_w.slot_of.as_ref(),
-            m,
-            k,
-            dims.num_experts,
-        )?;
-        return Ok(false);
-    }
-    if let Some(sc) = &ms.gguf
-        && ctx.matrix_units()
-        && m >= GGUF_GROUPED_MIN_ROWS
-        && qwen_gguf::moe_grouped_supports(gate.ty, down.ty)
-        && gate.cols.is_multiple_of(64)
-        && down.cols.is_multiple_of(64)
-        && down.cols == sc.down_cols()
-        && inter.is_multiple_of(32)
-        && dims.hidden.is_multiple_of(64)
-    {
-        pass.level_barrier(&[&ms.shared_out])?;
-        qwen_gguf::moe_grouped(
-            ctx,
-            pass,
-            gate,
-            up,
-            down,
-            inter,
-            dims.hidden,
-            io.x,
-            &ms.indices,
-            &ms.scores,
-            qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate },
-            io.out,
-            sc,
-            moe_w.slot_of.as_ref(),
-            m,
-            k,
-            dims.num_experts,
-        )?;
-        return Ok(false);
-    }
-    let inline_slot = moe_w.slot_of.is_some()
-        && qwen_gguf::moe_supports_inline_slot_of(gate, down, inter, m);
     let (slots, inline_table) = match &moe_w.slot_of {
         Some(table) if inline_slot => (&ms.indices, Some(table)),
         Some(table) => {
@@ -2937,6 +3213,67 @@ fn gguf_prefill_moe(
     pass.level_barrier(&[&ms.ea, &ms.shared_out])?;
     let shared_add =
         Some(qwen_gguf::SharedAdd { out: &ms.shared_out, gate: &ms.shared_gate });
+    if route == GgufMoeRoute::UngroupedChunkedDown
+        && let Some(down_chunk) = gguf_ungrouped_down_chunk_rows(down.ty, inter)
+    {
+        #[cfg(target_os = "linux")]
+        let use_hc = io.hc_inject.is_some_and(|hc| {
+            qwen_gguf::moe_down_hc_inject_supported(
+                down, inter, &ms.ea, down_chunk, hc.g,
+            )
+        });
+        #[cfg(not(target_os = "linux"))]
+        let use_hc = false;
+        for r0 in (0..m).step_by(down_chunk) {
+            let rows = down_chunk.min(m - r0);
+            let ea_r = ms.ea.view(r0 * k * inter, &[rows * k * inter])?;
+            let slots_r = slots.view(r0 * k, &[rows * k])?;
+            let scores_r = ms.scores.view(r0 * k, &[rows * k])?;
+            let sh_out_r =
+                ms.shared_out.view(r0 * dims.hidden, &[rows * dims.hidden])?;
+            let sh_gate_r = ms.shared_gate.view(r0, &[rows])?;
+            let sh_r = Some(qwen_gguf::SharedAdd { out: &sh_out_r, gate: &sh_gate_r });
+            #[cfg(target_os = "linux")]
+            if use_hc && let Some(hc) = io.hc_inject {
+                let hyper_r = hc
+                    .hyper
+                    .view(r0 * hc.g * dims.hidden, &[rows * hc.g * dims.hidden])?;
+                let inj_r = hc.inj.view(r0 * hc.g, &[rows * hc.g])?;
+                qwen_gguf::moe_down_hc_inject(
+                    ctx,
+                    pass,
+                    down,
+                    inter,
+                    dims.hidden,
+                    &ea_r,
+                    &slots_r,
+                    &scores_r,
+                    sh_r,
+                    qwen_gguf::HcInjectTarget { hyper: &hyper_r, inj: &inj_r, g: hc.g },
+                    rows,
+                    k,
+                )?;
+                continue;
+            }
+            let out_r = io.out.view(r0 * dims.hidden, &[rows * dims.hidden])?;
+            qwen_gguf::moe_down_slotted(
+                ctx,
+                pass,
+                down,
+                inter,
+                dims.hidden,
+                &ea_r,
+                &slots_r,
+                None,
+                &scores_r,
+                sh_r,
+                &out_r,
+                rows,
+                k,
+            )?;
+        }
+        return Ok(use_hc);
+    }
     #[cfg(target_os = "linux")]
     if inline_table.is_none()
         && let Some(hc) = io.hc_inject
