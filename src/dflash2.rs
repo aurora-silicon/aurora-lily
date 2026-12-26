@@ -2311,14 +2311,21 @@ impl DFlash2Weights {
     }
 
     /// Batched variant of [`Self::encode_draft_block_body`] for `states.len()`
-    /// concurrent sessions sharing one GPU pass over the 5 DFlash2 layers.
+    /// concurrent sessions sharing one GPU pass over the DFlash2 layers.
     ///
     /// Expects `sc.x[0..batch * block_size]` to already hold the stacked
     /// `[anchor, mask, ..., mask]` embeddings for each session (one `block_size`
     /// block per session). Linear projections and grouped convolutions execute
     /// once across all `batch * block_size` rows, sharing assistant weights
-    /// across all sessions; QK-norm/RoPE and sliding-window attention execute
-    /// per session against each session's own KV ring.
+    /// across all sessions. For `batch > 1`, QK-norm/RoPE, split-K ring-KV
+    /// attention, and split-K combine execute as one grouped dispatch per stage
+    /// across all active lanes via `sc.attn_lane_descs` and disjoint
+    /// `sc.attn_partial` slices (zero inter-session barriers); single-session
+    /// calls (`batch == 1`) stay on the solo fast path.
+    ///
+    /// Because `sc.attn_lane_descs` is updated via host `write_bytes`, this
+    /// function must be called at most once per uncommitted `ComputePass` (and
+    /// only while no prior pass referencing `sc` is still in flight on the GPU).
     ///
     /// Returns the `[batch * block_size, hidden_size]` BF16 post-final-norm view;
     /// session `bi`'s prediction rows live at rows `bi * block_size + 1 ..`.
@@ -2360,11 +2367,20 @@ impl DFlash2Weights {
         let mlp_out = prefix_rows(&sc.mlp_out, total_rows)?;
 
         let batch_plan = if batch > 1 {
-            let mut lanes = Vec::with_capacity(batch);
-            for (bi, &(state, pos)) in states.iter().enumerate() {
-                lanes.push((state, pos, rope_delta, bi * block_len, block_len));
+            if batch <= 64 {
+                let mut stack_lanes = [(states[0].0, 0usize, 0i64, 0usize, 0usize); 64];
+                for (bi, &(state, pos)) in states.iter().enumerate() {
+                    stack_lanes[bi] =
+                        (state, pos, rope_delta, bi * block_len, block_len);
+                }
+                Some(write_batched_attn_descs(cfg, sc, &stack_lanes[..batch])?)
+            } else {
+                let mut lanes = Vec::with_capacity(batch);
+                for (bi, &(state, pos)) in states.iter().enumerate() {
+                    lanes.push((state, pos, rope_delta, bi * block_len, block_len));
+                }
+                Some(write_batched_attn_descs(cfg, sc, &lanes)?)
             }
-            Some(write_batched_attn_descs(cfg, sc, &lanes)?)
         } else {
             None
         };

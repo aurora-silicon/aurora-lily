@@ -861,6 +861,11 @@ pub fn qk_norm_rope_batched_bf16(
     );
     ensure!(q_norm.numel() == 128 && k_norm.numel() == 128);
     ensure!(nq > 0 && nkv > 0);
+    ensure!(
+        q.numel() >= max_rows_per_lane * nq * 128
+            && k.numel() >= max_rows_per_lane * nkv * 128,
+        "qk_norm_rope_batched_bf16 tensor size mismatch"
+    );
     let p =
         ctx.pipeline("dflash2_qk_norm_rope_batched_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
