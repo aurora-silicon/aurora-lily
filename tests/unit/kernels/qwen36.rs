@@ -3025,9 +3025,9 @@ fn gdn_m8_chunk_state_carry_and_decode_parity() {
 
 /// Interleaved A/B/C isolated GDN microbenchmark for non-NAX GPUs (M1 / M4):
 /// Legacy (`qwen36_gdn_conv_rows` + `qwen36_gdn_scan`) vs Phase 1 (hoisted
-/// `conv_rows_prep_f32` + `scan_prepped_gates`) vs Phase 2 (M8 8-row chunked
-/// WY scan `conv_rows_prep_f16` + `qwen36_gdn_chunk_m8`) at Qwen3.5 4B/9B
-/// head geometry (`HK = 16, H = 32`).
+/// `conv_rows_prep_f32` + `scan_prepped_gates`) vs Phase 2 (M8 32-row two-pass
+/// chunked WY scan `conv_rows_prep_f16` + `qwen36_gdn_wy_m8` +
+/// `qwen36_gdn_scan_m8`) at Qwen3.5 4B/9B head geometry (`HK = 16, H = 32`).
 #[test]
 #[ignore = "timing only"]
 fn bench_gdn_non_nax_f4() {

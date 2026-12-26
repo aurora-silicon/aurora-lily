@@ -953,8 +953,7 @@ pub fn gdn_prefill_mid(
 ) -> Result<()> {
     // `LILY_GDN_SCAN_KERNEL` names an alternative scan (timing experiments):
     // a token-serial kernel by name, or `gdn_chunk` for the chunked scan.
-    static FORCED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let forced = FORCED.get_or_init(|| std::env::var("LILY_GDN_SCAN_KERNEL").ok());
+    let forced = crate::env_tuning::knobs().gdn_scan_kernel.as_deref();
     let m = a.numel() / a_log.numel().max(1);
     let default = if mid.is_none()
         && staging.chunk.is_some()
@@ -965,7 +964,7 @@ pub fn gdn_prefill_mid(
     } else {
         serial_scan(ctx, m)
     };
-    let scan_name = forced.as_deref().unwrap_or(default);
+    let scan_name = forced.unwrap_or(default);
     gdn_prefill_scan_named(
         ctx,
         pass,

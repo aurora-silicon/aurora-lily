@@ -225,6 +225,7 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
         ("LILY_ANE_GPU_SPLIT", " 0.6 "),
         ("LILY_ANE_FFN_SPLIT", "off"),
         ("LILY_QWEN_HC_UNFUSED", "1"),
+        ("LILY_GDN_SCAN_KERNEL", " serial "),
         ("LILY_BF16_GEMM", "SHB4"),
         ("LILY_GEMM_SHB", "true"),
         ("LILY_GEMM_R16", "0"),
@@ -269,6 +270,7 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
         SplitPolicy::Explicit(0.6)
     );
     assert!(k.qwen_hc_unfused);
+    assert_eq!(k.gdn_scan_kernel.as_deref(), Some("serial"));
     assert_eq!(k.bf16_gemm, Bf16GemmOverride::Shb4);
     assert_eq!(k.gemm_shb, Some(true));
     assert!(!k.gemm_r16);
@@ -311,10 +313,10 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
     );
 
     let overrides = k.active_overrides();
-    // `LILY_ANE_GPU_SPLIT` takes precedence over `LILY_ANE_FFN_SPLIT`, so 36
+    // `LILY_ANE_GPU_SPLIT` takes precedence over `LILY_ANE_FFN_SPLIT`, so 37
     // effective overrides are reported here; fallback to `LILY_ANE_FFN_SPLIT`
     // is verified separately below.
-    assert_eq!(overrides.len(), 36);
+    assert_eq!(overrides.len(), 37);
     assert!(overrides.iter().any(|(n, v)| *n == "LILY_ANE_GPU_SPLIT" && v == "0.6"));
     assert!(!overrides.iter().any(|(n, _)| *n == "LILY_ANE_FFN_SPLIT"));
     let formatted = format_active_overrides(&overrides).unwrap();

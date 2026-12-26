@@ -315,6 +315,9 @@ pub struct RuntimeKnobs {
     /// `LILY_QWEN_HC_UNFUSED`: presence-based toggle matching `qwen4exp_exec/load.rs`
     /// (`var_os("LILY_QWEN_HC_UNFUSED").is_some()`).
     pub qwen_hc_unfused: bool,
+    /// `LILY_GDN_SCAN_KERNEL`: optional GDN scan kernel override (`"serial"`,
+    /// `"gdn_chunk"`, `"gdn_chunk_m8"`, or a named scan kernel).
+    pub gdn_scan_kernel: Option<String>,
 
     /// `LILY_BF16_GEMM`: explicit BF16 prefill GEMM override.
     pub bf16_gemm: Bf16GemmOverride,
@@ -402,6 +405,7 @@ impl Default for RuntimeKnobs {
             ane_gpu_split: None,
             ane_ffn_split: None,
             qwen_hc_unfused: false,
+            gdn_scan_kernel: None,
             bf16_gemm: Bf16GemmOverride::Auto,
             gemm_shb: None,
             gemm_r16: true,
@@ -477,6 +481,10 @@ impl RuntimeKnobs {
 
         // Preserve exact presence semantics shared with `qwen4exp_exec/load.rs`.
         let qwen_hc_unfused = get("LILY_QWEN_HC_UNFUSED").is_some();
+        let gdn_scan_kernel = get("LILY_GDN_SCAN_KERNEL")
+            .as_deref()
+            .and_then(|s| parse_nonempty_str(Some(s)))
+            .map(str::to_owned);
 
         let bf16_gemm = Bf16GemmOverride::parse(get("LILY_BF16_GEMM").as_deref());
         let gemm_shb = parse_opt_bool(get("LILY_GEMM_SHB").as_deref());
@@ -570,6 +578,7 @@ impl RuntimeKnobs {
             ane_gpu_split,
             ane_ffn_split,
             qwen_hc_unfused,
+            gdn_scan_kernel,
             bf16_gemm,
             gemm_shb,
             gemm_r16,
@@ -640,6 +649,9 @@ impl RuntimeKnobs {
         }
         if self.qwen_hc_unfused != d.qwen_hc_unfused {
             out.push(("LILY_QWEN_HC_UNFUSED", bool_str(self.qwen_hc_unfused)));
+        }
+        if let Some(ref v) = self.gdn_scan_kernel {
+            out.push(("LILY_GDN_SCAN_KERNEL", v.clone()));
         }
         if self.bf16_gemm != d.bf16_gemm {
             out.push(("LILY_BF16_GEMM", self.bf16_gemm.as_str().to_owned()));
