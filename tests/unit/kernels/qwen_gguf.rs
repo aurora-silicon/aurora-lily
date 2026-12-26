@@ -12538,9 +12538,9 @@ fn g16_gemv_q8_0_r4_i8_matches_cpu_and_is_row0_invariant() {
     }
 }
 
-/// CPU parity and strict `m = 1..=4` bitwise row invariance for
-/// `qg_g16_gemv_q8_0_r4_i8_hc_inject_m1..m4` (routed by `gemv_q8_0_hc_inject`
-/// when `rows >= 1024`).
+/// Check all eight verify widths against the CPU and each row in isolation.
+/// At 1025 outputs the dispatch crosses from R4 to the single-output kernel
+/// at five rows and exercises the partial final workgroup in both paths.
 #[cfg(target_os = "linux")]
 #[test]
 fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
@@ -12654,6 +12654,7 @@ fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
 
 // A 16-lane reduction loses the small term before cancellation. The
 // 32-lane GEMV first cancels blocks 0 and 32, then adds block 16.
+#[cfg(target_os = "linux")]
 #[test]
 fn q8_hc_verify_width_preserves_cancellation() {
     let ctx = ctx();
