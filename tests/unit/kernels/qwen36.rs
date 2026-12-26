@@ -2492,3 +2492,688 @@ fn attn_prep_bf16_matches_unfused() {
         }
     }
 }
+
+/// Dispatches the legacy unhoisted `qwen36_gdn_conv_rows`, `qwen36_gdn_conv_window`,
+/// `qwen36_gdn_scan`, and `qwen36_gdn_out` sequence for bit-exactness comparison
+/// and timing against Phase 1 (`gdn_with_prep`) and Phase 2 (`gdn_m8_chunk_direct`).
+#[allow(clippy::too_many_arguments)]
+fn dispatch_gdn_legacy(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    p: &GdnParams<'_>,
+    st: &GdnState<'_>,
+    snap: Option<&GdnSnapshot<'_>>,
+    qkv: &Tensor,
+    alpha: &Tensor,
+    beta: &Tensor,
+    z: &Tensor,
+    c: &Tensor,
+    o: &Tensor,
+    y: &Tensor,
+    m: usize,
+    k_heads: usize,
+    eps: f32,
+) -> Result<()> {
+    let h = p.ssm_a.numel();
+    let ch = (2 * k_heads + h) * GDN_DIM;
+    let snap_row = snap.map_or(NO_SNAPSHOT, |s| s.row as u32);
+    let conv_bindings = [
+        qkv.binding(),
+        p.conv_w.binding(),
+        st.conv.binding(),
+        c.binding(),
+        snap.map_or(st.conv, |s| s.conv).binding(),
+    ];
+    let conv_params: [&[u8]; 3] =
+        [&u32_bytes(ch), &u32_bytes(m), &snap_row.to_ne_bytes()];
+    let conv = ctx.pipeline("qwen36_gdn_conv_rows", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &conv,
+        &conv_bindings,
+        &conv_params,
+        Grid::Threads { grid: (ch, m, 1), threadgroup: (256, 1, 1) },
+    )?;
+    pass.memory_barrier()?;
+    let window = ctx.pipeline("qwen36_gdn_conv_window", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &window,
+        &conv_bindings,
+        &conv_params,
+        Grid::Threads { grid: (ch, 1, 1), threadgroup: (256, 1, 1) },
+    )?;
+    let scan = ctx.pipeline("qwen36_gdn_scan", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &scan,
+        &[
+            c.binding(),
+            alpha.binding(),
+            beta.binding(),
+            p.ssm_a.binding(),
+            p.dt_bias.binding(),
+            st.s.binding(),
+            o.binding(),
+            snap.map_or(st.s, |s| s.s).binding(),
+        ],
+        &[
+            &u32_bytes(k_heads),
+            &u32_bytes(h),
+            &u32_bytes(m),
+            &snap_row.to_ne_bytes(),
+            &f32_bytes(eps),
+        ],
+        Grid::Threadgroups {
+            groups: (h, GDN_DIM / GDN_SCAN_COLS, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let out_rows = m * h;
+    let out_name =
+        if y.dtype() == DType::BF16 { "qwen36_gdn_out_bf16" } else { "qwen36_gdn_out" };
+    let out = ctx.pipeline(out_name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &out,
+        &[o.binding(), z.binding(), p.norm.binding(), y.binding()],
+        &[&u32_bytes(out_rows), &f32_bytes(eps)],
+        Grid::Threadgroups {
+            groups: (out_rows.div_ceil(4), 1, 1),
+            threadgroup: (GDN_DIM, 1, 1),
+        },
+    )
+}
+
+/// Phase 1 bit-exactness test: hoisted `qwen36_gdn_conv_rows_prep_f32` +
+/// `qwen36_gdn_scan_prepped` / `qwen36_gdn_scan_prepped_gates` must match
+/// legacy `qwen36_gdn_conv_rows` + `qwen36_gdn_scan` bit-for-bit across
+/// lengths, head ratios (`vpk = 1, 2, 3`), and rollback snapshots.
+#[test]
+fn gdn_prepped_serial_matches_legacy_bitwise() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0xF4_01);
+    let eps = 1e-6f32;
+    let assert_bits = |a: &Tensor, b: &Tensor, what: &str| {
+        let (af, bf) = (a.to_f32().unwrap(), b.to_f32().unwrap());
+        assert_eq!(af.len(), bf.len(), "{what}: len");
+        for (i, (x, y)) in af.iter().zip(&bf).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "{what} at {i}: {x} vs {y}");
+        }
+    };
+
+    for &(hk, h, m, snap_at) in &[
+        (2usize, 2usize, 5usize, Some(0usize)),
+        (2, 4, 7, Some(3)),
+        (2, 6, 8, None),
+        (4, 8, 9, Some(8)),
+        (4, 8, 63, None),
+        (4, 8, 64, Some(31)),
+        (4, 8, 65, None),
+    ] {
+        let ch = (2 * hk + h) * GDN_DIM;
+        let inner = h * GDN_DIM;
+        let t = |v: &[f32]| tensor(&ctx, v);
+        let qkv = t(&f32s(&mut rng, m * ch, -1.0, 1.0));
+        let alpha = t(&f32s(&mut rng, m * h, -2.0, 2.0));
+        let beta = t(&f32s(&mut rng, m * h, -2.0, 2.0));
+        let z = t(&f32s(&mut rng, m * inner, -2.0, 2.0));
+        let w = t(&f32s(&mut rng, 4 * ch, -0.5, 0.5));
+        let ssm_a = t(&f32s(&mut rng, h, -2.0, -0.1));
+        let dt = t(&f32s(&mut rng, h, -1.0, 1.0));
+        let norm = t(&f32s(&mut rng, GDN_DIM, 0.5, 1.5));
+        let p = GdnParams { conv_w: &w, ssm_a: &ssm_a, dt_bias: &dt, norm: &norm };
+        let conv0 = f32s(&mut rng, 3 * ch, -1.0, 1.0);
+        let s0 = f32s(&mut rng, h * GDN_DIM * GDN_DIM, -0.1, 0.1);
+
+        let (c_leg, s_leg) = (t(&conv0), t(&s0));
+        let (sc_leg, ss_leg) =
+            (zeros(&ctx, 3 * ch, DType::F32), zeros(&ctx, s0.len(), DType::F32));
+        let (o_leg, y_leg) =
+            (zeros(&ctx, m * inner, DType::F32), zeros(&ctx, m * inner, DType::F32));
+        let c_tmp = zeros(&ctx, m * ch, DType::F32);
+        run(&ctx, |pass| {
+            let st = GdnState { conv: &c_leg, s: &s_leg };
+            let sn = snap_at.map(|row| GdnSnapshot { row, conv: &sc_leg, s: &ss_leg });
+            dispatch_gdn_legacy(
+                &ctx,
+                pass,
+                &p,
+                &st,
+                sn.as_ref(),
+                &qkv,
+                &alpha,
+                &beta,
+                &z,
+                &c_tmp,
+                &o_leg,
+                &y_leg,
+                m,
+                hk,
+                eps,
+            )
+            .unwrap();
+        });
+
+        for with_gates in [false, true] {
+            let (c_p1, s_p1) = (t(&conv0), t(&s0));
+            let (sc_p1, ss_p1) =
+                (zeros(&ctx, 3 * ch, DType::F32), zeros(&ctx, s0.len(), DType::F32));
+            let (o_p1, y_p1) = (
+                zeros(&ctx, m * inner, DType::F32),
+                zeros(&ctx, m * inner, DType::F32),
+            );
+            let c_buf = zeros(&ctx, m * ch, DType::F32);
+            let gates = zeros(&ctx, m * h * 2, DType::F32);
+            let prep = with_gates.then_some(GdnPrep { gates: &gates, m8: None });
+            run(&ctx, |pass| {
+                let st = GdnState { conv: &c_p1, s: &s_p1 };
+                let sn =
+                    snap_at.map(|row| GdnSnapshot { row, conv: &sc_p1, s: &ss_p1 });
+                gdn_with_prep(
+                    &ctx,
+                    pass,
+                    &p,
+                    &st,
+                    sn.as_ref(),
+                    None,
+                    prep.as_ref(),
+                    &qkv,
+                    &alpha,
+                    &beta,
+                    &z,
+                    &c_buf,
+                    &o_p1,
+                    &y_p1,
+                    m,
+                    hk,
+                    eps,
+                )
+                .unwrap();
+            });
+            let tag =
+                format!("hk={hk} h={h} m={m} snap={snap_at:?} gates={with_gates}");
+            assert_bits(&o_p1, &o_leg, &format!("{tag} o"));
+            assert_bits(&y_p1, &y_leg, &format!("{tag} y"));
+            assert_bits(&s_p1, &s_leg, &format!("{tag} s"));
+            assert_bits(&c_p1, &c_leg, &format!("{tag} conv"));
+            if snap_at.is_some() {
+                assert_bits(&ss_p1, &ss_leg, &format!("{tag} snap.s"));
+                assert_bits(&sc_p1, &sc_leg, &format!("{tag} snap.conv"));
+            }
+        }
+    }
+}
+
+/// Phase 2 M8 8-row chunked GDN scan against the f64 CPU reference across all
+/// boundary and long prompt lengths `1, 7, 8, 9, 63, 64, 65, 511, 512, 513`
+/// (including `HK=16, H=32` Qwen3.5/3.6 head geometry).
+#[test]
+fn gdn_m8_chunk_matches_cpu_all_lengths() {
+    let ctx = ctx();
+    if !gdn_m8_chunk_supported(&ctx) {
+        eprintln!("skipping M8 chunked GDN test: GPU lacks non-NAX matrix8_f16");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xF4_02);
+    let eps = 1e-6f64;
+
+    for &(hk, h, m) in &[
+        (2usize, 4usize, 1usize),
+        (2, 4, 7),
+        (2, 4, 8),
+        (2, 4, 9),
+        (2, 4, 63),
+        (2, 4, 64),
+        (2, 4, 65),
+        (2, 4, 511),
+        (2, 4, 512),
+        (2, 4, 513),
+        (16, 32, 65),
+        (16, 32, 128),
+    ] {
+        let ch = (2 * hk + h) * GDN_DIM;
+        let inner = h * GDN_DIM;
+        let qkv = f32s(&mut rng, m * ch, -1.0, 1.0);
+        let alpha = f32s(&mut rng, m * h, -2.0, 2.0);
+        let beta = f32s(&mut rng, m * h, -2.0, 2.0);
+        let z = f32s(&mut rng, m * inner, -2.0, 2.0);
+        let w = f32s(&mut rng, 4 * ch, -0.5, 0.5);
+        let ssm_a = f32s(&mut rng, h, -2.0, -0.1);
+        let dt = f32s(&mut rng, h, -1.0, 1.0);
+        let norm = f32s(&mut rng, GDN_DIM, 0.5, 1.5);
+        let conv0 = f32s(&mut rng, 3 * ch, -1.0, 1.0);
+        let s0 = f32s(&mut rng, h * GDN_DIM * GDN_DIM, -0.1, 0.1);
+
+        let (mut conv_r, mut s_r) =
+            (conv0.clone(), s0.iter().map(|&x| x as f64).collect::<Vec<_>>());
+        let (o_r, y_r) = gdn_ref(
+            &qkv,
+            &alpha,
+            &beta,
+            &z,
+            &w,
+            &ssm_a,
+            &dt,
+            &norm,
+            &mut conv_r,
+            &mut s_r,
+            m,
+            hk,
+            eps,
+        );
+
+        let t = |v: &[f32]| tensor(&ctx, v);
+        let (wt, at, dtt, nt) = (t(&w), t(&ssm_a), t(&dt), t(&norm));
+        let p = GdnParams { conv_w: &wt, ssm_a: &at, dt_bias: &dtt, norm: &nt };
+        let (conv, s) = (t(&conv0), t(&s0));
+        let st = GdnState { conv: &conv, s: &s };
+        let (qkv_t, a_t, b_t, z_t) = (t(&qkv), t(&alpha), t(&beta), t(&z));
+        let m_pad = m.next_multiple_of(GDN_M8_CHUNK);
+        let gates = zeros(&ctx, m_pad * h * 2, DType::F32);
+        let m8_bufs: Vec<_> = gdn_m8_chunk_shapes(m, hk, h)
+            .iter()
+            .map(|&(n, ty)| zeros(&ctx, n, ty))
+            .collect();
+        let mc = GdnM8Chunk {
+            qkv_f16: &m8_bufs[0],
+            tw_f16: &m8_bufs[1],
+            u_f16: &m8_bufs[2],
+            p_f16: &m8_bufs[3],
+            g_cum: &m8_bufs[4],
+        };
+        let o = zeros(&ctx, m * inner, DType::F32);
+        let y = zeros(&ctx, m * inner, DType::F32);
+
+        run(&ctx, |pass| {
+            gdn_m8_chunk_direct(
+                &ctx, pass, &p, &st, &mc, &gates, &qkv_t, &a_t, &b_t, &z_t, &o, &y, m,
+                hk, eps as f32,
+            )
+            .unwrap();
+        });
+
+        let tag = format!("M8 hk={hk} h={h} m={m}");
+        let (ov, yv, sv, cv) = (
+            o.to_f32().unwrap(),
+            y.to_f32().unwrap(),
+            s.to_f32().unwrap(),
+            conv.to_f32().unwrap(),
+        );
+        for v in [&ov, &yv, &sv] {
+            assert!(v.iter().all(|x| x.is_finite()), "{tag}: non-finite value");
+        }
+        assert_eq!(cv, conv_r, "{tag}: conv window mismatch");
+        let eo = rel_err(&ov, &o_r);
+        let ey = rel_err(&yv, &y_r);
+        let es = rel_err(&sv, &s_r);
+        // FP16 operands (~2^-10) with FP32 state: well below 3e-3 relative L2.
+        assert!(
+            eo < 3e-3 && ey < 3e-3 && es < 3e-3,
+            "{tag}: eo={eo:.2e} ey={ey:.2e} es={es:.2e}"
+        );
+    }
+}
+
+/// Phase 2 M8 state-after-every-chunk, carried-state across multiple prompts,
+/// conv-window continuity, and subsequent decode/verify (`gdn_step`) parity
+/// against the f64 CPU reference (including weak decay).
+#[test]
+fn gdn_m8_chunk_state_carry_and_decode_parity() {
+    let ctx = ctx();
+    if !gdn_m8_chunk_supported(&ctx) {
+        eprintln!("skipping M8 carry/decode test: GPU lacks non-NAX matrix8_f16");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xF4_03);
+    let eps = 1e-6f64;
+
+    // 1. Verify state after every single 32-row chunk (4 consecutive chunks = 128 rows)
+    //    and every 8-row sub-chunk (8 consecutive 8-row steps = 64 rows).
+    for &(step_m, n_steps) in &[(GDN_M8_CHUNK, 4usize), (8usize, 8usize)] {
+        let (hk, h) = (2usize, 4usize);
+        let total_m = step_m * n_steps;
+        let ch = (2 * hk + h) * GDN_DIM;
+        let inner = h * GDN_DIM;
+        let w = f32s(&mut rng, 4 * ch, -0.5, 0.5);
+        let ssm_a = f32s(&mut rng, h, -0.5, -0.05);
+        let dt = f32s(&mut rng, h, -1.0, 1.0);
+        let norm = f32s(&mut rng, GDN_DIM, 0.5, 1.5);
+        let conv0 = f32s(&mut rng, 3 * ch, -1.0, 1.0);
+        let s0 = f32s(&mut rng, h * GDN_DIM * GDN_DIM, -0.2, 0.2);
+        let x = gdn_inputs(&mut rng, total_m, hk, h);
+
+        let t = |v: &[f32]| tensor(&ctx, v);
+        let (wt, at, dtt, nt) = (t(&w), t(&ssm_a), t(&dt), t(&norm));
+        let p = GdnParams { conv_w: &wt, ssm_a: &at, dt_bias: &dtt, norm: &nt };
+        let (conv, s) = (t(&conv0), t(&s0));
+        let st = GdnState { conv: &conv, s: &s };
+        let (mut conv_r, mut s_r) =
+            (conv0.clone(), s0.iter().map(|&v| v as f64).collect::<Vec<_>>());
+        let m_pad = step_m.next_multiple_of(GDN_M8_CHUNK);
+        let gates = zeros(&ctx, m_pad * h * 2, DType::F32);
+        let m8_bufs: Vec<_> = gdn_m8_chunk_shapes(step_m, hk, h)
+            .iter()
+            .map(|&(n, ty)| zeros(&ctx, n, ty))
+            .collect();
+        let mc = GdnM8Chunk {
+            qkv_f16: &m8_bufs[0],
+            tw_f16: &m8_bufs[1],
+            u_f16: &m8_bufs[2],
+            p_f16: &m8_bufs[3],
+            g_cum: &m8_bufs[4],
+        };
+        let o = zeros(&ctx, step_m * inner, DType::F32);
+        let y = zeros(&ctx, step_m * inner, DType::F32);
+
+        for chunk_idx in 0..n_steps {
+            let r0 = chunk_idx * step_m;
+            let r1 = r0 + step_m;
+            let (o_r, y_r) = gdn_ref(
+                &x.qkv[r0 * ch..r1 * ch],
+                &x.alpha[r0 * h..r1 * h],
+                &x.beta[r0 * h..r1 * h],
+                &x.z[r0 * inner..r1 * inner],
+                &w,
+                &ssm_a,
+                &dt,
+                &norm,
+                &mut conv_r,
+                &mut s_r,
+                step_m,
+                hk,
+                eps,
+            );
+            let qkv_t = t(&x.qkv[r0 * ch..r1 * ch]);
+            let a_t = t(&x.alpha[r0 * h..r1 * h]);
+            let b_t = t(&x.beta[r0 * h..r1 * h]);
+            let z_t = t(&x.z[r0 * inner..r1 * inner]);
+            run(&ctx, |pass| {
+                gdn_m8_chunk_direct(
+                    &ctx, pass, &p, &st, &mc, &gates, &qkv_t, &a_t, &b_t, &z_t, &o, &y,
+                    step_m, hk, eps as f32,
+                )
+                .unwrap();
+            });
+            assert_eq!(
+                conv.to_f32().unwrap(),
+                conv_r,
+                "step_m={step_m} chunk {chunk_idx}: conv"
+            );
+            let eo = rel_err(&o.to_f32().unwrap(), &o_r);
+            let ey = rel_err(&y.to_f32().unwrap(), &y_r);
+            let es = rel_err(&s.to_f32().unwrap(), &s_r);
+            assert!(
+                eo < 3e-3 && ey < 3e-3 && es < 3e-3,
+                "step_m={step_m} chunk {chunk_idx}: eo={eo:.2e} ey={ey:.2e} es={es:.2e}"
+            );
+        }
+    }
+
+    // 2. Carried state across two multi-chunk prompts (including ragged lengths
+    //    65 + 63 and long weak-decay 513 + 511) followed by decode/verify steps
+    //    (1, 3, 1) through `gdn_step` + `gdn_conv_window`, exercising the full
+    //    `gdn_with_prep` production dispatch path.
+    for &(hk, h, prompts, a_lo, a_hi) in &[
+        (4usize, 8usize, &[65usize, 63usize][..], -2.0f32, -0.1f32),
+        (2, 4, &[513, 511][..], -0.01, -0.001),
+    ] {
+        let ch = (2 * hk + h) * GDN_DIM;
+        let inner = h * GDN_DIM;
+        let w = f32s(&mut rng, 4 * ch, -0.5, 0.5);
+        let ssm_a = f32s(&mut rng, h, a_lo, a_hi);
+        let dt = f32s(&mut rng, h, -1.0, 1.0);
+        let norm = f32s(&mut rng, GDN_DIM, 0.5, 1.5);
+        let conv0 = f32s(&mut rng, 3 * ch, -1.0, 1.0);
+        let s0 = f32s(&mut rng, h * GDN_DIM * GDN_DIM, -0.3, 0.3);
+        let t = |v: &[f32]| tensor(&ctx, v);
+        let (wt, at, dtt, nt) = (t(&w), t(&ssm_a), t(&dt), t(&norm));
+        let p = GdnParams { conv_w: &wt, ssm_a: &at, dt_bias: &dtt, norm: &nt };
+        let (conv, s) = (t(&conv0), t(&s0));
+        let st = GdnState { conv: &conv, s: &s };
+        let (mut conv_r, mut s_r) =
+            (conv0.clone(), s0.iter().map(|&v| v as f64).collect::<Vec<_>>());
+        let max_p = prompts.iter().copied().max().unwrap_or(0);
+        let max_p_pad = max_p.next_multiple_of(GDN_M8_CHUNK);
+        let gates = zeros(&ctx, max_p_pad * h * 2, DType::F32);
+        let m8_bufs: Vec<_> = gdn_m8_chunk_shapes(max_p, hk, h)
+            .iter()
+            .map(|&(n, ty)| zeros(&ctx, n, ty))
+            .collect();
+        let decode_steps = [1usize, 3, 1];
+
+        for (step_idx, &m) in prompts.iter().chain(&decode_steps).enumerate() {
+            let is_prompt = step_idx < prompts.len();
+            let x = gdn_inputs(&mut rng, m, hk, h);
+            let (o_r, y_r) = gdn_ref(
+                &x.qkv,
+                &x.alpha,
+                &x.beta,
+                &x.z,
+                &w,
+                &ssm_a,
+                &dt,
+                &norm,
+                &mut conv_r,
+                &mut s_r,
+                m,
+                hk,
+                eps,
+            );
+            let (qkv_t, a_t, b_t, z_t) = (t(&x.qkv), t(&x.alpha), t(&x.beta), t(&x.z));
+            let c_buf = zeros(&ctx, m * ch, DType::F32);
+            let o = zeros(&ctx, m * inner, DType::F32);
+            let y = zeros(&ctx, m * inner, DType::F32);
+            run(&ctx, |pass| {
+                if is_prompt {
+                    let m_pad = m.next_multiple_of(GDN_M8_CHUNK);
+                    let g_v = gates.view(0, &[m_pad * h * 2]).unwrap();
+                    let sh = gdn_m8_chunk_shapes(m, hk, h);
+                    let v0 = m8_bufs[0].view(0, &[sh[0].0]).unwrap();
+                    let v1 = m8_bufs[1].view(0, &[sh[1].0]).unwrap();
+                    let v2 = m8_bufs[2].view(0, &[sh[2].0]).unwrap();
+                    let v3 = m8_bufs[3].view(0, &[sh[3].0]).unwrap();
+                    let v4 = m8_bufs[4].view(0, &[sh[4].0]).unwrap();
+                    let mc = GdnM8Chunk {
+                        qkv_f16: &v0,
+                        tw_f16: &v1,
+                        u_f16: &v2,
+                        p_f16: &v3,
+                        g_cum: &v4,
+                    };
+                    let prep = GdnPrep { gates: &g_v, m8: Some(&mc) };
+                    gdn_with_prep(
+                        &ctx,
+                        pass,
+                        &p,
+                        &st,
+                        None,
+                        None,
+                        Some(&prep),
+                        &qkv_t,
+                        &a_t,
+                        &b_t,
+                        &z_t,
+                        &c_buf,
+                        &o,
+                        &y,
+                        m,
+                        hk,
+                        eps as f32,
+                    )
+                    .unwrap();
+                } else {
+                    gdn_step(
+                        &ctx, pass, &p, &st, None, &qkv_t, &a_t, &b_t, &z_t, &y, m, hk,
+                        eps as f32,
+                    )
+                    .unwrap();
+                    pass.memory_barrier().unwrap();
+                    gdn_conv_window(&ctx, pass, &p, &st, None, &qkv_t, m).unwrap();
+                }
+            });
+            let tag = format!("carry hk={hk} h={h} step={step_idx} m={m}");
+            assert_eq!(conv.to_f32().unwrap(), conv_r, "{tag}: conv");
+            let ey = rel_err(&y.to_f32().unwrap(), &y_r);
+            if is_prompt {
+                let eo = rel_err(&o.to_f32().unwrap(), &o_r);
+                assert!(eo < 5e-3, "{tag}: eo={eo:.2e}");
+            }
+            assert!(ey < 5e-3, "{tag}: ey={ey:.2e}");
+        }
+        let es = rel_err(&s.to_f32().unwrap(), &s_r);
+        assert!(es < 5e-3, "carry hk={hk} h={h}: final state es={es:.2e}");
+    }
+}
+
+/// Interleaved A/B/C isolated GDN microbenchmark for non-NAX GPUs (M1 / M4):
+/// Legacy (`qwen36_gdn_conv_rows` + `qwen36_gdn_scan`) vs Phase 1 (hoisted
+/// `conv_rows_prep_f32` + `scan_prepped_gates`) vs Phase 2 (M8 8-row chunked
+/// WY scan `conv_rows_prep_f16` + `qwen36_gdn_chunk_m8`) at Qwen3.5 4B/9B
+/// head geometry (`HK = 16, H = 32`).
+#[test]
+#[ignore = "timing only"]
+fn bench_gdn_non_nax_f4() {
+    use std::time::Instant;
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(0xF4_BE);
+    let (hk, h, eps) = (16usize, 32usize, 1e-6f32);
+    let ch = (2 * hk + h) * GDN_DIM;
+    let inner = h * GDN_DIM;
+    let max_m = 2048usize;
+    let t = |v: &[f32]| tensor(&ctx, v);
+    let w = t(&f32s(&mut rng, 4 * ch, -0.5, 0.5));
+    let ssm_a = t(&f32s(&mut rng, h, -2.0, -0.1));
+    let dt = t(&f32s(&mut rng, h, -1.0, 1.0));
+    let norm = t(&f32s(&mut rng, GDN_DIM, 0.5, 1.5));
+    let p = GdnParams { conv_w: &w, ssm_a: &ssm_a, dt_bias: &dt, norm: &norm };
+    let qkv = t(&f32s(&mut rng, max_m * ch, -1.0, 1.0));
+    let alpha = t(&f32s(&mut rng, max_m * h, -2.0, 2.0));
+    let beta = t(&f32s(&mut rng, max_m * h, -2.0, 2.0));
+    let z = t(&f32s(&mut rng, max_m * inner, -2.0, 2.0));
+    let conv = zeros(&ctx, 3 * ch, DType::F32);
+    let s = zeros(&ctx, h * GDN_DIM * GDN_DIM, DType::F32);
+    let st = GdnState { conv: &conv, s: &s };
+    let c = zeros(&ctx, max_m * ch, DType::F32);
+    let o = zeros(&ctx, max_m * inner, DType::F32);
+    let y = zeros(&ctx, max_m * inner, DType::BF16);
+    let max_m_pad = max_m.next_multiple_of(GDN_M8_CHUNK);
+    let gates = zeros(&ctx, max_m_pad * h * 2, DType::F32);
+    let m8_bufs: Vec<_> = gdn_m8_chunk_shapes(max_m, hk, h)
+        .iter()
+        .map(|&(n, ty)| zeros(&ctx, n, ty))
+        .collect();
+    let has_m8 = gdn_m8_chunk_supported(&ctx);
+
+    for &m in &[16usize, 32, 64, 128, 256, 512, 1024, 2048] {
+        let iters = if m <= 64 {
+            16
+        } else if m <= 512 {
+            8
+        } else {
+            4
+        };
+        let qv = qkv.view(0, &[m * ch]).unwrap();
+        let av = alpha.view(0, &[m * h]).unwrap();
+        let bv = beta.view(0, &[m * h]).unwrap();
+        let zv = z.view(0, &[m * inner]).unwrap();
+        let cv = c.view(0, &[m * ch]).unwrap();
+        let ov = o.view(0, &[m * inner]).unwrap();
+        let yv = y.view(0, &[m * inner]).unwrap();
+        let m_pad = m.next_multiple_of(GDN_M8_CHUNK);
+        let gv = gates.view(0, &[m_pad * h * 2]).unwrap();
+        let sh = gdn_m8_chunk_shapes(m, hk, h);
+        let mv0 = m8_bufs[0].view(0, &[sh[0].0]).unwrap();
+        let mv1 = m8_bufs[1].view(0, &[sh[1].0]).unwrap();
+        let mv2 = m8_bufs[2].view(0, &[sh[2].0]).unwrap();
+        let mv3 = m8_bufs[3].view(0, &[sh[3].0]).unwrap();
+        let mv4 = m8_bufs[4].view(0, &[sh[4].0]).unwrap();
+        let mc = GdnM8Chunk {
+            qkv_f16: &mv0,
+            tw_f16: &mv1,
+            u_f16: &mv2,
+            p_f16: &mv3,
+            g_cum: &mv4,
+        };
+
+        let time_mode = |mode: usize| -> f64 {
+            let t0 = Instant::now();
+            run(&ctx, |pass| {
+                for _ in 0..iters {
+                    match mode {
+                        0 => dispatch_gdn_legacy(
+                            &ctx, pass, &p, &st, None, &qv, &av, &bv, &zv, &cv, &ov,
+                            &yv, m, hk, eps,
+                        )
+                        .unwrap(),
+                        1 => {
+                            let prep = GdnPrep { gates: &gv, m8: None };
+                            gdn_with_prep(
+                                &ctx,
+                                pass,
+                                &p,
+                                &st,
+                                None,
+                                None,
+                                Some(&prep),
+                                &qv,
+                                &av,
+                                &bv,
+                                &zv,
+                                &cv,
+                                &ov,
+                                &yv,
+                                m,
+                                hk,
+                                eps,
+                            )
+                            .unwrap();
+                        }
+                        _ => gdn_m8_chunk_direct(
+                            &ctx, pass, &p, &st, &mc, &gv, &qv, &av, &bv, &zv, &ov,
+                            &yv, m, hk, eps,
+                        )
+                        .unwrap(),
+                    }
+                    pass.memory_barrier().unwrap();
+                }
+            });
+            t0.elapsed().as_secs_f64() * 1e3 / iters as f64
+        };
+
+        for _ in 0..2 {
+            time_mode(0);
+            time_mode(1);
+            if has_m8 {
+                time_mode(2);
+            }
+        }
+        let (mut leg, mut p1, mut p2) = (Vec::new(), Vec::new(), Vec::new());
+        for _ in 0..5 {
+            leg.push(time_mode(0));
+            p1.push(time_mode(1));
+            if has_m8 {
+                p2.push(time_mode(2));
+                p2.push(time_mode(2));
+            }
+            p1.push(time_mode(1));
+            leg.push(time_mode(0));
+        }
+        leg.sort_by(f64::total_cmp);
+        p1.sort_by(f64::total_cmp);
+        let lm = leg[leg.len() / 2];
+        let p1m = p1[p1.len() / 2];
+        if has_m8 {
+            p2.sort_by(f64::total_cmp);
+            let p2m = p2[p2.len() / 2];
+            eprintln!(
+                "gdn_f4 HK={hk} H={h} m={m:4}: legacy={lm:7.3} ms  phase1={p1m:7.3} ms ({:.2}x)  phase2_m8={p2m:7.3} ms ({:.2}x vs leg, {:.2}x vs p1)",
+                lm / p1m,
+                lm / p2m,
+                p1m / p2m,
+            );
+        } else {
+            eprintln!(
+                "gdn_f4 HK={hk} H={h} m={m:4}: legacy={lm:7.3} ms  phase1={p1m:7.3} ms ({:.2}x)",
+                lm / p1m,
+            );
+        }
+    }
+}

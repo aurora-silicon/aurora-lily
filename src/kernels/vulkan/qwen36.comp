@@ -165,6 +165,81 @@ void main() {
 #endif
 
 // ---------------------------------------------------------------------------
+// Prepped token-serial GDN scan (`qwen36_gdn_scan_prepped` /
+// `qwen36_gdn_scan_prepped_gates`): identical FP32 recurrence and reduction
+// order to `qwen36_gdn_scan`, consuming L2-normalized q and k written by
+// `qwen36_gdn_conv_rows_prep_f32` (removing 64x redundant Q/K subgroupAdd +
+// inversesqrt per key head). `_gates` additionally reads precomputed
+// `(decay, beta)` pairs from buffer 1 (removing 32x redundant softplus/exp/
+// sigmoid per value head). Grid (H, 128 / (4 * COLS)), 128 threads.
+// Buffers:
+//   `_prepped`:       same as `qwen36_gdn_scan` (0 c_norm, 1 alpha, 2 b, 3 ssm_a, 4 dt_bias, 5 state, 6 out, 7 snap)
+//   `_prepped_gates`: 0 c_norm, 1 gates [m][H][2] (decay, beta), 2-4 unused, 5 state, 6 out, 7 snap
+// Params: 8 HK, 9 H, 10 m, 11 snap_row (~0u: none).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qwen36_gdn_scan_prepped) || defined(KERNEL_qwen36_gdn_scan_prepped_gates)
+#define COLS 4u
+void main() {
+    const uint D = 128u;
+    const uint HK = arg_u32(8);
+    const uint H = arg_u32(9);
+    const uint m = arg_u32(10);
+    const uint snap_row = arg_u32(11);
+    const uint h = gl_WorkGroupID.x;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint j0 = (gl_WorkGroupID.y * 4u + gl_SubgroupID) * COLS;
+    const uint kh = h % HK;
+    const uint C = (2u * HK + H) * D;
+#ifndef KERNEL_qwen36_gdn_scan_prepped_gates
+    const float a_h = F32(arg(3)).v[h];
+    const float dt_h = F32(arg(4)).v[h];
+#endif
+    const uint64_t state = arg(5) + 4u * ((uint64_t(h) * D + j0) * D + 4u * lane);
+    vec4 s[COLS];
+    [[unroll]] for (uint c = 0u; c < COLS; c++) s[c] = F32x4(state + 4u * c * D).v[0];
+    const float scale = inversesqrt(float(D));
+    [[dont_unroll]] for (uint t = 0u; t < m; t++) {
+        const uint64_t row = arg(0) + 4u * uint64_t(t) * C;
+        const vec4 q = F32x4(row + 4u * (kh * D + 4u * lane)).v[0];
+        const vec4 k = F32x4(row + 4u * ((HK + kh) * D + 4u * lane)).v[0];
+        const vec4 vv = F32x4(row + 4u * ((2u * HK + h) * D + j0)).v[0];
+#ifdef KERNEL_qwen36_gdn_scan_prepped_gates
+        const uint64_t g_at = arg(1) + 8u * (uint64_t(t) * H + h);
+        const float decay = F32(g_at).v[0];
+        const float beta = F32(g_at).v[1];
+#else
+        const float alpha = F32(arg(1)).v[t * H + h];
+        const float braw = F32(arg(2)).v[t * H + h];
+        const float x = alpha + dt_h;
+        const float sp = x > 20.0 ? x : log(1.0 + exp(x));
+        const float decay = exp(sp * a_h);
+        const float beta = qwen36_sigmoid(braw);
+#endif
+        float o[COLS];
+        [[unroll]] for (uint c = 0u; c < COLS; c++) {
+            s[c] *= decay;
+            const float kv = subgroupAdd(dot(s[c], k));
+            const float d = (vv[c] - kv) * beta;
+            s[c] = fma(k, vec4(d), s[c]);
+            o[c] = subgroupAdd(dot(s[c], q)) * scale;
+        }
+        if (lane < COLS) {
+            float mine = o[0];
+            [[unroll]] for (uint c = 1u; c < COLS; c++) {
+                if (lane == c) mine = o[c];
+            }
+            F32(arg(6)).v[(t * H + h) * D + j0 + lane] = mine;
+        }
+        if (t == snap_row) {
+            const uint64_t sn = arg(7) + 4u * ((uint64_t(h) * D + j0) * D + 4u * lane);
+            [[unroll]] for (uint c = 0u; c < COLS; c++) F32x4(sn + 4u * c * D).v[0] = s[c];
+        }
+    }
+    [[unroll]] for (uint c = 0u; c < COLS; c++) F32x4(state + 4u * c * D).v[0] = s[c];
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // GDN output: y[t][h] = rmsnorm(o[t][h]) * w * silu(z[t][h]) per value head
 // of 128. One 32-lane subgroup per 128-element row (4 rows per 128-thread
 // workgroup), zero shared memory and zero barriers. Each lane holds elements
@@ -886,7 +961,8 @@ void main() {
 // Grid threads (C, m) / (C). Buffers and params as qwen36_gdn_conv.
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_qwen36_gdn_conv_rows) || defined(KERNEL_qwen36_gdn_conv_window) || \
-    defined(KERNEL_qwen36_gdn_conv_window_batched) || defined(KERNEL_qwen36_gdn_conv_rows_prep)
+    defined(KERNEL_qwen36_gdn_conv_window_batched) || defined(KERNEL_qwen36_gdn_conv_rows_prep) || \
+    defined(KERNEL_qwen36_gdn_conv_rows_prep_f32) || defined(KERNEL_qwen36_gdn_conv_rows_prep_f16)
 // Value k of the run's sequence: rows of `in` from 0, the window's 3 before.
 float qwen36_conv_x(F32 in_rows, F32 st, uint C, uint ch, int k) {
     return k >= 0 ? in_rows.v[uint(k) * C + ch] : st.v[uint(3 + k) * C + ch];
@@ -964,6 +1040,100 @@ void main() {
     [[unroll]] for (uint j = 0u; j < 4u; j++) {
         BF16(arg(5)).v[t * C + head * D + 4u * lane + j] = bfloat16_t(y[j] * scale);
     }
+}
+#endif
+// Hoisted conv + Q/K L2-norm + optional scalar gate preparation for non-NAX
+// prefill (`qwen36_gdn_conv_rows_prep_f32` for exact FP32 serial scan and
+// `qwen36_gdn_conv_rows_prep_f16` for the M8 FP16-operand chunked scan).
+// Uses coalesced 128-bit (`vec4`) loads along the channel dimension (workgroup-
+// uniform row boundary checks) and computes the exact same conv4 + SiLU and
+// `subgroupAdd(dot(y, y))` L2-norm reduction order as `qwen36_gdn_scan`, once
+// per (head, row) instead of 32x per value head (64x per key head). Lane 0 of
+// each value-head subgroup also writes `(decay, beta)` (`_f32`) or
+// `(log_decay, beta)` (`_f16`) to `gates`. For `_f16`, rows `t >= m` (up to
+// `m_pad`, a multiple of 32) are zero-padded so the M8 WY/scan passes need no
+// ragged-tail fallback. Zero `bfloat16_t` usage so both run on M1 and M4.
+// Grid (ceil((2 HK + H) / 8), m [or m_pad for _f16]), 256 threads.
+// Buffers: 0 qkv, 1 conv_w, 2 conv_state, 3 out_c (f32 or f16 [m_pad][C]),
+// 4 alpha [m][H], 5 beta_raw [m][H], 6 ssm_a [H], 7 dt_bias [H],
+// 8 gates [m_pad][H][2] (f32).
+// Params: 9 C, 10 HK, 11 H, 12 eps, 13 write_gates, 14 m.
+#if defined(KERNEL_qwen36_gdn_conv_rows_prep_f32) || defined(KERNEL_qwen36_gdn_conv_rows_prep_f16)
+#ifdef KERNEL_qwen36_gdn_conv_rows_prep_f16
+layout(buffer_reference, scalar, buffer_reference_align = 2) writeonly buffer Q36F16x4 { f16vec4 v[]; };
+#endif
+void main() {
+    const uint D = 128u;
+    const uint C = arg_u32(9);
+    const uint HK = arg_u32(10);
+    const uint H = arg_u32(11);
+    const float eps = arg_f32(12);
+    const uint write_gates = arg_u32(13);
+    const uint m = arg_u32(14);
+    const uint head = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    const uint t = gl_WorkGroupID.y;
+    if (head >= 2u * HK + H) return;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint ch0 = head * D + 4u * lane;
+    const uint64_t out_elem = uint64_t(t) * C + ch0;
+    if (t >= m) {
+        if (head >= 2u * HK && lane == 0u && write_gates != 0u) {
+            const uint vh = head - 2u * HK;
+            const uint64_t g_at = arg(8) + 8u * (uint64_t(t) * H + vh);
+            F32(g_at).v[0] = 0.0;
+            F32(g_at).v[1] = 0.0;
+        }
+#ifdef KERNEL_qwen36_gdn_conv_rows_prep_f16
+        Q36F16x4(arg(3) + 2u * out_elem).v[0] = f16vec4(0.0);
+#else
+        F32x4(arg(3) + 4u * out_elem).v[0] = vec4(0.0);
+#endif
+        return;
+    }
+    const uint64_t in_addr = arg(0);
+    const uint64_t st_addr = arg(2);
+    const vec4 x0 = (t >= 3u)
+        ? F32x4(in_addr + 4u * (uint64_t(t - 3u) * C + ch0)).v[0]
+        : F32x4(st_addr + 4u * (uint64_t(t) * C + ch0)).v[0];
+    const vec4 x1 = (t >= 2u)
+        ? F32x4(in_addr + 4u * (uint64_t(t - 2u) * C + ch0)).v[0]
+        : F32x4(st_addr + 4u * (uint64_t(t + 1u) * C + ch0)).v[0];
+    const vec4 x2 = (t >= 1u)
+        ? F32x4(in_addr + 4u * (uint64_t(t - 1u) * C + ch0)).v[0]
+        : F32x4(st_addr + 4u * (uint64_t(2u) * C + ch0)).v[0];
+    const vec4 xn = F32x4(in_addr + 4u * (uint64_t(t) * C + ch0)).v[0];
+    vec4 y;
+    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+        const vec4 w = F32x4(arg(1)).v[ch0 + j];
+        precise float acc = x0[j] * w.x;
+        acc += x1[j] * w.y;
+        acc += x2[j] * w.z;
+        acc += xn[j] * w.w;
+        y[j] = qwen36_silu(acc);
+    }
+    if (head < 2u * HK) {
+        const float ss = subgroupAdd(dot(y, y));
+        y *= inversesqrt(ss + eps);
+    } else if (lane == 0u && write_gates != 0u) {
+        const uint vh = head - 2u * HK;
+        const uint idx = t * H + vh;
+        const float x = F32(arg(4)).v[idx] + F32(arg(7)).v[vh];
+        const float sp = x > 20.0 ? x : log(1.0 + exp(x));
+        const float lg = sp * F32(arg(6)).v[vh];
+        const float beta = qwen36_sigmoid(F32(arg(5)).v[idx]);
+        const uint64_t g_at = arg(8) + 8u * uint64_t(idx);
+#ifdef KERNEL_qwen36_gdn_conv_rows_prep_f16
+        F32(g_at).v[0] = lg;
+#else
+        F32(g_at).v[0] = exp(lg);
+#endif
+        F32(g_at).v[1] = beta;
+    }
+#ifdef KERNEL_qwen36_gdn_conv_rows_prep_f16
+    Q36F16x4(arg(3) + 2u * out_elem).v[0] = f16vec4(y);
+#else
+    F32x4(arg(3) + 4u * out_elem).v[0] = y;
+#endif
 }
 #endif
 #ifdef KERNEL_qwen36_gdn_conv_window

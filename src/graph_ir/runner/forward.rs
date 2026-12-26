@@ -4799,13 +4799,57 @@ fn run_gdn_block_layout<'a>(
                             gchunk_views.as_ref().map(|[qkv, w, u, p, g]| {
                                 qwen36::GdnChunk { qkv, w, u, p, g }
                             });
-                        qwen36::gdn(
+                        let m8_views = if runs.len() == 1
+                            && snap.is_none()
+                            && run.len >= qwen36::GDN_M8_CHUNK_MIN_ROWS
+                            && run.len <= gs.m8_max_m
+                            && let Some(mc) = &gs.m8_chunk
+                        {
+                            let shapes = qwen36::gdn_m8_chunk_shapes(
+                                run.len,
+                                gdn.k_heads,
+                                gdn.v_heads,
+                            );
+                            Some([
+                                mc[0].view(0, &[shapes[0].0])?,
+                                mc[1].view(0, &[shapes[1].0])?,
+                                mc[2].view(0, &[shapes[2].0])?,
+                                mc[3].view(0, &[shapes[3].0])?,
+                                mc[4].view(0, &[shapes[4].0])?,
+                            ])
+                        } else {
+                            None
+                        };
+                        let gates_rows = if m8_views.is_some() {
+                            run.len.next_multiple_of(qwen36::GDN_M8_CHUNK)
+                        } else {
+                            run.len
+                        };
+                        let gates_r = gs.gates_f32.view(
+                            off * gdn.v_heads * 2,
+                            &[gates_rows * gdn.v_heads * 2],
+                        )?;
+                        let m8_ref = m8_views.as_ref().map(
+                            |[qkv_f16, tw_f16, u_f16, p_f16, g_cum]| {
+                                qwen36::GdnM8Chunk {
+                                    qkv_f16,
+                                    tw_f16,
+                                    u_f16,
+                                    p_f16,
+                                    g_cum,
+                                }
+                            },
+                        );
+                        let prep =
+                            qwen36::GdnPrep { gates: &gates_r, m8: m8_ref.as_ref() };
+                        qwen36::gdn_with_prep(
                             ctx,
                             p,
                             &params,
                             &state,
                             snap.as_ref(),
                             chunk_ref.as_ref(),
+                            Some(&prep),
                             &qkv_r,
                             &alpha_r,
                             &beta_r,
