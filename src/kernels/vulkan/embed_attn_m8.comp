@@ -1,0 +1,926 @@
+#version 460
+// Non-NAX 8x8x8 FP16 -> FP32 cooperative-matrix FlashAttention kernels for
+// EmbeddingGemma 2 (D = 64, 72, 256, 512) and Mistral Multimodal Embed
+// (D = 128), targeting GPUs exposing `ctx.matrix8_f16()` without 16x16 matrix
+// units (M1 G13G, M4 G16G).
+//
+// Zero `BFloat16`, `Int8`, or `GroupNonUniformArithmetic` SPIR-V capabilities.
+// Shared memory is <= 16 KiB across all five kernels for >= 2 TGs/core on AGX.
+#define LILY_PRECISE_ISOLATED
+#define LILY_BF16_BITS
+#include "common.glsl"
+#include "embed_attn_m8.glsl"
+
+// ============================================================================
+// 1. EmbeddingGemma 2 Vision M8 Attention (D = 64 and D = 72)
+//    Row-split: 128 threads (4 subgroups), BQ = 32 (8 rows/SG), BK = 32.
+//    Q resides in registers (`q_frag[ND]`), separate K & V staging tiles
+//    (only 2 workgroup barriers per 32-key tile).
+//    SMEM: 14,592 B (D = 64) / 15,616 B (D = 72).
+//
+//    Grid: (ceil((row_end - row0) * G / 32), kvh, 1), threadgroup: (128, 1, 1).
+//    Buffers: 0 q_f16 (RO), 1 k_f16 (RO), 2 v_f16 (RO), 3 seq_bounds (RO),
+//             4 out_bf16, 5 out_f32.
+//    Params:  6 n_head, 7 kvh, 8 half_window, 9 M, 10 want_f32, 11 row0, 12 row_end.
+// ============================================================================
+#if defined(KERNEL_eg2_attn_m8_64) || defined(KERNEL_eg2_attn_m8_72)
+
+#if defined(KERNEL_eg2_attn_m8_64)
+#define EM8_D 64
+#define EM8_ND 8
+#else
+#define EM8_D 72
+#define EM8_ND 9
+#endif
+
+#define EM8_BQ 32
+#define EM8_BK 32
+
+shared float16_t em8_k[EM8_BK * EM8_D];
+shared float16_t em8_v[EM8_BK * EM8_D];
+shared float em8_s[4u * 8u * EM8_BK];
+shared float16_t em8_p[4u * 8u * EM8_BK];
+shared int em8_rlo[EM8_BQ];
+shared int em8_rhi[EM8_BQ];
+
+void main() {
+    const uint n_head = arg_u32_ro(6);
+    const uint kvh = arg_u32_ro(7);
+    const uint half_window = arg_u32_ro(8);
+    const uint M = arg_u32_ro(9);
+    const uint want_f32 = arg_u32_ro(10);
+    const uint row0 = arg_u32_ro(11);
+    const uint row_end = arg_u32_ro(12);
+
+    const uint G = n_head / kvh;
+    const uint kv = gl_WorkGroupID.y;
+    const uint P_start = row0 * G;
+    const uint P_end = row_end * G;
+    const uint P_base = P_start + gl_WorkGroupID.x * EM8_BQ;
+    if (P_base >= P_end) return;
+    const uint tile_rows = min(EM8_BQ, P_end - P_base);
+
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+    // 1. Compute per-row key intervals [em8_rlo, em8_rhi).
+    if (tid < EM8_BQ) {
+        if (tid < tile_rows) {
+            const uint tok = (P_base + tid) / G;
+            U32RO bounds = U32RO(arg(3));
+            const int s_start = int(bounds.v[2u * tok]);
+            const int s_end = min(int(bounds.v[2u * tok + 1u]), int(M));
+            em8_rlo[tid] = (half_window > 0u) ? max(s_start, int(tok) - int(half_window)) : s_start;
+            em8_rhi[tid] = (half_window > 0u) ? min(s_end, int(tok) + int(half_window) + 1) : s_end;
+        } else {
+            em8_rlo[tid] = 0;
+            em8_rhi[tid] = 0;
+        }
+    }
+
+    // Precompute coalesced 16-byte load coordinates for [32, EM8_D] staging.
+#if EM8_D == 64
+    const uint ld_r0 = tid >> 3u;
+    const uint ld_c0 = (tid & 7u) * 8u;
+    const uint ld_r1 = ld_r0 + 16u;
+    const uint ld_c1 = ld_c0;
+#else
+    // 32 * 9 = 288 uvec4 chunks across 128 threads: tid, tid + 128, and (tid < 32 ? tid + 256).
+    const uint ld_r0 = tid / 9u;
+    const uint ld_c0 = (tid % 9u) * 8u;
+    const uint ld_r1 = (tid + 128u) / 9u;
+    const uint ld_c1 = ((tid + 128u) % 9u) * 8u;
+    const uint ld_r2 = (tid + 256u) / 9u;
+    const uint ld_c2 = ((tid + 256u) % 9u) * 8u;
+#endif
+
+    // 2. Prologue: stage Q [BQ, D] into em8_k, then load into per-SG register fragments.
+    {
+        const uint64_t q_base = arg(0);
+#define EM8_LOAD_Q_CHUNK(R_LOC, COL)                                                           \
+        do {                                                                                   \
+            const uint _dst = (R_LOC) * EM8_D + (COL);                                         \
+            if ((R_LOC) < tile_rows) {                                                         \
+                const uint _P = P_base + (R_LOC);                                              \
+                const uint _tok = _P / G;                                                      \
+                const uint _h = kv * G + _P % G;                                               \
+                const uint64_t _qa = q_base + 2u * (((uint64_t(_tok) * uint64_t(n_head) + uint64_t(_h)) * EM8_D) + uint64_t(COL)); \
+                EM8_STORE_F16_X8(em8_k, _dst, U32x4RO(_qa).v[0]);                              \
+            } else {                                                                           \
+                EM8_ZERO_F16_X8(em8_k, _dst);                                                  \
+            }                                                                                  \
+        } while (false)
+
+        EM8_LOAD_Q_CHUNK(ld_r0, ld_c0);
+        EM8_LOAD_Q_CHUNK(ld_r1, ld_c1);
+#if EM8_D == 72
+        if (tid < 32u) {
+            EM8_LOAD_Q_CHUNK(ld_r2, ld_c2);
+        }
+#endif
+#undef EM8_LOAD_Q_CHUNK
+    }
+    barrier();
+
+    int tile_k_lo = int(M);
+    int tile_k_hi = 0;
+    int inner_k_lo = 0;
+    int inner_k_hi = int(M);
+    [[unroll]] for (uint i = 0u; i < EM8_BQ; ++i) {
+        if (i < tile_rows) {
+            if (em8_rlo[i] < em8_rhi[i]) {
+                tile_k_lo = min(tile_k_lo, em8_rlo[i]);
+                tile_k_hi = max(tile_k_hi, em8_rhi[i]);
+                inner_k_lo = max(inner_k_lo, em8_rlo[i]);
+                inner_k_hi = min(inner_k_hi, em8_rhi[i]);
+            } else {
+                inner_k_lo = int(M);
+                inner_k_hi = 0;
+            }
+        }
+    }
+
+    EM8_A q_frag[EM8_ND];
+    [[unroll]] for (uint d = 0u; d < EM8_ND; ++d) {
+        coopMatLoad(q_frag[d], em8_k, (sg * 8u) * EM8_D + 8u * d, EM8_D, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    EM8_C o_frag[EM8_ND];
+    [[unroll]] for (uint d = 0u; d < EM8_ND; ++d) {
+        o_frag[d] = EM8_C(0.0);
+    }
+    float m_row[8];
+    float l_row[8];
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        m_row[r] = EM8_NEG_INF;
+        l_row[r] = 0.0;
+    }
+
+    const uint sg_base = sg * 256u;
+    const uint e0 = 2u * lane;
+    const uint e1 = e0 + 1u;
+    const uint lr = lane >> 2u;
+    const uint lc0 = e0 & 7u;
+
+    const uint k_lo = uint(max(tile_k_lo, 0));
+    const uint k_end = uint(max(tile_k_hi, 0));
+    const uint64_t kv_stride_b = 2u * uint64_t(kvh) * uint64_t(EM8_D);
+    const uint64_t k_head = arg(1) + 2u * uint64_t(kv) * uint64_t(EM8_D);
+    const uint64_t v_head = arg(2) + 2u * uint64_t(kv) * uint64_t(EM8_D);
+
+    // 3. Main K/V loop (BK = 32 keys/tile, 2 workgroup barriers per iteration).
+    [[dont_unroll]] for (uint k0 = k_lo; k0 < k_end; k0 += EM8_BK) {
+        const bool interior = (int(k0) >= inner_k_lo) && (int(k0 + EM8_BK) <= inner_k_hi);
+
+#define EM8_LOAD_KV_CHUNK(KR_LOC, COL)                                                         \
+        do {                                                                                   \
+            const uint _dst = (KR_LOC) * EM8_D + (COL);                                        \
+            const uint _kr = k0 + (KR_LOC);                                                    \
+            if (_kr < k_end) {                                                                 \
+                const uint64_t _row_b = uint64_t(_kr) * kv_stride_b + 2u * uint64_t(COL);      \
+                EM8_STORE_F16_X8(em8_k, _dst, U32x4RO(k_head + _row_b).v[0]);                  \
+                EM8_STORE_F16_X8(em8_v, _dst, U32x4RO(v_head + _row_b).v[0]);                  \
+            } else {                                                                           \
+                EM8_ZERO_F16_X8(em8_k, _dst);                                                  \
+                EM8_ZERO_F16_X8(em8_v, _dst);                                                  \
+            }                                                                                  \
+        } while (false)
+
+        EM8_LOAD_KV_CHUNK(ld_r0, ld_c0);
+        EM8_LOAD_KV_CHUNK(ld_r1, ld_c1);
+#if EM8_D == 72
+        if (tid < 32u) {
+            EM8_LOAD_KV_CHUNK(ld_r2, ld_c2);
+        }
+#endif
+#undef EM8_LOAD_KV_CHUNK
+        barrier();
+
+        // 3a. QK^T: S[8, 32] = Q[8, D] * K[32, D]^T (subgroup-local).
+        EM8_C s_acc[4];
+        [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+            s_acc[kb] = EM8_C(0.0);
+        }
+        [[unroll]] for (uint d = 0u; d < EM8_ND; ++d) {
+            [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+                EM8_B kf;
+                coopMatLoad(kf, em8_k, (kb * 8u) * EM8_D + 8u * d, EM8_D, gl_CooperativeMatrixLayoutColumnMajor);
+                s_acc[kb] = coopMatMulAdd(q_frag[d], kf, s_acc[kb]);
+            }
+        }
+        [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+            coopMatStore(s_acc[kb], em8_s, sg_base + 8u * kb, EM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        em8_sg_barrier();
+
+        // 3b. FP32 base-2 online softmax across 32 keys (lane == key offset 0..31).
+        float my_alpha = 1.0;
+        bool need_rescale = false;
+        const int k_abs = int(k0 + lane);
+        [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+            const uint r_loc = sg * 8u + r;
+            const bool valid = interior || (k_abs >= em8_rlo[r_loc] && k_abs < em8_rhi[r_loc]);
+            const float sc = valid ? (em8_s[sg_base + r * EM8_BK + lane] * EM8_LOG2E) : EM8_NEG_INF;
+            const float bmax = em8_sg_max32(sc);
+            const float m_old = m_row[r];
+            const float m_new = max(m_old, bmax);
+            const float alpha = (m_old == EM8_NEG_INF || m_new == EM8_NEG_INF || m_new == m_old)
+                ? 1.0
+                : exp2(m_old - m_new);
+            const float w = (valid && m_new != EM8_NEG_INF) ? exp2(sc - m_new) : 0.0;
+            const float rsum = em8_sg_sum32(w);
+            l_row[r] = l_row[r] * alpha + rsum;
+            m_row[r] = m_new;
+            if (lr == r) my_alpha = alpha;
+            if (alpha != 1.0) need_rescale = true;
+            em8_p[sg_base + r * EM8_BK + lane] = float16_t(w);
+        }
+        em8_sg_barrier();
+
+        // 3c. Lazy batched O-accumulator rescale (skipped whenever all 8 rows keep their max).
+        if (k0 > k_lo && need_rescale) {
+            EM8_RESCALE_BATCH(o_frag, 0u, 4u, em8_s, sg_base, e0, e1, my_alpha);
+            EM8_RESCALE_BATCH(o_frag, 4u, 4u, em8_s, sg_base, e0, e1, my_alpha);
+#if EM8_ND == 9
+            EM8_RESCALE_BATCH(o_frag, 8u, 1u, em8_s, sg_base, e0, e1, my_alpha);
+#endif
+        }
+
+        // 3d. PV: O[8, D] += P[8, 32] * V[32, D].
+        [[unroll]] for (uint kb = 0u; kb < 4u; ++kb) {
+            EM8_A pf;
+            coopMatLoad(pf, em8_p, sg_base + 8u * kb, EM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+            [[unroll]] for (uint d = 0u; d < EM8_ND; ++d) {
+                EM8_B vf;
+                coopMatLoad(vf, em8_v, (kb * 8u) * EM8_D + 8u * d, EM8_D, gl_CooperativeMatrixLayoutRowMajor);
+                o_frag[d] = coopMatMulAdd(pf, vf, o_frag[d]);
+            }
+        }
+        barrier();
+    }
+
+    // 4. Epilogue: normalize and store O to BF16 or F32.
+    float my_l = 0.0;
+    [[unroll]] for (uint r = 0u; r < 8u; ++r) {
+        if (lr == r) my_l = l_row[r];
+    }
+    const float my_inv = (my_l > 0.0) ? (1.0 / my_l) : 0.0;
+    const uint r_loc = sg * 8u + lr;
+    const bool r_valid = r_loc < tile_rows;
+    uint64_t out_row_bf16 = 0ul;
+    uint64_t out_row_f32 = 0ul;
+    if (r_valid) {
+        const uint P = P_base + r_loc;
+        const uint tok = P / G;
+        const uint head = kv * G + P % G;
+        const uint64_t off = (uint64_t(tok) * uint64_t(n_head) + uint64_t(head)) * uint64_t(EM8_D);
+        out_row_bf16 = arg(4) + 2u * off;
+        out_row_f32 = arg(5) + 4u * off;
+    }
+
+#define EM8_STORE_OUT_BATCH(START, COUNT)                                                      \
+    do {                                                                                       \
+        [[unroll]] for (uint _b = 0u; _b < (COUNT); ++_b) {                                    \
+            coopMatStore(o_frag[(START) + _b], em8_s, sg_base + 64u * _b, 8u,                  \
+                         gl_CooperativeMatrixLayoutRowMajor);                                  \
+        }                                                                                      \
+        em8_sg_barrier();                                                                      \
+        if (r_valid) {                                                                         \
+            [[unroll]] for (uint _b = 0u; _b < (COUNT); ++_b) {                                \
+                const float _v0 = em8_s[sg_base + 64u * _b + e0] * my_inv;                     \
+                const float _v1 = em8_s[sg_base + 64u * _b + e1] * my_inv;                     \
+                const uint _col = 8u * ((START) + _b) + lc0;                                   \
+                if (want_f32 == 0u) {                                                          \
+                    em8_store_bf16_pair(out_row_bf16, _col, _v0, _v1);                         \
+                } else {                                                                       \
+                    em8_store_f32_pair(out_row_f32, _col, _v0, _v1);                           \
+                }                                                                              \
+            }                                                                                  \
+        }                                                                                      \
+        em8_sg_barrier();                                                                      \
+    } while (false)
+
+    EM8_STORE_OUT_BATCH(0u, 4u);
+    EM8_STORE_OUT_BATCH(4u, 4u);
+#if EM8_ND == 9
+    EM8_STORE_OUT_BATCH(8u, 1u);
+#endif
+#undef EM8_STORE_OUT_BATCH
+}
+
+#endif // KERNEL_eg2_attn_m8_64 || KERNEL_eg2_attn_m8_72
+
+// ============================================================================
+// 2. Col-Split M8 Attention Core for:
+//    - `mistral_embed_attn_m8_d128`: D = 128, BQ = 16, BK = 32, fused BF16 QKV,
+//      single-shot 32x128 K/V staging overlapped with softmax (4 barriers/tile),
+//      SMEM = 15,680 B.
+//    - `eg2_attn_m8_256`: D = 256, BQ = 16, BK = 32, separate F16 Q/K/V,
+//      4x64 K slices + 4x8 V slices, SMEM = 15,680 B.
+//    - `eg2_attn_m8_512`: D = 512, BQ = 8, BK = 32, separate F16 Q/K/V,
+//      8x64 K slices + 2x4x8 V slices, SMEM = 15,008 B.
+// ============================================================================
+#if defined(KERNEL_mistral_embed_attn_m8_d128) || defined(KERNEL_eg2_attn_m8_256) || defined(KERNEL_eg2_attn_m8_512)
+
+#if defined(KERNEL_mistral_embed_attn_m8_d128)
+#define EM8_IS_MISTRAL 1
+#define EM8_D 128
+#define EM8_BQ 16
+#define EM8_QM 2
+#define EM8_BK 32
+#define EM8_K_SLICE 128
+#define EM8_KV_ELEMS 4096
+#define EM8_OUT_TILES 4
+#elif defined(KERNEL_eg2_attn_m8_256)
+#define EM8_IS_MISTRAL 0
+#define EM8_D 256
+#define EM8_BQ 16
+#define EM8_QM 2
+#define EM8_BK 32
+#define EM8_K_SLICE 64
+#define EM8_KV_ELEMS 2048
+#define EM8_OUT_TILES 8
+#else
+#define EM8_IS_MISTRAL 0
+#define EM8_D 512
+#define EM8_BQ 8
+#define EM8_QM 1
+#define EM8_BK 32
+#define EM8_K_SLICE 64
+#define EM8_KV_ELEMS 2048
+#define EM8_OUT_TILES 16
+#endif
+
+shared float16_t em8_q[EM8_BQ * EM8_D];
+shared float16_t em8_kv[EM8_KV_ELEMS];
+shared float em8_s[512];
+shared float16_t em8_p[EM8_BQ * EM8_BK];
+shared float em8_rmax[EM8_BQ];
+shared float em8_rsum[EM8_BQ];
+shared float em8_ralpha[EM8_BQ];
+shared int em8_rlo[EM8_BQ];
+shared int em8_rhi[EM8_BQ];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint sg = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+
+#if EM8_IS_MISTRAL
+    const uint64_t qkv_base = arg(0);
+    const uint64_t out_base = arg(1);
+    const uint64_t tiles_base = arg(2);
+    const uint H = arg_u32_ro(3);
+    const float scale_log2 = arg_f32_ro(4) * EM8_LOG2E;
+    const uint is_causal = arg_u32_ro(5);
+
+    const uint tile_id = gl_WorkGroupID.x;
+    const uint head = gl_WorkGroupID.y;
+    const uvec4 tinfo = U32x4RO(tiles_base).v[tile_id];
+    const uint q_start = tinfo.x;
+    const uint q_end = tinfo.y;
+    const uint seg_start = tinfo.z;
+    const uint seg_end = tinfo.w;
+    if (q_start >= q_end) return;
+    const uint tile_rows = min(EM8_BQ, q_end - q_start);
+
+    const uint64_t qkv_stride_b = 2u * 3u * uint64_t(H);
+    const uint64_t q_head = qkv_base + 2u * uint64_t(head * EM8_D);
+    const uint64_t k_head = qkv_base + 2u * uint64_t(H + head * EM8_D);
+    const uint64_t v_head = qkv_base + 2u * uint64_t(2u * H + head * EM8_D);
+
+    const uint k_lo = seg_start;
+    const uint k_end = (is_causal != 0u) ? min(seg_end, q_end) : seg_end;
+    const int inner_k_lo = int(seg_start);
+    const int inner_k_hi = int((is_causal != 0u) ? min(seg_end, q_start + 1u) : seg_end);
+
+    if (tid < EM8_BQ) {
+        em8_rmax[tid] = EM8_NEG_INF;
+        em8_rsum[tid] = 0.0;
+        em8_ralpha[tid] = 1.0;
+        if (tid < tile_rows) {
+            const uint q_abs = q_start + tid;
+            em8_rlo[tid] = int(seg_start);
+            em8_rhi[tid] = int((is_causal != 0u) ? min(seg_end, q_abs + 1u) : seg_end);
+        } else {
+            em8_rlo[tid] = 0;
+            em8_rhi[tid] = 0;
+        }
+    }
+
+    // Stage Q [16, 128] BF16 -> FP16 em8_q: 8 threads/row, 16 elems (2 uvec4) each.
+    {
+        const uint qr = tid >> 3u;
+        const uint qc = (tid & 7u) * 16u;
+        const uint dst = qr * EM8_D + qc;
+        if (qr < tile_rows) {
+            const uint64_t qp = q_head + uint64_t(q_start + qr) * qkv_stride_b + 2u * uint64_t(qc);
+            EM8_STORE_BF16_AS_F16_X8(em8_q, dst + 0u, U32x4RO(qp).v[0]);
+            EM8_STORE_BF16_AS_F16_X8(em8_q, dst + 8u, U32x4RO(qp + 16u).v[0]);
+        } else {
+            EM8_ZERO_F16_X8(em8_q, dst + 0u);
+            EM8_ZERO_F16_X8(em8_q, dst + 8u);
+        }
+    }
+    barrier();
+#else
+    const uint n_head = arg_u32_ro(6);
+    const uint kvh = arg_u32_ro(7);
+    const uint half_window = arg_u32_ro(8);
+    const uint M = arg_u32_ro(9);
+    const uint want_f32 = arg_u32_ro(10);
+    const uint row0 = arg_u32_ro(11);
+    const uint row_end = arg_u32_ro(12);
+    const float scale_log2 = EM8_LOG2E;
+
+    const uint G = n_head / kvh;
+    const uint kv = gl_WorkGroupID.y;
+    const uint P_start = row0 * G;
+    const uint P_end = row_end * G;
+    const uint P_base = P_start + gl_WorkGroupID.x * EM8_BQ;
+    if (P_base >= P_end) return;
+    const uint tile_rows = min(EM8_BQ, P_end - P_base);
+
+    if (tid < EM8_BQ) {
+        em8_rmax[tid] = EM8_NEG_INF;
+        em8_rsum[tid] = 0.0;
+        em8_ralpha[tid] = 1.0;
+        if (tid < tile_rows) {
+            const uint tok = (P_base + tid) / G;
+            U32RO bounds = U32RO(arg(3));
+            const int s_start = int(bounds.v[2u * tok]);
+            const int s_end = min(int(bounds.v[2u * tok + 1u]), int(M));
+            em8_rlo[tid] = (half_window > 0u) ? max(s_start, int(tok) - int(half_window)) : s_start;
+            em8_rhi[tid] = (half_window > 0u) ? min(s_end, int(tok) + int(half_window) + 1) : s_end;
+        } else {
+            em8_rlo[tid] = 0;
+            em8_rhi[tid] = 0;
+        }
+    }
+
+    // Stage Q [BQ, D] F16 -> em8_q (4096 elems across 128 threads = 4 uvec4/thread).
+    {
+#if EM8_BQ == 16
+        const uint qr = tid >> 3u;
+        const uint qc = (tid & 7u) * 32u;
+#else
+        const uint qr = tid >> 4u;
+        const uint qc = (tid & 15u) * 32u;
+#endif
+        const uint dst = qr * EM8_D + qc;
+        if (qr < tile_rows) {
+            const uint P = P_base + qr;
+            const uint tok = P / G;
+            const uint h = kv * G + P % G;
+            const uint64_t qp = arg(0) + 2u * (((uint64_t(tok) * uint64_t(n_head) + uint64_t(h)) * uint64_t(EM8_D)) + uint64_t(qc));
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                EM8_STORE_F16_X8(em8_q, dst + 8u * c, U32x4RO(qp + 16u * uint64_t(c)).v[0]);
+            }
+        } else {
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                EM8_ZERO_F16_X8(em8_q, dst + 8u * c);
+            }
+        }
+    }
+    barrier();
+
+    int tile_k_lo = int(M);
+    int tile_k_hi = 0;
+    int inner_k_lo = 0;
+    int inner_k_hi = int(M);
+    [[unroll]] for (uint i = 0u; i < EM8_BQ; ++i) {
+        if (i < tile_rows) {
+            if (em8_rlo[i] < em8_rhi[i]) {
+                tile_k_lo = min(tile_k_lo, em8_rlo[i]);
+                tile_k_hi = max(tile_k_hi, em8_rhi[i]);
+                inner_k_lo = max(inner_k_lo, em8_rlo[i]);
+                inner_k_hi = min(inner_k_hi, em8_rhi[i]);
+            } else {
+                inner_k_lo = int(M);
+                inner_k_hi = 0;
+            }
+        }
+    }
+    const uint k_lo = uint(max(tile_k_lo, 0));
+    const uint k_end = uint(max(tile_k_hi, 0));
+    const uint64_t kv_stride_b = 2u * uint64_t(kvh) * uint64_t(EM8_D);
+    const uint64_t k_head = arg(1) + 2u * uint64_t(kv) * uint64_t(EM8_D);
+    const uint64_t v_head = arg(2) + 2u * uint64_t(kv) * uint64_t(EM8_D);
+#endif
+
+    // Softmax mapping:
+    // - BQ = 16: 8 threads/row, 4 keys/thread (srow 0..15, sblk 0..7).
+    // - BQ = 8:  16 threads/row, 2 keys/thread (srow 0..7, sblk 0..15).
+#if EM8_BQ == 16
+    const uint srow = tid >> 3u;
+    const uint sblk = tid & 7u;
+#else
+    const uint srow = tid >> 4u;
+    const uint sblk = tid & 15u;
+#endif
+    const int s_lo = em8_rlo[srow];
+    const int s_hi = em8_rhi[srow];
+
+    // Subgroup tiling:
+    // - QK^T: 4 subgroups split BK = 32 into 4 x 8 cols (sg_k = sg * 8).
+    // - PV:   4 subgroups split D into 4 x (D / 4) cols (or 2 halves x 4 x 64 for D = 512).
+    const uint sg_k = sg * 8u;
+    const uint sg_base = sg * 128u;
+    const uint e0 = 2u * lane;
+    const uint e1 = e0 + 1u;
+    const uint lr = lane >> 2u;
+    const uint lc0 = e0 & 7u;
+
+    EM8_C acc[EM8_QM][EM8_OUT_TILES];
+    [[unroll]] for (uint i = 0u; i < EM8_QM; ++i) {
+        [[unroll]] for (uint d = 0u; d < EM8_OUT_TILES; ++d) {
+            acc[i][d] = EM8_C(0.0);
+        }
+    }
+
+    // Main K/V loop over BK = 32 keys.
+    [[dont_unroll]] for (uint k0 = k_lo; k0 < k_end; k0 += EM8_BK) {
+        const bool interior = (int(k0) >= inner_k_lo) && (int(k0 + EM8_BK) <= inner_k_hi);
+
+        // 1. QK^T: S [BQ, 32] = Q [BQ, D] * K [32, D]^T.
+        EM8_C s_acc[EM8_QM];
+        [[unroll]] for (uint i = 0u; i < EM8_QM; ++i) {
+            s_acc[i] = EM8_C(0.0);
+        }
+
+#if EM8_IS_MISTRAL
+        // Single-shot K [32, 128] load into em8_kv (no inner-loop barriers!).
+        {
+            const uint kr0 = tid >> 3u;
+            const uint kr1 = kr0 + 16u;
+            const uint kc = (tid & 7u) * 16u;
+            const uint dst0 = kr0 * EM8_D + kc;
+            const uint dst1 = kr1 * EM8_D + kc;
+            if (k0 + kr0 < k_end) {
+                const uint64_t kp0 = k_head + uint64_t(k0 + kr0) * qkv_stride_b + 2u * uint64_t(kc);
+                EM8_STORE_BF16_AS_F16_X8(em8_kv, dst0 + 0u, U32x4RO(kp0).v[0]);
+                EM8_STORE_BF16_AS_F16_X8(em8_kv, dst0 + 8u, U32x4RO(kp0 + 16u).v[0]);
+            } else {
+                EM8_ZERO_F16_X8(em8_kv, dst0 + 0u);
+                EM8_ZERO_F16_X8(em8_kv, dst0 + 8u);
+            }
+            if (k0 + kr1 < k_end) {
+                const uint64_t kp1 = k_head + uint64_t(k0 + kr1) * qkv_stride_b + 2u * uint64_t(kc);
+                EM8_STORE_BF16_AS_F16_X8(em8_kv, dst1 + 0u, U32x4RO(kp1).v[0]);
+                EM8_STORE_BF16_AS_F16_X8(em8_kv, dst1 + 8u, U32x4RO(kp1 + 16u).v[0]);
+            } else {
+                EM8_ZERO_F16_X8(em8_kv, dst1 + 0u);
+                EM8_ZERO_F16_X8(em8_kv, dst1 + 8u);
+            }
+        }
+        barrier();
+
+        [[unroll]] for (uint ks = 0u; ks < EM8_D; ks += 8u) {
+            EM8_B kb;
+            coopMatLoad(kb, em8_kv, sg_k * EM8_D + ks, EM8_D, gl_CooperativeMatrixLayoutColumnMajor);
+            [[unroll]] for (uint i = 0u; i < EM8_QM; ++i) {
+                EM8_A qa;
+                coopMatLoad(qa, em8_q, (8u * i) * EM8_D + ks, EM8_D, gl_CooperativeMatrixLayoutRowMajor);
+                s_acc[i] = coopMatMulAdd(qa, kb, s_acc[i]);
+            }
+        }
+#else
+        // Stream K in 32x64 slices through em8_kv (4 KiB).
+        {
+            const uint kr0 = tid >> 3u;
+            const uint kr1 = kr0 + 16u;
+            const uint kc = (tid & 7u) * 8u;
+            const uint dst0 = kr0 * EM8_K_SLICE + kc;
+            const uint dst1 = kr1 * EM8_K_SLICE + kc;
+            const bool v0 = (k0 + kr0) < k_end;
+            const bool v1 = (k0 + kr1) < k_end;
+            const uint64_t kr0_addr = k_head + uint64_t(k0 + kr0) * kv_stride_b + 2u * uint64_t(kc);
+            const uint64_t kr1_addr = k_head + uint64_t(k0 + kr1) * kv_stride_b + 2u * uint64_t(kc);
+
+            [[dont_unroll]] for (uint d0 = 0u; d0 < EM8_D; d0 += EM8_K_SLICE) {
+                if (v0) {
+                    EM8_STORE_F16_X8(em8_kv, dst0, U32x4RO(kr0_addr + 2u * uint64_t(d0)).v[0]);
+                } else {
+                    EM8_ZERO_F16_X8(em8_kv, dst0);
+                }
+                if (v1) {
+                    EM8_STORE_F16_X8(em8_kv, dst1, U32x4RO(kr1_addr + 2u * uint64_t(d0)).v[0]);
+                } else {
+                    EM8_ZERO_F16_X8(em8_kv, dst1);
+                }
+                barrier();
+
+                [[unroll]] for (uint ks = 0u; ks < EM8_K_SLICE; ks += 8u) {
+                    EM8_B kb;
+                    coopMatLoad(kb, em8_kv, sg_k * EM8_K_SLICE + ks, EM8_K_SLICE, gl_CooperativeMatrixLayoutColumnMajor);
+                    [[unroll]] for (uint i = 0u; i < EM8_QM; ++i) {
+                        EM8_A qa;
+                        coopMatLoad(qa, em8_q, (8u * i) * EM8_D + d0 + ks, EM8_D, gl_CooperativeMatrixLayoutRowMajor);
+                        s_acc[i] = coopMatMulAdd(qa, kb, s_acc[i]);
+                    }
+                }
+                barrier();
+            }
+        }
+#endif
+
+        [[unroll]] for (uint i = 0u; i < EM8_QM; ++i) {
+            coopMatStore(s_acc[i], em8_s, (8u * i) * EM8_BK + sg_k, EM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        // 2. FP32 base-2 online softmax -> FP16 em8_p[BQ][32].
+        //    For Mistral D=128, V [32, 128] is staged into em8_kv in the same
+        //    phase (disjoint from em8_s/em8_p), overlapping global loads with exp2.
+        {
+            const float m_old = em8_rmax[srow];
+            float mx = m_old;
+#if EM8_BQ == 16
+            const uint s_off = srow * EM8_BK + 4u * sblk;
+            const int kf = int(k0 + 4u * sblk);
+            vec4 sv = vec4(EM8_NEG_INF);
+            if (interior) {
+                sv = vec4(em8_s[s_off + 0u], em8_s[s_off + 1u], em8_s[s_off + 2u], em8_s[s_off + 3u]) * scale_log2;
+                mx = max(mx, max(max(sv.x, sv.y), max(sv.z, sv.w)));
+            } else {
+                [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                    const int kp = kf + int(c);
+                    if (kp >= s_lo && kp < s_hi) {
+                        const float v = em8_s[s_off + c] * scale_log2;
+                        sv[c] = v;
+                        mx = max(mx, v);
+                    }
+                }
+            }
+            mx = em8_sg_max8(mx);
+            vec4 pv = vec4(0.0);
+            if (mx != EM8_NEG_INF) {
+                if (interior) {
+                    pv = exp2(sv - vec4(mx));
+                } else {
+                    [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                        pv[c] = (sv[c] != EM8_NEG_INF) ? exp2(sv[c] - mx) : 0.0;
+                    }
+                }
+            }
+            const f16vec4 ph = f16vec4(pv);
+            em8_p[s_off + 0u] = ph.x;
+            em8_p[s_off + 1u] = ph.y;
+            em8_p[s_off + 2u] = ph.z;
+            em8_p[s_off + 3u] = ph.w;
+            float psum = em8_sg_sum8((pv.x + pv.y) + (pv.z + pv.w));
+#else
+            const uint s_off = srow * EM8_BK + 2u * sblk;
+            const int kf = int(k0 + 2u * sblk);
+            vec2 sv = vec2(EM8_NEG_INF);
+            if (interior) {
+                sv = vec2(em8_s[s_off + 0u], em8_s[s_off + 1u]) * scale_log2;
+                mx = max(mx, max(sv.x, sv.y));
+            } else {
+                if (kf >= s_lo && kf < s_hi) {
+                    sv.x = em8_s[s_off + 0u] * scale_log2;
+                    mx = max(mx, sv.x);
+                }
+                if (kf + 1 >= s_lo && kf + 1 < s_hi) {
+                    sv.y = em8_s[s_off + 1u] * scale_log2;
+                    mx = max(mx, sv.y);
+                }
+            }
+            mx = em8_sg_max16(mx);
+            vec2 pv = vec2(0.0);
+            if (mx != EM8_NEG_INF) {
+                if (interior) {
+                    pv = exp2(sv - vec2(mx));
+                } else {
+                    pv.x = (sv.x != EM8_NEG_INF) ? exp2(sv.x - mx) : 0.0;
+                    pv.y = (sv.y != EM8_NEG_INF) ? exp2(sv.y - mx) : 0.0;
+                }
+            }
+            const f16vec2 ph = f16vec2(pv);
+            em8_p[s_off + 0u] = ph.x;
+            em8_p[s_off + 1u] = ph.y;
+            float psum = em8_sg_sum16(pv.x + pv.y);
+#endif
+            if (sblk == 0u) {
+                const float alpha = (m_old == EM8_NEG_INF || mx == EM8_NEG_INF || mx == m_old)
+                    ? 1.0
+                    : exp2(m_old - mx);
+                em8_rsum[srow] = em8_rsum[srow] * alpha + psum;
+                em8_rmax[srow] = mx;
+                em8_ralpha[srow] = alpha;
+            }
+        }
+
+#if EM8_IS_MISTRAL
+        // Overlapped single-shot V [32, 128] staging into em8_kv.
+        {
+            const uint vr0 = tid >> 3u;
+            const uint vr1 = vr0 + 16u;
+            const uint vc = (tid & 7u) * 16u;
+            const uint dst0 = vr0 * EM8_D + vc;
+            const uint dst1 = vr1 * EM8_D + vc;
+            if (k0 + vr0 < k_end) {
+                const uint64_t vp0 = v_head + uint64_t(k0 + vr0) * qkv_stride_b + 2u * uint64_t(vc);
+                EM8_STORE_BF16_AS_F16_X8(em8_kv, dst0 + 0u, U32x4RO(vp0).v[0]);
+                EM8_STORE_BF16_AS_F16_X8(em8_kv, dst0 + 8u, U32x4RO(vp0 + 16u).v[0]);
+            } else {
+                EM8_ZERO_F16_X8(em8_kv, dst0 + 0u);
+                EM8_ZERO_F16_X8(em8_kv, dst0 + 8u);
+            }
+            if (k0 + vr1 < k_end) {
+                const uint64_t vp1 = v_head + uint64_t(k0 + vr1) * qkv_stride_b + 2u * uint64_t(vc);
+                EM8_STORE_BF16_AS_F16_X8(em8_kv, dst1 + 0u, U32x4RO(vp1).v[0]);
+                EM8_STORE_BF16_AS_F16_X8(em8_kv, dst1 + 8u, U32x4RO(vp1 + 16u).v[0]);
+            } else {
+                EM8_ZERO_F16_X8(em8_kv, dst1 + 0u);
+                EM8_ZERO_F16_X8(em8_kv, dst1 + 8u);
+            }
+        }
+#endif
+        barrier();
+
+        // 3. Lazy O-accumulator rescale through per-SG em8_s slice (2 tiles/batch).
+        if (k0 > k_lo) {
+            [[unroll]] for (uint i = 0u; i < EM8_QM; ++i) {
+                const float cr = em8_ralpha[8u * i + lr];
+                if (subgroupAny(cr != 1.0)) {
+                    [[unroll]] for (uint d = 0u; d < EM8_OUT_TILES; d += 2u) {
+                        EM8_RESCALE_BATCH(acc[i], d, 2u, em8_s, sg_base, e0, e1, cr);
+                    }
+                }
+            }
+        }
+
+        // 4. PV: O [BQ, D] += P [BQ, 32] * V [32, D].
+#if EM8_IS_MISTRAL
+        {
+            const uint sg_d = sg * 32u;
+            [[unroll]] for (uint kb = 0u; kb < EM8_BK; kb += 8u) {
+                EM8_A pa0, pa1;
+                coopMatLoad(pa0, em8_p, 0u * EM8_BK + kb, EM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(pa1, em8_p, 8u * EM8_BK + kb, EM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint d = 0u; d < 4u; ++d) {
+                    EM8_B vb;
+                    coopMatLoad(vb, em8_kv, kb * EM8_D + sg_d + 8u * d, EM8_D, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[0][d] = coopMatMulAdd(pa0, vb, acc[0][d]);
+                    acc[1][d] = coopMatMulAdd(pa1, vb, acc[1][d]);
+                }
+            }
+        }
+        barrier();
+#elif EM8_D == 256
+        {
+            const uint vr = tid >> 4u;
+            const uint vc = (tid & 15u) * 16u;
+            const uint v_dst = vr * 256u + vc;
+            const uint sg_d = sg * 64u;
+            [[dont_unroll]] for (uint kb = 0u; kb < EM8_BK; kb += 8u) {
+                if (k0 + kb >= k_end) break;
+                const uint v_row = k0 + kb + vr;
+                if (v_row < k_end) {
+                    const uint64_t vp = v_head + uint64_t(v_row) * kv_stride_b + 2u * uint64_t(vc);
+                    EM8_STORE_F16_X8(em8_kv, v_dst + 0u, U32x4RO(vp).v[0]);
+                    EM8_STORE_F16_X8(em8_kv, v_dst + 8u, U32x4RO(vp + 16u).v[0]);
+                } else {
+                    EM8_ZERO_F16_X8(em8_kv, v_dst + 0u);
+                    EM8_ZERO_F16_X8(em8_kv, v_dst + 8u);
+                }
+                barrier();
+
+                EM8_A pa0, pa1;
+                coopMatLoad(pa0, em8_p, 0u * EM8_BK + kb, EM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(pa1, em8_p, 8u * EM8_BK + kb, EM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+                    EM8_B vb;
+                    coopMatLoad(vb, em8_kv, sg_d + 8u * d, 256u, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[0][d] = coopMatMulAdd(pa0, vb, acc[0][d]);
+                    acc[1][d] = coopMatMulAdd(pa1, vb, acc[1][d]);
+                }
+                barrier();
+            }
+        }
+#else
+        // D = 512: 8x256 V slices across 2 column halves (0..255 and 256..511).
+        {
+            const uint vr = tid >> 4u;
+            const uint vc = (tid & 15u) * 16u;
+            const uint v_dst = vr * 256u + vc;
+            const uint sg_d = sg * 64u;
+            [[dont_unroll]] for (uint kb = 0u; kb < EM8_BK; kb += 8u) {
+                if (k0 + kb >= k_end) break;
+                const uint v_row = k0 + kb + vr;
+                const bool v_ok = v_row < k_end;
+                const uint64_t vp_row = v_head + uint64_t(v_row) * kv_stride_b + 2u * uint64_t(vc);
+
+                EM8_A pa0;
+                coopMatLoad(pa0, em8_p, kb, EM8_BK, gl_CooperativeMatrixLayoutRowMajor);
+
+                // Half 0: cols 0..255
+                if (v_ok) {
+                    EM8_STORE_F16_X8(em8_kv, v_dst + 0u, U32x4RO(vp_row).v[0]);
+                    EM8_STORE_F16_X8(em8_kv, v_dst + 8u, U32x4RO(vp_row + 16u).v[0]);
+                } else {
+                    EM8_ZERO_F16_X8(em8_kv, v_dst + 0u);
+                    EM8_ZERO_F16_X8(em8_kv, v_dst + 8u);
+                }
+                barrier();
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+                    EM8_B vb;
+                    coopMatLoad(vb, em8_kv, sg_d + 8u * d, 256u, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[0][d] = coopMatMulAdd(pa0, vb, acc[0][d]);
+                }
+                barrier();
+
+                // Half 1: cols 256..511
+                if (v_ok) {
+                    const uint64_t vp1 = vp_row + 2u * 256ul;
+                    EM8_STORE_F16_X8(em8_kv, v_dst + 0u, U32x4RO(vp1).v[0]);
+                    EM8_STORE_F16_X8(em8_kv, v_dst + 8u, U32x4RO(vp1 + 16u).v[0]);
+                } else {
+                    EM8_ZERO_F16_X8(em8_kv, v_dst + 0u);
+                    EM8_ZERO_F16_X8(em8_kv, v_dst + 8u);
+                }
+                barrier();
+                [[unroll]] for (uint d = 0u; d < 8u; ++d) {
+                    EM8_B vb;
+                    coopMatLoad(vb, em8_kv, sg_d + 8u * d, 256u, gl_CooperativeMatrixLayoutRowMajor);
+                    acc[0][8u + d] = coopMatMulAdd(pa0, vb, acc[0][8u + d]);
+                }
+                barrier();
+            }
+        }
+#endif
+    }
+
+    // 5. Epilogue: normalize and write final output.
+    [[unroll]] for (uint i = 0u; i < EM8_QM; ++i) {
+        const uint r_loc = 8u * i + lr;
+        const bool r_valid = r_loc < tile_rows;
+        const float rs = em8_rsum[r_loc];
+        const float inv = (rs > 0.0) ? (1.0 / rs) : 0.0;
+
+#if EM8_IS_MISTRAL
+        const uint64_t out_row = r_valid
+            ? (out_base + 2u * (uint64_t(q_start + r_loc) * uint64_t(H) + uint64_t(head * EM8_D)))
+            : 0ul;
+        const uint col_base = sg * 32u;
+        [[unroll]] for (uint d = 0u; d < EM8_OUT_TILES; d += 2u) {
+            coopMatStore(acc[i][d + 0u], em8_s, sg_base + 0u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[i][d + 1u], em8_s, sg_base + 64u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            em8_sg_barrier();
+            if (r_valid) {
+                em8_store_bf16_pair(
+                    out_row,
+                    col_base + 8u * d + lc0,
+                    em8_s[sg_base + e0] * inv,
+                    em8_s[sg_base + e1] * inv
+                );
+                em8_store_bf16_pair(
+                    out_row,
+                    col_base + 8u * (d + 1u) + lc0,
+                    em8_s[sg_base + 64u + e0] * inv,
+                    em8_s[sg_base + 64u + e1] * inv
+                );
+            }
+            em8_sg_barrier();
+        }
+#else
+        uint64_t out_row_bf16 = 0ul;
+        uint64_t out_row_f32 = 0ul;
+        if (r_valid) {
+            const uint P = P_base + r_loc;
+            const uint tok = P / G;
+            const uint head = kv * G + P % G;
+            const uint64_t off = (uint64_t(tok) * uint64_t(n_head) + uint64_t(head)) * uint64_t(EM8_D);
+            out_row_bf16 = arg(4) + 2u * off;
+            out_row_f32 = arg(5) + 4u * off;
+        }
+        [[unroll]] for (uint d = 0u; d < EM8_OUT_TILES; d += 2u) {
+            coopMatStore(acc[i][d + 0u], em8_s, sg_base + 0u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatStore(acc[i][d + 1u], em8_s, sg_base + 64u, 8u, gl_CooperativeMatrixLayoutRowMajor);
+            em8_sg_barrier();
+            if (r_valid) {
+#if EM8_D == 512
+                const uint c0 = ((d < 8u) ? (sg * 64u + 8u * d) : (256u + sg * 64u + 8u * (d - 8u))) + lc0;
+                const uint c1 = c0 + 8u;
+#else
+                const uint c0 = sg * 64u + 8u * d + lc0;
+                const uint c1 = c0 + 8u;
+#endif
+                if (want_f32 == 0u) {
+                    em8_store_bf16_pair(out_row_bf16, c0, em8_s[sg_base + e0] * inv, em8_s[sg_base + e1] * inv);
+                    em8_store_bf16_pair(out_row_bf16, c1, em8_s[sg_base + 64u + e0] * inv, em8_s[sg_base + 64u + e1] * inv);
+                } else {
+                    em8_store_f32_pair(out_row_f32, c0, em8_s[sg_base + e0] * inv, em8_s[sg_base + e1] * inv);
+                    em8_store_f32_pair(out_row_f32, c1, em8_s[sg_base + 64u + e0] * inv, em8_s[sg_base + 64u + e1] * inv);
+                }
+            }
+            em8_sg_barrier();
+        }
+#endif
+    }
+}
+
+#endif // Col-Split M8 kernels
