@@ -2225,7 +2225,10 @@ impl Prefill for GraphModel {
         let is_sparse_moe = match &self.backend {
             GraphBackend::Qwen4Exp(_)
             | GraphBackend::Ds4(_)
-            | GraphBackend::Glm53(_) => true,
+            | GraphBackend::Glm53(_)
+            | GraphBackend::Inkling2(_) => true,
+            #[cfg(target_os = "linux")]
+            GraphBackend::Mistral5(_) => true,
             GraphBackend::Gemma4(exec) => exec.config().is_moe(),
             GraphBackend::Generic(_) => {
                 self.spec.layer_templates.values().flatten().any(|op| {
@@ -2236,7 +2239,7 @@ impl Prefill for GraphModel {
                     )
                 })
             }
-            _ => false,
+            GraphBackend::Glimmer(_) => false,
         };
         let has_gdn = match &self.backend {
             GraphBackend::Qwen4Exp(_) => true,

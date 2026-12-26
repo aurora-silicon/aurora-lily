@@ -41,7 +41,7 @@
 
 pub(crate) mod verify;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -556,38 +556,6 @@ struct Interleaved<'a, 'g, M: LanguageModel> {
     stats: BatchStats,
 }
 
-/// Key identifying the loaded engine's prefill-cost calibration across idle
-/// periods between [`Engine::serve_batched`] invocations on the engine thread.
-type PrefillSchedulerKey = (&'static str, Option<usize>, usize);
-
-thread_local! {
-    /// Persists the calibrated [`PrefillBudgetScheduler`] across idle periods
-    /// on the single engine thread so observed prefill throughput and decode
-    /// step latency carry over instead of cold-starting every active period.
-    static PERSISTED_PREFILL_SCHEDULER: RefCell<Option<(PrefillSchedulerKey, PrefillBudgetScheduler)>> =
-        const { RefCell::new(None) };
-}
-
-fn take_persisted_scheduler(key: PrefillSchedulerKey) -> PrefillBudgetScheduler {
-    let mut sched =
-        PERSISTED_PREFILL_SCHEDULER.with(|slot| match slot.borrow_mut().take() {
-            Some((saved_key, sched)) if saved_key == key => sched,
-            _ => PrefillBudgetScheduler::default(),
-        });
-    sched.clear_debt();
-    sched
-}
-
-fn store_persisted_scheduler(
-    key: PrefillSchedulerKey,
-    mut sched: PrefillBudgetScheduler,
-) {
-    sched.clear_debt();
-    PERSISTED_PREFILL_SCHEDULER.with(|slot| {
-        *slot.borrow_mut() = Some((key, sched));
-    });
-}
-
 impl<M: LanguageModel> Interleaved<'_, '_, M> {
     fn repay_burst(
         &mut self,
@@ -984,9 +952,8 @@ impl<M: LanguageModel> Engine<M> {
                 && !(neural_active
                     && self.model.max_verify_batch_rows(&self.scratch) > 0),
         );
-        let scheduler_key =
-            (M::MODEL_ID, self.model.prefill_chunk_tokens(), self.max_seq);
-        let mut prefill_scheduler = take_persisted_scheduler(scheduler_key);
+        let mut prefill_scheduler = std::mem::take(&mut self.prefill_scheduler);
+        prefill_scheduler.clear_debt();
         while self.ctx.fault().is_none() {
             if held.is_none() && rows.len() < self.schedule.max_active {
                 held = self.next_job(rx, queue);
@@ -1119,8 +1086,11 @@ impl<M: LanguageModel> Engine<M> {
                 }
             }
         }
-        store_persisted_scheduler(scheduler_key, prefill_scheduler);
         let fault = self.ctx.fault();
+        if fault.is_none() {
+            prefill_scheduler.clear_debt();
+            self.prefill_scheduler = prefill_scheduler;
+        }
         if let Some(fault) = &fault {
             let error = anyhow::anyhow!("GPU fault while batching: {fault}");
             for row in rows.drain(..) {
