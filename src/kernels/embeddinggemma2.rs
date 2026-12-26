@@ -277,6 +277,28 @@ pub fn scalar_attention_job_rows(
     (rows / 8 * 8).max(8)
 }
 
+/// Non-NAX 8x8x8 FP16 -> FP32 cooperative-matrix attention kernel name and
+/// `BQ` tile height for `head_dim` (`embed_attn_m8.comp`).
+pub fn attention_m8_spec(head_dim: usize) -> Option<(&'static str, usize)> {
+    match head_dim {
+        64 => Some(("eg2_attn_m8_64", 32)),
+        72 => Some(("eg2_attn_m8_72", 32)),
+        256 => Some(("eg2_attn_m8_256", 16)),
+        512 => Some(("eg2_attn_m8_512", 8)),
+        _ => None,
+    }
+}
+
+/// Whether the device should use the non-NAX 8x8x8 FP16 -> FP32 cooperative-matrix
+/// attention path (`embed_attn_m8.comp`) for `head_dim`.
+pub fn attention_m8_supported(ctx: &MetalContext, head_dim: usize) -> bool {
+    !ctx.matrix_units()
+        && ctx.matrix8_f16()
+        && ctx.max_workgroup_invocations() >= 128
+        && ctx.max_workgroup_shared_memory() >= 16384
+        && attention_m8_spec(head_dim).is_some()
+}
+
 /// Matrix-unit FlashAttention kernel name and `BQ` tile height for `head_dim`.
 pub fn attention_mu_spec(head_dim: usize) -> Result<(&'static str, usize)> {
     match head_dim {
@@ -451,7 +473,9 @@ pub fn attention_jobs_within<'c>(
 ) -> Result<ComputePass<'c>> {
     // Keys a row reads: its window, or at most the whole packed batch.
     let keys = if half_window > 0 { m.min(2 * half_window + 1) } else { m };
-    let chunk = scalar_attention_job_rows(keys, n_head, head_dim, budget);
+    let use_m8 = !force_scalar && attention_m8_supported(ctx, head_dim);
+    let eff_budget = if use_m8 { budget.saturating_mul(4) } else { budget };
+    let chunk = scalar_attention_job_rows(keys, n_head, head_dim, eff_budget);
     if (ctx.matrix_units() && !force_scalar) || chunk >= m {
         attention(
             ctx,
@@ -476,22 +500,41 @@ pub fn attention_jobs_within<'c>(
     while row0 < m {
         let rows = chunk.min(m - row0);
         let job = ctx.begin_concurrent()?;
-        attention_rows(
-            ctx,
-            &job,
-            q_f16,
-            k_f16,
-            v_f16,
-            seq_bounds,
-            out_bf16,
-            out_f32,
-            n_head,
-            kvh,
-            head_dim,
-            half_window,
-            m,
-            row0..row0 + rows,
-        )?;
+        if use_m8 {
+            attention_m8_rows(
+                ctx,
+                &job,
+                q_f16,
+                k_f16,
+                v_f16,
+                seq_bounds,
+                out_bf16,
+                out_f32,
+                n_head,
+                kvh,
+                head_dim,
+                half_window,
+                m,
+                row0..row0 + rows,
+            )?;
+        } else {
+            attention_rows(
+                ctx,
+                &job,
+                q_f16,
+                k_f16,
+                v_f16,
+                seq_bounds,
+                out_bf16,
+                out_f32,
+                n_head,
+                kvh,
+                head_dim,
+                half_window,
+                m,
+                row0..row0 + rows,
+            )?;
+        }
         job.commit_wait()?;
         row0 += rows;
     }
@@ -654,8 +697,27 @@ pub fn attention(
     if m == 0 {
         return Ok(());
     }
-    if force_scalar || !ctx.matrix_units() {
-        return attention_rows(
+    if !force_scalar && ctx.matrix_units() {
+        return attention_mu_dispatch(
+            ctx,
+            pass,
+            q_f16,
+            k_f16,
+            v_f16,
+            seq_bounds,
+            None,
+            out_bf16,
+            out_f32,
+            n_head,
+            kvh,
+            head_dim,
+            half_window,
+            m,
+            None,
+        );
+    }
+    if !force_scalar && attention_m8_supported(ctx, head_dim) {
+        return attention_m8_rows(
             ctx,
             pass,
             q_f16,
@@ -672,14 +734,13 @@ pub fn attention(
             0..m,
         );
     }
-    attention_mu_dispatch(
+    attention_rows(
         ctx,
         pass,
         q_f16,
         k_f16,
         v_f16,
         seq_bounds,
-        None,
         out_bf16,
         out_f32,
         n_head,
@@ -687,7 +748,106 @@ pub fn attention(
         head_dim,
         half_window,
         m,
-        None,
+        0..m,
+    )
+}
+
+/// Non-NAX 8x8x8 FP16 -> FP32 cooperative-matrix attention kernel for query
+/// rows `rows` of the `m` packed rows (`embed_attn_m8.comp`). Each workgroup
+/// only writes to rows inside `rows`, so large batches can be split across GPU
+/// jobs identically to [`attention_rows`].
+#[allow(clippy::too_many_arguments)]
+pub fn attention_m8_rows(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q_f16: &Tensor,
+    k_f16: &Tensor,
+    v_f16: &Tensor,
+    seq_bounds: &Tensor,
+    out_bf16: &Tensor,
+    out_f32: Option<&Tensor>,
+    n_head: usize,
+    kvh: usize,
+    head_dim: usize,
+    half_window: usize,
+    m: usize,
+    rows: std::ops::Range<usize>,
+) -> Result<()> {
+    ensure!(
+        rows.start <= rows.end && rows.end <= m,
+        "eg2 attn m8 rows {rows:?} outside 0..{m}"
+    );
+    if rows.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        ctx.matrix8_f16()
+            && ctx.max_workgroup_invocations() >= 128
+            && ctx.max_workgroup_shared_memory() >= 16384,
+        "eg2 attn m8 requires 8x8x8 FP16 cooperative matrices, >= 128 invocations, and >= 16 KiB shared memory"
+    );
+    let (name, bq) = attention_m8_spec(head_dim).ok_or_else(|| {
+        anyhow::anyhow!("eg2 attn m8 unsupported head_dim {head_dim}")
+    })?;
+    check_dtype(&[q_f16, k_f16, v_f16], DType::F16, "eg2 attn m8 qkv")?;
+    check_dtype(&[seq_bounds], DType::U32, "eg2 attn m8 bounds")?;
+    check_bf16(&[out_bf16], "eg2 attn m8 out_bf16")?;
+    if let Some(f) = out_f32 {
+        check_f32(&[f], "eg2 attn m8 out_f32")?;
+        ensure!(f.numel() >= m * n_head * head_dim);
+    }
+    ensure!(kvh > 0 && n_head.is_multiple_of(kvh));
+    let qn = m * n_head * head_dim;
+    let kvn = m * kvh * head_dim;
+    ensure!(
+        q_f16.numel() >= qn
+            && k_f16.numel() >= kvn
+            && v_f16.numel() >= kvn
+            && seq_bounds.numel() >= 2 * m
+            && out_bf16.numel() >= qn
+    );
+    // Shaders read q/k/v/seq_bounds through `readonly` (`NonWritable`) buffer references.
+    check_disjoint_ro(
+        &[q_f16, k_f16, v_f16, seq_bounds],
+        &[out_bf16],
+        "eg2 attn m8 out_bf16",
+    )?;
+    if let Some(f) = out_f32 {
+        check_disjoint_ro(
+            &[q_f16, k_f16, v_f16, seq_bounds],
+            &[f],
+            "eg2 attn m8 out_f32",
+        )?;
+    }
+
+    let g = n_head / kvh;
+    let groups_x = (rows.len() * g).div_ceil(bq);
+    let want_f32 = u32::from(out_f32.is_some());
+    // Bind out_bf16 as the unused f32 slot so it never aliases a read-only input.
+    let f32_ref = out_f32.unwrap_or(out_bf16);
+    let bindings = [
+        q_f16.binding(),
+        k_f16.binding(),
+        v_f16.binding(),
+        seq_bounds.binding(),
+        out_bf16.binding(),
+        f32_ref.binding(),
+    ];
+    let nh_b = u32_bytes(n_head);
+    let kvh_b = u32_bytes(kvh);
+    let hw_b = u32_bytes(half_window);
+    let m_b = u32_bytes(m);
+    let want_b = want_f32.to_le_bytes();
+    let row0_b = u32_bytes(rows.start);
+    let row_end_b = u32_bytes(rows.end);
+    let params: [&[u8]; 7] = [&nh_b, &kvh_b, &hw_b, &m_b, &want_b, &row0_b, &row_end_b];
+
+    let p = ctx.pipeline(name, SOURCE_ATTN, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &p,
+        &bindings,
+        &params,
+        Grid::Threadgroups { groups: (groups_x, kvh, 1), threadgroup: (128, 1, 1) },
     )
 }
 

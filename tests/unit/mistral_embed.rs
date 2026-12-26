@@ -361,6 +361,73 @@ mod gpu_tests {
     }
 
     #[test]
+    fn gpu_packed_attention_m8_odd_mixed_lengths_and_scalar_parity() {
+        let Some(ctx) = try_ctx() else { return };
+        let heads = 6;
+        let d = 128;
+        let h = heads * d;
+        // Five mixed-length packed segments with odd lengths straddling BQ=16 and
+        // BK=32 boundaries: lengths 1, 7, 17, 72, 65 -> total 162 rows.
+        let segs = [(0usize, 1usize), (1, 8), (8, 25), (25, 97), (97, 162)];
+        let rows = 162;
+        // Wider scale (0.8) to force multiple online softmax running-max updates
+        // and O-accumulator rescales across K tiles.
+        let qkv_f = det_vec(rows * 3 * h, 0.8, 0xF1_128);
+        let qkv = to_bf16_tensor(&ctx, &qkv_f, &[rows, 3 * h]);
+        let bq = if ctx.matrix_units() { k::ATTN_MU_BQ } else { k::ATTN_SCALAR_BQ };
+        let tiles_u32 = k::build_attention_tiles(&segs, bq);
+        let num_tiles = tiles_u32.len() / 4;
+        let tiles_t = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&tiles_u32),
+            &[tiles_u32.len()],
+            DType::U32,
+        )
+        .unwrap();
+
+        for is_causal in [false, true] {
+            let out = Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
+            let pass = ctx.begin().unwrap();
+            k::attention_d128(
+                &ctx, &pass, &qkv, &out, &tiles_t, num_tiles, heads, is_causal,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+
+            let ref_o =
+                refops::packed_attention(&qkv_f, &segs, rows, heads, d, is_causal);
+            let got = from_bf16_tensor(&out);
+            let err = max_abs_err(&got, &ref_o);
+            assert!(
+                err <= 0.03,
+                "packed m8/mu attention is_causal={is_causal} max_abs_err={err}"
+            );
+
+            // Cross-check against the scalar fallback when running non-NAX.
+            if !ctx.matrix_units() {
+                let out_sc = Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
+                let pass = ctx.begin().unwrap();
+                k::attention_d128_scalar(
+                    &ctx, &pass, &qkv, &out_sc, &tiles_t, num_tiles, heads, is_causal,
+                )
+                .unwrap();
+                pass.commit_wait().unwrap();
+                let sc = from_bf16_tensor(&out_sc);
+                let sc_err = max_abs_err(&sc, &ref_o);
+                assert!(
+                    sc_err <= 0.03,
+                    "scalar fallback is_causal={is_causal} max_abs_err={sc_err}"
+                );
+                let cross = max_abs_err(&got, &sc);
+                assert!(
+                    cross <= 0.03,
+                    "m8 vs scalar is_causal={is_causal} max_abs_err={cross}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn gpu_patch_merge_pool_and_l2_match_cpu_ref() {
         let Some(ctx) = try_ctx() else { return };
         let d = 64;

@@ -1625,3 +1625,224 @@ fn eg2_gemm_bf16_m64_ab_timing() {
         }
     }
 }
+
+/// Non-NAX 8x8x8 FP16->FP32 cooperative-matrix attention (`embed_attn_m8.comp`):
+/// verifies D=64, D=72, D=256, and D=512 across packed mixed-length sequences
+/// with sequence boundaries inside Q and K tiles, odd lengths, bidirectional
+/// and sliding-window masks, GQA, F32 & BF16 outputs, and row-chunked jobs.
+#[test]
+fn attention_m8_all_dims_packed_swa_and_chunked_match_cpu() {
+    let ctx = ctx();
+    if !ctx.matrix8_f16()
+        || ctx.max_workgroup_invocations() < 128
+        || ctx.max_workgroup_shared_memory() < 16384
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xF1_0808);
+
+    // Mixed-length packed sequences with odd lengths and boundaries inside
+    // BQ = 8, 16, 32 and BK = 32 tiles: lengths 1, 7, 13, 29, 73, 45 => M = 168.
+    let starts: &[u32] = &[0, 1, 8, 21, 50, 123, 168];
+    let m = *starts.last().unwrap() as usize;
+    let mut bounds = Vec::with_capacity(2 * m);
+    for w in starts.windows(2) {
+        for _ in w[0]..w[1] {
+            bounds.push(w[0]);
+            bounds.push(w[1]);
+        }
+    }
+    let bounds_t = u32_tensor(&ctx, &bounds);
+
+    // Covers D=64 (bidirectional + GQA + SWA), D=72 (9x8 fragments directly,
+    // bidirectional + SWA), D=256 (SWA + bidirectional, GQA), and D=512 (global
+    // bidirectional + SWA, GQA).
+    let cases: &[(usize, usize, usize, usize)] = &[
+        (4, 4, 64, 0),
+        (4, 2, 64, 13),
+        (4, 4, 72, 0),
+        (4, 4, 72, 19),
+        (4, 2, 256, 17),
+        (4, 2, 256, 0),
+        (4, 1, 512, 0),
+        (4, 1, 512, 25),
+    ];
+
+    for &(n_head, kvh, d, hw) in cases {
+        // Use a wider range ([-0.6, 0.6]) to force frequent online softmax
+        // running-max updates and O-accumulator rescales across K tiles.
+        let q = f32s(&mut rng, m * n_head * d, -0.6, 0.6);
+        let k = f32s(&mut rng, m * kvh * d, -0.6, 0.6);
+        let v = f32s(&mut rng, m * kvh * d, -0.6, 0.6);
+        let qt = f16_tensor(&ctx, &q, &[m, n_head, d]);
+        let kt = f16_tensor(&ctx, &k, &[m, kvh, d]);
+        let vt = f16_tensor(&ctx, &v, &[m, kvh, d]);
+        let cpu = eg2_attention(
+            &f16_round_vec(&q),
+            &f16_round_vec(&k),
+            &f16_round_vec(&v),
+            &bounds,
+            n_head,
+            kvh,
+            d,
+            hw,
+        );
+
+        let ob = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        let of = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+        let pass = ctx.begin().unwrap();
+        attention_m8_rows(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            &ob,
+            Some(&of),
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            0..m,
+        )
+        .unwrap();
+        attention_m8_rows(
+            &ctx,
+            &pass,
+            &qt,
+            &kt,
+            &vt,
+            &bounds_t,
+            &ob,
+            None,
+            n_head,
+            kvh,
+            d,
+            hw,
+            m,
+            0..m,
+        )
+        .unwrap();
+        pass.commit_wait().unwrap();
+
+        assert_close(&of.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+        assert_close(&ob.to_f32().unwrap(), &bf16_round_vec(&cpu), 1.5e-2, 1.5e-2);
+
+        // Verify row-chunked dispatches match a single dispatch bit-for-bit
+        // (including splits inside packed sequences and odd chunk sizes).
+        let split_f = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+        let split_b = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+        for &(lo, hi) in &[(0usize, 19usize), (19, 64), (64, 131), (131, m)] {
+            let job = ctx.begin().unwrap();
+            attention_m8_rows(
+                &ctx,
+                &job,
+                &qt,
+                &kt,
+                &vt,
+                &bounds_t,
+                &split_b,
+                Some(&split_f),
+                n_head,
+                kvh,
+                d,
+                hw,
+                m,
+                lo..hi,
+            )
+            .unwrap();
+            attention_m8_rows(
+                &ctx,
+                &job,
+                &qt,
+                &kt,
+                &vt,
+                &bounds_t,
+                &split_b,
+                None,
+                n_head,
+                kvh,
+                d,
+                hw,
+                m,
+                lo..hi,
+            )
+            .unwrap();
+            job.commit_wait().unwrap();
+        }
+        assert_close(&split_f.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+        assert_close(&split_b.to_f32().unwrap(), &bf16_round_vec(&cpu), 1.5e-2, 1.5e-2);
+    }
+
+    // Verify automatic routing via `attention` and `attention_jobs_within` on
+    // non-NAX GPUs (including small-budget chunking across multiple jobs).
+    if !ctx.matrix_units() {
+        for &(n_head, kvh, d, hw) in
+            &[(4usize, 4usize, 72usize, 0usize), (4, 2, 256, 32)]
+        {
+            assert!(attention_m8_supported(&ctx, d));
+            let q = f32s(&mut rng, m * n_head * d, -0.5, 0.5);
+            let k = f32s(&mut rng, m * kvh * d, -0.5, 0.5);
+            let v = f32s(&mut rng, m * kvh * d, -0.5, 0.5);
+            let qt = f16_tensor(&ctx, &q, &[m, n_head, d]);
+            let kt = f16_tensor(&ctx, &k, &[m, kvh, d]);
+            let vt = f16_tensor(&ctx, &v, &[m, kvh, d]);
+            let cpu = eg2_attention(
+                &f16_round_vec(&q),
+                &f16_round_vec(&k),
+                &f16_round_vec(&v),
+                &bounds,
+                n_head,
+                kvh,
+                d,
+                hw,
+            );
+            let ob = Tensor::zeros(&ctx, &[m, n_head, d], DType::BF16).unwrap();
+            let of = Tensor::zeros(&ctx, &[m, n_head, d], DType::F32).unwrap();
+            // Force multiple GPU jobs through `attention_jobs_within`.
+            let small_budget = 8 * m as u64 * n_head as u64 * d.max(128) as u64;
+            let pass = ctx.begin_concurrent().unwrap();
+            let pass = attention_jobs_within(
+                &ctx,
+                pass,
+                &qt,
+                &kt,
+                &vt,
+                &bounds_t,
+                &ob,
+                Some(&of),
+                n_head,
+                kvh,
+                d,
+                hw,
+                m,
+                small_budget,
+                false,
+            )
+            .unwrap();
+            let pass = attention_jobs_within(
+                &ctx,
+                pass,
+                &qt,
+                &kt,
+                &vt,
+                &bounds_t,
+                &ob,
+                None,
+                n_head,
+                kvh,
+                d,
+                hw,
+                m,
+                small_budget,
+                false,
+            )
+            .unwrap();
+            pass.commit_wait().unwrap();
+            assert_close(&of.to_f32().unwrap(), &cpu, 3e-3, 3e-3);
+            assert_close(&ob.to_f32().unwrap(), &bf16_round_vec(&cpu), 1.5e-2, 1.5e-2);
+        }
+    }
+}

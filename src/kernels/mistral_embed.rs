@@ -552,9 +552,20 @@ pub fn build_attention_tiles(segs: &[(usize, usize)], bq: usize) -> Vec<u32> {
     tiles
 }
 
+/// Whether the device should use the non-NAX 8x8x8 FP16 -> FP32 cooperative-matrix
+/// attention kernel (`mistral_embed_attn_m8_d128` in `embed_attn_m8.comp`).
+pub fn attention_m8_supported(ctx: &MetalContext) -> bool {
+    !ctx.matrix_units()
+        && ctx.matrix8_f16()
+        && ctx.max_workgroup_invocations() >= 128
+        && ctx.max_workgroup_shared_memory() >= 16384
+}
+
 /// Packed FlashAttention (`head_dim = 128`) over fused `qkv [N, 3*h]` -> `out [N, h]`.
-/// Dispatches `mistral_embed_attn_mu_d128` on M5 (`ctx.matrix_units()`) and
-/// `mistral_embed_attn_scalar_d128` on M4/M1.
+/// Dispatches `mistral_embed_attn_mu_d128` on 16x16 matrix-unit GPUs
+/// (`ctx.matrix_units()`), `mistral_embed_attn_m8_d128` on non-NAX GPUs with
+/// 8x8x8 FP16 cooperative matrices (`ctx.matrix8_f16()`), and falls back to
+/// `mistral_embed_attn_scalar_d128` otherwise.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_d128(
     ctx: &MetalContext,
@@ -566,16 +577,68 @@ pub fn attention_d128(
     heads: usize,
     is_causal: bool,
 ) -> Result<()> {
+    let (name, ver) = if ctx.matrix_units() {
+        ("mistral_embed_attn_mu_d128", MslVersion::V4_0)
+    } else if attention_m8_supported(ctx) {
+        ("mistral_embed_attn_m8_d128", MslVersion::V3_1)
+    } else {
+        ("mistral_embed_attn_scalar_d128", MslVersion::V3_1)
+    };
+    attention_d128_kernel(
+        ctx, pass, qkv, out, tiles, num_tiles, heads, is_causal, name, ver,
+    )
+}
+
+/// Explicitly dispatches the scalar `mistral_embed_attn_scalar_d128` fallback
+/// (for unit tests comparing the M8 and scalar paths).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_d128_scalar(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qkv: &Tensor,
+    out: &Tensor,
+    tiles: &Tensor,
+    num_tiles: usize,
+    heads: usize,
+    is_causal: bool,
+) -> Result<()> {
+    attention_d128_kernel(
+        ctx,
+        pass,
+        qkv,
+        out,
+        tiles,
+        num_tiles,
+        heads,
+        is_causal,
+        "mistral_embed_attn_scalar_d128",
+        MslVersion::V3_1,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attention_d128_kernel(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    qkv: &Tensor,
+    out: &Tensor,
+    tiles: &Tensor,
+    num_tiles: usize,
+    heads: usize,
+    is_causal: bool,
+    name: &'static str,
+    ver: MslVersion,
+) -> Result<()> {
     let h = heads * 128;
     ensure!(num_tiles > 0 && heads > 0);
     ensure!(qkv.dtype() == DType::BF16 && out.dtype() == DType::BF16);
     ensure!(tiles.dtype() == DType::U32 && tiles.numel() >= 4 * num_tiles);
+    #[cfg(target_os = "linux")]
+    {
+        crate::kernels::ensure_disjoint(qkv, out, "mistral_embed attn qkv/out")?;
+        crate::kernels::ensure_disjoint(tiles, out, "mistral_embed attn tiles/out")?;
+    }
     let scale = 1.0f32 / (128.0f32).sqrt();
-    let (name, ver) = if ctx.matrix_units() {
-        ("mistral_embed_attn_mu_d128", MslVersion::V4_0)
-    } else {
-        ("mistral_embed_attn_scalar_d128", MslVersion::V3_1)
-    };
     let pipeline = ctx.pipeline(name, SOURCE, ver)?;
     pass.dispatch_with(
         &pipeline,
