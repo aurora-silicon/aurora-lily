@@ -2849,7 +2849,7 @@ impl Qwen4ExpGraphExec {
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
-            hc_unfused: std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some(),
+            hc_unfused: crate::env_tuning::knobs().qwen_hc_unfused,
             hc_prefill_unfused: std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED")
                 .is_some(),
             hc_fuse_inj: std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0"),
@@ -3532,7 +3532,7 @@ impl Qwen4ExpGraphExec {
             g16_row_invariant,
             mtp_wide_row_invariant,
             wide_row_invariant: wide_ok,
-            hc_unfused: std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some(),
+            hc_unfused: crate::env_tuning::knobs().qwen_hc_unfused,
             hc_prefill_unfused: std::env::var_os("LILY_QWEN_HC_PREFILL_UNFUSED")
                 .is_some(),
             hc_fuse_inj: std::env::var_os("LILY_HC_FUSE_INJ").is_none_or(|v| v != "0"),
@@ -3646,7 +3646,7 @@ impl Qwen4ExpGraphExec {
     ) -> bool {
         if !ctx.shader_int8()
             || cfg.hc_count > 4
-            || std::env::var_os("LILY_QWEN_HC_UNFUSED").is_some()
+            || crate::env_tuning::knobs().qwen_hc_unfused
         {
             return false;
         }

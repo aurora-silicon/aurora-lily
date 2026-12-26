@@ -42,7 +42,8 @@ pub(crate) struct PendingVerifyBlock {
 
 /// Maximum total packed rows supported by Qwen4 multi-request verification
 /// (`B = 4..8` sessions with wide DFlash2/copy draft blocks).
-pub(crate) const BATCH_VERIFY_MAX_ROWS: usize = 64;
+pub(crate) const BATCH_VERIFY_MAX_ROWS: usize =
+    crate::env_tuning::BATCH_VERIFY_MAX_ROWS_DEFAULT;
 
 #[inline]
 fn batch_verify_max_rows_env() -> usize {

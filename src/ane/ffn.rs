@@ -2560,12 +2560,7 @@ impl AneDenseFfn {
             .unwrap_or(max_layers)
             .min(n_layer);
 
-        let gpu_split_env = std::env::var("LILY_ANE_GPU_SPLIT").ok();
-        let ffn_split_env = std::env::var("LILY_ANE_FFN_SPLIT").ok();
-        let split_policy = match calibration::parse_gpu_split_env(
-            gpu_split_env.as_deref(),
-            ffn_split_env.as_deref(),
-        ) {
+        let split_policy = match calibration::gpu_split_policy_from_env() {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("ane_ffn: {e:#}; keeping full ANE FFN");

@@ -267,6 +267,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    lily::env_tuning::log_active_overrides();
     let record = lily::dispatch_generation_model!(
         checkpoint_model_type(&cli.model)?.as_str(),
         |M| probe::<M>(&cli)?,
