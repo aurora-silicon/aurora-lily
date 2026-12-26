@@ -224,6 +224,10 @@ context) and `Qwen4-35B-A3B` (40 layers, 256 experts, top-8):
 - **MoE + hyper-connections:** 512 routed experts (top 10) plus a gated shared
   expert per layer, connected across a 4-stream residual (`4 × 2560 = 10 240`)
   via low-rank Q8 stream mixers (`down`/`up`) and per-layer `inject` gates.
+  During Qwen4 GGUF verification, the fused Q8 output projection uses the
+  same 32-lane reduction as the R1 and R4 projections for all one to eight
+  rows. This keeps the order of FP32 additions stable before BF16 rounding
+  when the number of accepted drafts changes.
 - **Paged hashed n-gram embedding (PLE):** at layer 2, 16 token-history hashes
   index a 32 GB table (320M rows × 160 values at 4-bit group 32 on
   Qwen3.8-Flash-Next, or file 2 of Unsloth's 2-file Qwen4-35B-A3B GGUFs).

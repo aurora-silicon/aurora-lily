@@ -6798,12 +6798,10 @@ pub fn gemv_q8_0_hc_inject(
     let (name, tg_x, rows_per_tg) =
         if m <= 4 && n >= 1024 && ctx.shader_int8() && k.is_multiple_of(32) {
             (R4_NAMES[m - 1], 64, 8)
-        } else if n <= 1024 {
-            (NAMES[m - 1], 64, 4)
-        } else if m <= 4 {
-            (NAMES[m - 1], 128, 8)
         } else {
-            (NAMES[m - 1], 256, 16)
+            // One output per 32-lane subgroup, including the partial last group.
+            let threads = if n <= 1024 { 64 } else { 128 };
+            (NAMES[m - 1], threads, threads / 32)
         };
     let pipe = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     let inv_g = 1.0f32 / hc.g as f32;

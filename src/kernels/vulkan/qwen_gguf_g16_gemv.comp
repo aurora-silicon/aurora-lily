@@ -2368,19 +2368,19 @@ void main() {
     const uint row_bytes = arg_u32_ro(6);
     const uint G = arg_u32_ro(7);
     const float inv_g = arg_f32_ro(8);
-    const uint n0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * 2u;
-    if (n0 >= N) return;
-    const uint lane = gl_SubgroupInvocationID;
-    const uint grp = lane >> 4u;
-    const uint l = lane & 15u;
-    const uint n = n0 + grp;
-    uint64_t b = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes) + uint64_t(l) * 34ul;
+    // Match the ordinary Q8 GEMV and the four-output HC path exactly.
+    // With 16 lanes, blocks 0 and 16 were added before block 32, so a
+    // change in verify width could change the rounded projection.
+    const uint n = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    if (n >= N) return;
+    const uint l = gl_SubgroupInvocationID;
+    uint64_t b = W + uint64_t(n) * uint64_t(row_bytes) + uint64_t(l) * 34ul;
     const uint64_t x_stride_b = 2ul * uint64_t(K);
     uint64_t xt = X + uint64_t(l) * 64ul;
     const uint tasks = K >> 5u;
     float acc[QG16_Q8I_M];
     [[unroll]] for (uint i = 0u; i < QG16_Q8I_M; i++) acc[i] = 0.0;
-    for (uint t = l; t < tasks; t += 16u) {
+    for (uint t = l; t < tasks; t += 32u) {
         const float d = glm53_h2f(uint(QgU16RO(b).v[0]));
         const u16vec4 p0 = QgU16x4(b + 2ul).v[0];
         const u16vec4 p1 = QgU16x4(b + 2ul).v[1];
@@ -2408,15 +2408,14 @@ void main() {
             s1 = qg16_pfma4(vec4(wh[3]), qg16_bf16_vec4(x3.zw), s1);
             acc[i] = qg16_pfma(d, qg16_sum4(qg16_padd4(s0, s1)), acc[i]);
         }
-        b += 544ul;
-        xt += 1024ul;
+        b += 1088ul;
+        xt += 2048ul;
     }
     float out_v[QG16_Q8I_M];
     [[unroll]] for (uint i = 0u; i < QG16_Q8I_M; i++) {
-        const float a = qg16_padd(acc[i], subgroupShuffleXor(acc[i], 8u));
-        out_v[i] = qg16_reduce8(a);
+        out_v[i] = qg16_reduce32(acc[i]);
     }
-    if (l < G && n < N) {
+    if (l < G) {
         [[unroll]] for (uint i = 0u; i < QG16_Q8I_M; i++) {
             const float b_val = qg16_round_bf16(out_v[i]);
             const float logit = bf16_value(QgU16RO(INJ).v[i * G + l]) * inv_g;

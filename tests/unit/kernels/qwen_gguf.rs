@@ -12549,16 +12549,16 @@ fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
         return;
     }
     let mut rng = StdRng::seed_from_u64(0x5A84_1809);
-    let (h, k, g) = (1025usize, 256usize, 4usize);
+    let (h, k, g) = (1025usize, 2080usize, 4usize);
     let raw_w = random_blocks(&mut rng, GgmlType::Q8_0, h * k);
     let w = QWeight::from_bytes(&ctx, &raw_w, GgmlType::Q8_0, k, h).unwrap();
     let w_f32 = decode(GgmlType::Q8_0, &raw_w);
-    let (x_vals_all, t_x_all) = bf16_input(&ctx, &mut rng, 4 * k);
-    let (inj_vals_all, t_inj_all) = bf16_input(&ctx, &mut rng, 4 * g);
-    let (h_vals_all, _) = bf16_input(&ctx, &mut rng, 4 * g * h);
+    let (x_vals_all, t_x_all) = bf16_input(&ctx, &mut rng, 8 * k);
+    let (inj_vals_all, t_inj_all) = bf16_input(&ctx, &mut rng, 8 * g);
+    let (h_vals_all, _) = bf16_input(&ctx, &mut rng, 8 * g * h);
 
-    let mut ref_m1_rows: Vec<Vec<u8>> = Vec::with_capacity(4);
-    for r in 0..4usize {
+    let mut ref_m1_rows: Vec<Vec<u8>> = Vec::with_capacity(8);
+    for r in 0..8usize {
         let x_r = t_x_all.view(r * k, &[1, k]).unwrap();
         let inj_r = t_inj_all.view(r * g, &[1, g]).unwrap();
         let h_r = Tensor::from_f32_as_bf16(
@@ -12582,7 +12582,7 @@ fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
     }
 
     let inv_g = 1.0f32 / g as f32;
-    for m in 1..=4usize {
+    for m in 1..=8usize {
         let t_x = t_x_all.view(0, &[m, k]).unwrap();
         let t_inj = t_inj_all.view(0, &[m, g]).unwrap();
         let t_hyper_fused =
@@ -12649,6 +12649,48 @@ fn g16_gemv_q8_0_r4_i8_hc_inject_matches_unfused_and_is_row_invariant() {
             }
         }
         assert_close(&t_hyper_fused.to_f32().unwrap(), &cpu_ref, 2e-2, 2e-2);
+    }
+}
+
+// A 16-lane reduction loses the small term before cancellation. The
+// 32-lane GEMV first cancels blocks 0 and 32, then adds block 16.
+#[test]
+fn q8_hc_verify_width_preserves_cancellation() {
+    let ctx = ctx();
+    if !ctx.shader_int8() || !hc_epilogue_enabled() || !g16_kernels_enabled() {
+        return;
+    }
+    let (k, g) = (4096usize, 4usize);
+    let small = 2.0_f32.powi(-24);
+    let mut row = vec![0.0; k];
+    row[0] = 1.0;
+    row[512] = small;
+    row[1024] = -1.0;
+    let mut packed = vec![0u8; k / 32 * 34];
+    for b in [0, 16, 32] {
+        put_f16(&mut packed, b * 34, 1.0);
+        packed[b * 34 + 2] = 1;
+    }
+    let x = Tensor::from_f32_as_bf16(&ctx, &row.repeat(8), &[8, k]).unwrap();
+    let inj = Tensor::zeros(&ctx, &[8, g], DType::BF16).unwrap();
+    for n in [1023, 1024, 2048] {
+        let w =
+            QWeight::from_bytes(&ctx, &packed.repeat(n), GgmlType::Q8_0, k, n).unwrap();
+        for m in [1, 4, 5, 8] {
+            let hyper = Tensor::zeros(&ctx, &[m, g * n], DType::BF16).unwrap();
+            run(&ctx, |p| {
+                gemv_q8_0_hc_inject(
+                    &ctx,
+                    p,
+                    &x,
+                    &w,
+                    HcInjectTarget { hyper: &hyper, inj: &inj, g },
+                    m,
+                )
+                .unwrap();
+            });
+            assert!(hyper.to_f32().unwrap().iter().all(|&v| v == small), "m={m} n={n}");
+        }
     }
 }
 
