@@ -6376,16 +6376,18 @@ fn q8_i8_tile_override() -> Option<usize> {
     })
 }
 
-/// Fused direct zero-shared-memory Q8_0 dense prefill GEMM over one or more
-/// sibling projections sharing the same BF16 input `a [m, k]`. Row-major
-/// weights quantize `a` once into `MatB_i8` tiled layout in `scratch`
-/// (`quant_bf16_to_i8_g32_b`) and dispatch `qg_gemm_q8_0_nt_nax_i8_direct_m16`
-/// (`m <= 16`), `qg_gemm_q8_0_nt_nax_i8_direct` (`m > 16`, default), or
-/// `qg_gemm_q8_0_nt_nax_i8_m256` (when `LILY_Q8_I8_TILE=256` and `k % 64 == 0`);
-/// `Q8_0NaxTile16x32` repacked weights quantize `a` once into `MatA_i8`
-/// layout (`qg_quant_bf16_to_i8_g32_a_m32`) and dispatch
-/// `qg_gemm_q8_0_repacked_nt_nax_i8` (both layouts share the same scratch
-/// size, so mixed sets re-quantize into the same scratch between phases).
+/// Fused direct Q8_0 dense prefill GEMM over one or more sibling projections
+/// sharing the same BF16 input `a [m, k]`. Row-major weights quantize `a` once
+/// into `MatB_i8` tiled layout in `scratch` (`quant_bf16_to_i8_g32_b`) and
+/// dispatch `qg_gemm_q8_0_nt_nax_i8_direct_m16` (`m <= 16`),
+/// `qg_gemm_q8_0_nt_nax_i8_m128` (`m >= 128` and `k % 64 == 0`, or
+/// `LILY_Q8_I8_TILE=128`), `qg_gemm_q8_0_nt_nax_i8_direct` (`16 < m < 128`, or
+/// `k % 64 != 0`, or `LILY_Q8_I8_TILE=64`), or `qg_gemm_q8_0_nt_nax_i8_m256`
+/// (when `LILY_Q8_I8_TILE=256` and `k % 64 == 0`); `Q8_0NaxTile16x32` repacked
+/// weights quantize `a` once into `MatA_i8` layout
+/// (`qg_quant_bf16_to_i8_g32_a_m32`) and dispatch
+/// `qg_gemm_q8_0_repacked_nt_nax_i8` (both layouts share the same scratch size,
+/// so mixed sets re-quantize into the same scratch between phases).
 #[cfg(target_os = "linux")]
 pub fn gemm_q8_0_i8_sets(
     ctx: &MetalContext,
@@ -6449,8 +6451,7 @@ pub fn gemm_q8_0_i8_sets(
         } else if k.is_multiple_of(64) && tile_ov == Some(256) {
             ("qg_gemm_q8_0_nt_nax_i8_m256", 64usize, 256usize, 256usize)
         } else if k.is_multiple_of(64)
-            && (tile_ov == Some(128)
-                || (tile_ov.is_none() && m >= 128 && ctx.is_m5_ultra()))
+            && (tile_ov == Some(128) || (tile_ov.is_none() && m >= 128))
         {
             ("qg_gemm_q8_0_nt_nax_i8_m128", 64usize, 256usize, 128usize)
         } else {
