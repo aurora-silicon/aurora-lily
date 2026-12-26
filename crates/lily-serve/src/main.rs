@@ -604,7 +604,6 @@ struct WireCli {
 /// on any other error.
 fn main() -> std::process::ExitCode {
     lily::init_vulkan_env();
-    lily::env_tuning::log_active_overrides();
     lily::instance::exit_code(run())
 }
 
@@ -629,6 +628,7 @@ fn run_wire(args: Vec<std::ffi::OsString>) -> Result<()> {
         outcome.output_path.display()
     );
     if cli.verify_gpu {
+        lily::env_tuning::log_active_overrides();
         lily::instance::acquire()?;
         #[allow(clippy::arc_with_non_send_sync)]
         let ctx = std::sync::Arc::new(lily::metal::MetalContext::new()?);
@@ -656,6 +656,7 @@ fn run() -> Result<()> {
     }
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    lily::env_tuning::log_active_overrides();
     let options = ServeOptions {
         bind: cli.bind,
         max_seq: cli.max_seq,

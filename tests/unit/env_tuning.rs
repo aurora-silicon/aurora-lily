@@ -19,6 +19,10 @@ fn registry_constants_match_subsystem_defaults() {
     assert_eq!(QSA_SPLIT_MIN, KERNEL_QSA_SPLIT_MIN);
     assert_eq!(QSA_SPLIT_MAX, KERNEL_QSA_SPLIT_MAX);
     assert_eq!(ARGMAX_GROUPS_MAX, ARGMAX_GROUPS);
+    assert_eq!(
+        BATCH_VERIFY_MAX_ROWS_DEFAULT,
+        crate::graph_ir::qwen4exp_exec::batch_draft::BATCH_VERIFY_MAX_ROWS
+    );
     #[cfg(target_os = "linux")]
     {
         assert_eq!(
@@ -157,6 +161,8 @@ fn enum_parsers_handle_case_whitespace_and_unknown_values() {
 
     assert_eq!(BatchedEncoderMode::parse(None), BatchedEncoderMode::Auto);
     assert_eq!(BatchedEncoderMode::parse(Some("  ")), BatchedEncoderMode::Auto);
+    assert_eq!(BatchedEncoderMode::parse(Some("auto")), BatchedEncoderMode::Auto);
+    assert_eq!(BatchedEncoderMode::parse(Some(" AUTO ")), BatchedEncoderMode::Auto);
     assert_eq!(BatchedEncoderMode::parse(Some(" SERIAL ")), BatchedEncoderMode::Serial);
     assert!(BatchedEncoderMode::Serial.is_serial());
     assert_eq!(
@@ -164,6 +170,13 @@ fn enum_parsers_handle_case_whitespace_and_unknown_values() {
         BatchedEncoderMode::Concurrent
     );
     assert!(!BatchedEncoderMode::Concurrent.is_serial());
+    for mode in [
+        BatchedEncoderMode::Auto,
+        BatchedEncoderMode::Serial,
+        BatchedEncoderMode::Concurrent,
+    ] {
+        assert_eq!(BatchedEncoderMode::parse(Some(mode.as_str())), mode);
+    }
 }
 
 #[test]
@@ -197,6 +210,7 @@ fn setting_knobs_to_their_defaults_reports_no_non_default_overrides() {
         ("LILY_BATCH_VERIFY_MAX_ROWS", "64"),
         ("LILY_WIDE_VERIFY_CLIFF", "0.16"),
         ("LILY_BATCH_DFLASH2", "1"),
+        ("LILY_BATCHED_ENCODER", "auto"),
         ("LILY_QWEN4_TREE", "true"),
         ("LILY_QWEN4_TREE_OVERHEAD", "0.14"),
     ]);
@@ -294,12 +308,62 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
     );
 
     let overrides = k.active_overrides();
-    assert_eq!(overrides.len(), 36);
+    // `LILY_ANE_GPU_SPLIT` takes precedence over `LILY_ANE_FFN_SPLIT`, so 35
+    // effective overrides are reported here; fallback to `LILY_ANE_FFN_SPLIT`
+    // is verified separately below.
+    assert_eq!(overrides.len(), 35);
+    assert!(overrides.iter().any(|(n, v)| *n == "LILY_ANE_GPU_SPLIT" && v == "0.6"));
+    assert!(!overrides.iter().any(|(n, _)| *n == "LILY_ANE_FFN_SPLIT"));
     let formatted = format_active_overrides(&overrides).unwrap();
     assert!(formatted.starts_with("lily env overrides: "));
     assert!(formatted.contains("LILY_QWEN4_TREE=0"));
     assert!(formatted.contains("LILY_BF16_GEMM=shb4"));
     assert!(formatted.contains("LILY_ABLATE=attn,moe"));
+
+    // Legacy `LILY_ANE_FFN_SPLIT` reports when `LILY_ANE_GPU_SPLIT` is unset.
+    let ffn_only = knobs_from(&[("LILY_ANE_FFN_SPLIT", "off")]);
+    assert_eq!(
+        ffn_only.active_overrides(),
+        vec![("LILY_ANE_FFN_SPLIT", "off".to_owned())]
+    );
+}
+
+#[test]
+fn ane_split_validation_hides_default_auto_and_invalid_values() {
+    // Explicit `auto` / `calibrate` match the default and stay quiet.
+    for val in ["auto", " AUTO ", "calibrate"] {
+        let k = knobs_from(&[("LILY_ANE_GPU_SPLIT", val)]);
+        assert!(k.active_overrides().is_empty(), "gpu_split={val:?}");
+        let k_ffn = knobs_from(&[("LILY_ANE_FFN_SPLIT", val)]);
+        assert!(k_ffn.active_overrides().is_empty(), "ffn_split={val:?}");
+    }
+    // `LILY_ANE_GPU_SPLIT=auto` shadows legacy `LILY_ANE_FFN_SPLIT=0.8`.
+    let shadowed =
+        knobs_from(&[("LILY_ANE_GPU_SPLIT", "auto"), ("LILY_ANE_FFN_SPLIT", "0.8")]);
+    assert!(shadowed.active_overrides().is_empty());
+
+    // Invalid / rejected strings are not logged as active overrides, while still
+    // preserved in `ane_gpu_split` so `parse_gpu_split_env` surfaces the error.
+    for bogus in ["bogus", "-0.1", "1.5", "NaN", "inf"] {
+        let k = knobs_from(&[("LILY_ANE_GPU_SPLIT", bogus)]);
+        assert!(k.active_overrides().is_empty(), "bogus gpu_split={bogus:?}");
+        assert!(
+            parse_gpu_split_env(k.ane_gpu_split.as_deref(), k.ane_ffn_split.as_deref())
+                .is_err()
+        );
+        let k_ffn = knobs_from(&[("LILY_ANE_FFN_SPLIT", bogus)]);
+        assert!(k_ffn.active_overrides().is_empty(), "bogus ffn_split={bogus:?}");
+    }
+
+    // Valid non-default policies (`gpu`, `0`, `1.0`, `off`, explicit float) are logged.
+    for valid in ["gpu", "0", "0.0", "off", "1", "1.0", "full", "ane", "0.75"] {
+        let k = knobs_from(&[("LILY_ANE_GPU_SPLIT", valid)]);
+        assert_eq!(
+            k.active_overrides(),
+            vec![("LILY_ANE_GPU_SPLIT", valid.to_owned())],
+            "valid gpu_split={valid:?}"
+        );
+    }
 }
 
 #[test]

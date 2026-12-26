@@ -37,7 +37,6 @@ pub fn init_vulkan_env() {
         // SAFETY: called at process entry before any threads are spawned.
         unsafe { std::env::set_var("hk_host_memory_read_only", "true") };
     }
-    env_tuning::log_active_overrides();
 }
 
 /// Diagnostic ablation of decode kernel groups: `LILY_ABLATE=a,b,c` skips the

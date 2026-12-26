@@ -270,13 +270,19 @@ pub enum BatchedEncoderMode {
 
 impl BatchedEncoderMode {
     /// Parses `LILY_BATCHED_ENCODER`: `"serial"` forces a serial command pass,
-    /// any other non-empty value forces concurrent encoding, and unset leaves
-    /// automatic row-count selection in effect.
+    /// `"auto"` or unset leaves automatic row-count selection in effect, and
+    /// any other non-empty value forces concurrent encoding.
     pub fn parse(raw: Option<&str>) -> Self {
         let Some(s) = parse_nonempty_str(raw) else {
             return Self::Auto;
         };
-        if s.eq_ignore_ascii_case("serial") { Self::Serial } else { Self::Concurrent }
+        if s.eq_ignore_ascii_case("auto") {
+            Self::Auto
+        } else if s.eq_ignore_ascii_case("serial") {
+            Self::Serial
+        } else {
+            Self::Concurrent
+        }
     }
 
     /// Whether serial encoding was explicitly requested.
@@ -613,11 +619,17 @@ impl RuntimeKnobs {
         let mut out = Vec::new();
         let bool_str = |b: bool| if b { "1" } else { "0" }.to_owned();
 
-        if let Some(ref v) = self.ane_gpu_split {
-            out.push(("LILY_ANE_GPU_SPLIT", v.clone()));
-        }
-        if let Some(ref v) = self.ane_ffn_split {
-            out.push(("LILY_ANE_FFN_SPLIT", v.clone()));
+        if let Some(ref raw) = self.ane_gpu_split {
+            if let Ok(policy) = crate::ane::ffn::calibration::parse_split_env(Some(raw))
+                && policy != crate::ane::ffn::calibration::SplitPolicy::Auto
+            {
+                out.push(("LILY_ANE_GPU_SPLIT", raw.clone()));
+            }
+        } else if let Some(ref raw) = self.ane_ffn_split
+            && let Ok(policy) = crate::ane::ffn::calibration::parse_split_env(Some(raw))
+            && policy != crate::ane::ffn::calibration::SplitPolicy::Auto
+        {
+            out.push(("LILY_ANE_FFN_SPLIT", raw.clone()));
         }
         if self.qwen_hc_unfused != d.qwen_hc_unfused {
             out.push(("LILY_QWEN_HC_UNFUSED", bool_str(self.qwen_hc_unfused)));

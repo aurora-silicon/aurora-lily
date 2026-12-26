@@ -168,7 +168,7 @@ use crate::weights::{
     expect_shape, infer_affine_bits,
 };
 
-mod batch_draft;
+pub(crate) mod batch_draft;
 mod forward;
 mod load;
 mod prefill;
@@ -257,10 +257,11 @@ fn configured_prefill_chunk() -> usize {
 }
 
 fn use_concurrent_encoder(rows: usize) -> bool {
-    if let Some(forced) = std::env::var_os("LILY_BATCHED_ENCODER") {
-        return forced != "serial";
+    match crate::env_tuning::knobs().batched_encoder {
+        crate::env_tuning::BatchedEncoderMode::Auto => rows <= CONCURRENT_ROWS_MAX,
+        crate::env_tuning::BatchedEncoderMode::Serial => false,
+        crate::env_tuning::BatchedEncoderMode::Concurrent => true,
     }
-    rows <= CONCURRENT_ROWS_MAX
 }
 
 fn begin_batched<'c>(ctx: &'c MetalContext, rows: usize) -> Result<ComputePass<'c>> {

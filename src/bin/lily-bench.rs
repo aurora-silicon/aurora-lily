@@ -271,6 +271,7 @@ fn main() -> std::process::ExitCode {
 
 fn run() -> Result<()> {
     let mut cli = Cli::parse();
+    lily::env_tuning::log_active_overrides();
     let dflash2_active = cli.dflash2.is_some()
         || std::env::var_os("LILY_DFLASH2").is_some_and(|v| !v.is_empty());
     cli.drafts = match cli.drafts_arg {

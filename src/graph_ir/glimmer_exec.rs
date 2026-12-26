@@ -3830,11 +3830,9 @@ impl GlimmerGraphExec {
         p.end()
     }
 
+    #[inline]
     fn batch_dflash2_enabled() -> bool {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            std::env::var_os("LILY_BATCH_DFLASH2").is_none_or(|v| v != "0")
-        })
+        crate::env_tuning::knobs().batch_dflash2
     }
 
     /// Run DFlash2 for `2..=DEFAULT_MAX_BATCH` concurrent sessions in one shared
