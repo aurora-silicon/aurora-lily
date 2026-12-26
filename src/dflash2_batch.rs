@@ -165,6 +165,10 @@ fn dflash2_batch_project_sets(
 /// disjoint `sc.attn_partial` slices (zero inter-session barriers). Single-
 /// session calls (`batch == 1`) stay on the zero-overhead solo fast path.
 ///
+/// Because `sc.attn_lane_descs` is updated via host `write_bytes`, this
+/// function must be called at most once per uncommitted `ComputePass` (and
+/// only while no prior pass referencing `sc` is still in flight on the GPU).
+///
 /// Returns the `[batch * block_len, hidden_size]` BF16 post-final-norm view;
 /// session `bi`'s prediction rows sit at `bi * block_len + 1 ..`.
 #[allow(clippy::too_many_arguments)]
@@ -177,6 +181,33 @@ pub fn encode_draft_block_body_batch_varlen(
     block_len: usize,
     dequant: &Tensor,
 ) -> Result<Tensor> {
+    let batch = states.len();
+    if batch == 0 {
+        return encode_draft_block_body_batch_lanes(
+            weights,
+            ctx,
+            pass,
+            &[],
+            sc,
+            block_len,
+            dequant,
+        );
+    }
+    if batch <= 64 {
+        let mut stack_lanes = [(states[0].0, 0usize, 0i64, 0usize, 0usize); 64];
+        for (bi, &(state, pos, rope_delta)) in states.iter().enumerate() {
+            stack_lanes[bi] = (state, pos, rope_delta, bi * block_len, block_len);
+        }
+        return encode_draft_block_body_batch_lanes(
+            weights,
+            ctx,
+            pass,
+            &stack_lanes[..batch],
+            sc,
+            block_len,
+            dequant,
+        );
+    }
     let lanes: Vec<(&DFlash2State, usize, i64, usize, usize)> = states
         .iter()
         .enumerate()
