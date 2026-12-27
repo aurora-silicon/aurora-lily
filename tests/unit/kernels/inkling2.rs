@@ -484,6 +484,109 @@ fn fused_moe_and_grouped_m4_match_unfused() {
     assert_close(&g_out.to_f32().unwrap(), &expected, 1e-4, 1e-4);
 }
 
+/// Glimmer resumes after a 512-token chunk with local split attention. Compare
+/// the live split records as well as the gated result. A denominator mismatch
+/// can round away during the combine and reappear with different values.
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_split_tail_matches_cpu_and_single_rows() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(20261227);
+    let (rows, pos, window) = (7usize, 512usize, 2048usize);
+    let (heads, kv_heads, dim) = (32, 2, 128);
+    let width = heads * dim;
+    let slots = window + rows - 1;
+    let mut cache = || {
+        let bits: Vec<_> = f32s(&mut rng, slots * kv_heads * dim, -1.0, 1.0)
+            .into_iter()
+            .map(|v| half::f16::from_f32(v).to_bits())
+            .collect();
+        Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&bits),
+            &[slots, kv_heads * dim],
+            DType::F16,
+        )
+        .unwrap()
+    };
+    let k = cache();
+    let v = cache();
+    let q = f32s(&mut rng, rows * width, -2.0, 2.0);
+    let gate = f32s(&mut rng, rows * width, -2.0, 2.0);
+    let tq = Tensor::from_f32(&ctx, &q, &[rows, width]).unwrap();
+    let tg = Tensor::from_f32(&ctx, &gate, &[rows, width]).unwrap();
+    let partial = Tensor::zeros(
+        &ctx,
+        &[rows, heads, ATTN_SPLIT_MAX_CHUNKS, PARTIAL_WIDTH],
+        DType::F32,
+    )
+    .unwrap();
+    let out = Tensor::zeros(&ctx, &[rows, width], DType::F32).unwrap();
+    let (chunks, keys) = split_grid(pos + rows, 8 * rows);
+    let span = heads * chunks * PARTIAL_WIDTH;
+    let dispatch = |start: usize, n: usize| {
+        assert_eq!(split_grid(pos + start + n, 8 * n), (chunks, keys));
+        let input = |t: &Tensor| t.view(start * width, &[n, width]).unwrap();
+        run(&ctx, |p| {
+            glimmer_attention(
+                &ctx,
+                p,
+                &input(&tq),
+                &k,
+                &v,
+                &input(&tg),
+                &out,
+                &partial,
+                &tq,
+                n,
+                pos + start,
+                window,
+                false,
+            )
+            .unwrap();
+        });
+        let read = |t: &Tensor, size| t.view(0, &[n * size]).unwrap().to_f32().unwrap();
+        (read(&partial, span), read(&out, width))
+    };
+    let (parts, actual) = dispatch(0, rows);
+
+    // Each query sees its own causal prefix. The packed CPU reference
+    // takes an unscaled dot product and has no attention sink.
+    let scaled: Vec<_> = q.iter().map(|x| x / (dim as f32).sqrt()).collect();
+    let bounds: Vec<_> = (0..rows).flat_map(|r| [0, (pos + r + 1) as u32]).collect();
+    let mut expected = crate::cpu_ref::eg2_attention(
+        &scaled,
+        &k.to_f32().unwrap(),
+        &v.to_f32().unwrap(),
+        &bounds,
+        heads,
+        kv_heads,
+        dim,
+        0,
+    );
+    for (value, g) in expected.iter_mut().zip(gate) {
+        *value /= 1.0 + (-g).exp();
+    }
+    assert_close(&actual, &expected, 1e-5, 1e-5);
+    for r in 0..rows {
+        let (single, result) = dispatch(r, 1);
+        for (i, x) in single.iter().enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                parts[r * span + i].to_bits(),
+                "row {r} partial word {i}"
+            );
+        }
+        for (i, x) in result.iter().enumerate() {
+            assert_eq!(
+                x.to_bits(),
+                actual[r * width + i].to_bits(),
+                "row {r} output {i}"
+            );
+        }
+    }
+}
+
 #[test]
 fn attention_split_matches_cpu_swa_and_global() {
     let ctx = ctx();

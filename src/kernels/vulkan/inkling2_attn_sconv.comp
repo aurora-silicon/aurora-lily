@@ -764,6 +764,15 @@ shared float asp_m[4][4];
 shared float asp_l[4][4];
 shared vec4 asp_acc[4][4][32];
 
+#ifdef KERNEL_glimmer_attn_split
+// Keep the first softmax update fused even when the compiler leaves the
+// indexed sum in memory. Isolate precise from buffer loads (common.glsl).
+float glimmer_split_sum(float previous, float scale, vec4 e) {
+    precise float total = fma(previous, scale, e.x) + e.y + e.z + e.w;
+    return total;
+}
+#endif
+
 void main() {
     const uint c = gl_WorkGroupID.x;
     const uint y = gl_WorkGroupID.y;
@@ -928,12 +937,19 @@ void main() {
                     }
                 }
                 const float a = mx[g] == -1.0 / 0.0 ? 0.0 : exp(mx[g] - mn);
+#ifdef KERNEL_glimmer_attn_split
+                float e[4];
+                [[unroll]] for (uint u = 0u; u < 4u; u++)
+                    e[u] = u <= rem ? exp(sc[u] - mn) : 0.0;
+                sum[g] = glimmer_split_sum(sum[g], a, vec4(e[0], e[1], e[2], e[3]));
+#else
                 sum[g] *= a;
                 float e[4];
                 [[unroll]] for (uint u = 0u; u < 4u; u++) {
                     e[u] = u <= rem ? exp(sc[u] - mn) : 0.0;
                     sum[g] += e[u];
                 }
+#endif
                 acc[g] = acc[g] * a + vr[0] * e[0] + vr[1] * e[1] + vr[2] * e[2] + vr[3] * e[3];
                 mx[g] = mn;
             }
