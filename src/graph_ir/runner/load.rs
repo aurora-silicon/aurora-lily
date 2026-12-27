@@ -1087,12 +1087,17 @@ impl LoadedGraph {
 
     #[cfg(target_os = "linux")]
     fn dense_ane_budget(
-        &self,
+        &mut self,
+        chunk_m: usize,
         ctx: &MetalContext,
         options: &GraphLoadOptions,
         limit: Option<u64>,
     ) -> Result<Option<u64>> {
         let Some(limit) = limit else { return Ok(None) };
+        // A successful offload caps the GPU chunk before scratch allocation.
+        // Restore the uncapped setting even if the probe fails and we fall back.
+        let gpu_chunk = self.prefill_chunk;
+        self.prefill_chunk = gpu_chunk.min(chunk_m.max(1));
         // Probe the same scratch as the engine, including sampler, batch logits
         // and draft buffers. The ANE-specific tensors are charged separately.
         let before = ctx.current_allocated();
@@ -1104,7 +1109,9 @@ impl LoadedGraph {
                     self.context_cap,
                     true,
                 )
-            })?;
+            });
+        self.prefill_chunk = gpu_chunk;
+        let scratch = scratch?;
         // Keep the context-fit floor for probes and at least the snapshot used
         // by server warm-up. Unconstrained sessions can grow past --max-seq.
         let context =
@@ -1603,16 +1610,15 @@ impl LoadedGraph {
         #[cfg(target_os = "linux")]
         let ane_limit = if dense_ane {
             use crate::engine::memory::{
-                aurora_gpu_budget, auto_gguf_memory_limit, available_memory,
-                cap_limit_to_working_set, physical_memory,
+                aurora_gpu_budget, available_memory, cap_limit_to_working_set,
+                gguf_memory_ceiling, physical_memory,
             };
             let working_set = ctx.recommended_working_set() as u64;
             options
                 .memory_limit
                 .map(|limit| cap_limit_to_working_set(limit, working_set))
                 .or_else(|| {
-                    auto_gguf_memory_limit(
-                        std::fs::metadata(&gguf.path).ok()?.len(),
+                    gguf_memory_ceiling(
                         physical_memory(),
                         available_memory(),
                         working_set,
@@ -2333,14 +2339,14 @@ impl LoadedGraph {
             && let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(gguf)
             && !qcfg.is_moe()
         {
-            let layers = &graph.layers;
             match crate::ane_ffn::AneDenseFfn::maybe_load_with_budget(
                 ctx,
                 gguf,
                 &qcfg,
-                || graph.dense_ane_budget(ctx, options, ane_limit),
+                |chunk_m| graph.dense_ane_budget(chunk_m, ctx, options, ane_limit),
             ) {
                 Ok(Some(ane)) => {
+                    let layers = &graph.layers;
                     let mut slices: Vec<Option<AneGpuFfnSlice>> =
                         (0..layers.len()).map(|_| None).collect();
                     let mut slice_ok = true;

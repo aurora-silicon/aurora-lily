@@ -3176,14 +3176,14 @@ impl AneDenseFfn {
         gguf: &Gguf,
         cfg: &Qwen36Config,
     ) -> Result<Option<Self>> {
-        Self::maybe_load_with_budget(ctx, gguf, cfg, || Ok(None))
+        Self::maybe_load_with_budget(ctx, gguf, cfg, |_| Ok(None))
     }
 
     pub(crate) fn maybe_load_with_budget(
         ctx: &MetalContext,
         gguf: &Gguf,
         cfg: &Qwen36Config,
-        budget: impl FnOnce() -> Result<Option<u64>>,
+        budget: impl FnOnce(usize) -> Result<Option<u64>>,
     ) -> Result<Option<Self>> {
         use load::ProgramShape;
         let Some(plan) = plan_dense_ffn(ctx, gguf, cfg)? else {
@@ -3293,8 +3293,11 @@ impl AneDenseFfn {
 
         // Probe only on supported devices, after calibration, and preserve
         // explicit layer pins just like the other ANE loaders.
-        let mut budget =
-            load::LoadBudget::new(if plan.layers_pinned { None } else { budget()? });
+        let mut budget = load::LoadBudget::new(if plan.layers_pinned {
+            None
+        } else {
+            budget(chunk_m)?
+        });
         if !budget.reserve(dense_ffn_scratch(chunk_m, hidden, i_gpu)) {
             return Ok(None);
         }

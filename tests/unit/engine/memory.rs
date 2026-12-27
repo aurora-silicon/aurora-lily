@@ -189,3 +189,17 @@ fn idle_memory_pool_borrows_and_enforces_pre_reclaim_before_kv_or_vision_growth(
     assert!(pool.set_kv_active(u64::MAX).is_err());
     assert!(pool.set_vision_active(u64::MAX).is_err());
 }
+
+#[test]
+fn dense_ane_keeps_a_ceiling_when_gguf_needs_no_global_limit() {
+    let host = Some(32 << 30);
+    let available = Some(17 << 30);
+    assert_eq!(
+        auto_gguf_memory_limit(6 << 30, host, available, 24 << 30, None, false),
+        None
+    );
+    assert_eq!(
+        gguf_memory_ceiling(host, available, 24 << 30, None, false),
+        Some((17 << 30) - 1_500_000_000)
+    );
+}

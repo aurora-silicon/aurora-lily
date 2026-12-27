@@ -225,6 +225,25 @@ pub(crate) fn auto_gguf_memory_limit(
     // Unconstrained serving needs weights + ~2 GB scratch + 5.4 GB cache floor
     // plus headroom (~8 GiB above the weight file).
     const UNCONSTRAINED_OVERHEAD: u64 = 8 * (1 << 30);
+    let budget = gguf_memory_ceiling(
+        physical_memory,
+        available_memory,
+        working_set,
+        aurora_gpu_budget,
+        simulated_memory,
+    )?;
+    (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
+}
+
+/// Optional offload programs share the same headroom even when the base
+/// checkpoint fits without a global memory limit.
+pub(crate) fn gguf_memory_ceiling(
+    physical_memory: Option<u64>,
+    available_memory: Option<u64>,
+    working_set: u64,
+    aurora_gpu_budget: Option<u64>,
+    simulated_memory: bool,
+) -> Option<u64> {
     // Keep 1.5 GB below Vulkan's recommended working set and below live
     // MemAvailable for the compositor, OS, and NVMe page cache.
     const GPU_HEADROOM: u64 = 1_500_000_000;
@@ -246,9 +265,7 @@ pub(crate) fn auto_gguf_memory_limit(
         .then_some(aurora_gpu_budget)
         .flatten()
         .map(|c| c.saturating_sub(AURORA_HEADROOM));
-    let budget =
-        [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()?;
-    (file_bytes.saturating_add(UNCONSTRAINED_OVERHEAD) > budget).then_some(budget)
+    [host_cap, avail_cap, gpu_cap, aurora_cap].into_iter().flatten().min()
 }
 
 /// Headroom kept below the Linux Vulkan GPU heap size (`recommended_working_set`)
