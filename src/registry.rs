@@ -152,24 +152,28 @@ pub fn read_graph_dims(
     Some(spec.dims)
 }
 
-/// The `model_type` a checkpoint declares: embedding checkpoints return their
-/// own identifier, built-in generation checkpoints (GGUF or directory) and
-/// directories carrying `lily-graph.json` return `"graph_ir"`, and unknown
-/// checkpoints return their `config.json` `model_type`.
-pub fn checkpoint_model_type(model_dir: &std::path::Path) -> anyhow::Result<String> {
+/// The architecture before built-in generation models are folded into
+/// GraphModel. An explicit graph overrides any source config for both
+/// dispatch and checkpoint conformance.
+pub fn checkpoint_architecture(model_dir: &std::path::Path) -> anyhow::Result<String> {
     use anyhow::Context as _;
     if model_dir.is_dir() && model_dir.join("lily-graph.json").is_file() {
         return Ok(crate::graph_ir::ARCH.to_string());
     }
     let config = read_config(model_dir)?;
-    let model_type = config
+    config
         .get("model_type")
         .or_else(|| config.get("text_config").and_then(|t| t.get("model_type")))
         .and_then(|v| v.as_str())
         .map(str::to_string)
         .with_context(|| {
             format!("{} has no model_type", model_dir.join("config.json").display())
-        })?;
+        })
+}
+
+/// The engine to dispatch at startup. Keep embedding and unknown types intact.
+pub fn checkpoint_model_type(model_dir: &std::path::Path) -> anyhow::Result<String> {
+    let model_type = checkpoint_architecture(model_dir)?;
     if EmbeddingBackend::identify(&model_type).is_some() {
         return Ok(model_type);
     }

@@ -4650,7 +4650,36 @@ fn graph_model_kernel_context_and_served_id() {
     );
 
     let tmp = TempDir::new("served-id");
+    for (config, arch, id) in [
+        (
+            r#"{"model_type":"qwen4_exp","text_config":{"hidden_size":2560}}"#,
+            "qwen4_exp",
+            "Qwen3.8-Flash-Next",
+        ),
+        (
+            r#"{"text_config":{"model_type":"qwen4_exp","hidden_size":2048}}"#,
+            "qwen4_exp",
+            "qwen4-35b-a3b",
+        ),
+        (
+            r#"{"model_type":"qwen4_moe","text_config":{"hidden_size":2048}}"#,
+            "qwen4_moe",
+            "qwen4-35b-a3b",
+        ),
+    ] {
+        fs::write(tmp.path().join("config.json"), config).expect("write config");
+        assert_eq!(crate::registry::checkpoint_architecture(tmp.path()).unwrap(), arch);
+        assert_eq!(
+            crate::registry::checkpoint_model_type(tmp.path()).unwrap(),
+            "graph_ir"
+        );
+        assert_eq!(GraphModel::served_id(tmp.path()), id);
+    }
     fs::write(tmp.path().join("lily-graph.json"), b"{}").expect("write marker");
+    assert_eq!(
+        crate::registry::checkpoint_architecture(tmp.path()).unwrap(),
+        "graph_ir"
+    );
     assert_eq!(GraphModel::served_id(tmp.path()), "graph_ir");
     assert_eq!(
         GraphModel::served_id(&tmp.path().join("nonexistent-model.gguf")),

@@ -44,6 +44,21 @@ macro_rules! cases {
             backend!($name, $model, $var, $disk);
         )*
 
+        // All built-in generation families share a GraphModel. Match the
+        // checkpoint itself, before that distinction is erased by dispatch.
+        fn check_family(var: &str, arch: &str) -> Result<()> {
+            match var {
+                $($(#[$attr])*
+                    $var => ensure!(
+                        matches!(arch, $pat),
+                        "{var} points to {arch}, expected {}",
+                        stringify!($name)
+                    ),)*
+                _ => anyhow::bail!("unknown checkpoint variable {var}"),
+            }
+            Ok(())
+        }
+
         // Let the matrix discover the exact set compiled into this binary,
         // including platform-specific backends, without a GPU or weights.
         #[test]
@@ -66,19 +81,21 @@ fn checkpoint<Expected: LanguageModel>(
 ) -> Result<()> {
     let path = std::env::var_os(var).with_context(|| format!("set {var}"))?;
     let path = Path::new(&path);
-    let arch = lily::registry::checkpoint_model_type(path)?;
-    lily::dispatch_generation_model!(
-        arch.as_str(),
-        |M| {
-            ensure!(
-                <M as LanguageModel>::MODEL_ID == Expected::MODEL_ID,
-                "{var} points to {arch}, expected {}",
-                Expected::MODEL_ID
-            );
-            run::<M>(path, speculative, disk)
-        },
-        |other| anyhow::bail!("unsupported generation checkpoint {other:?} in {var}")
-    )
+    let arch = lily::registry::checkpoint_architecture(path)?;
+    check_family(var, &arch)?;
+    run::<Expected>(path, speculative, disk)
+}
+
+#[test]
+fn conformance_distinguishes_families_using_the_same_engine() {
+    for alias in ["qwen4_exp", "qwen4_moe"] {
+        check_family("LILY_MODEL_DIR_FLASH", alias).unwrap();
+        assert!(check_family("LILY_QWEN36_GGUF", alias).is_err());
+    }
+    check_family("LILY_QWEN36_GGUF", "qwen35").unwrap();
+    check_family("LILY_GRAPH_IR_DIR", "graph_ir").unwrap();
+    assert!(check_family("LILY_MODEL_DIR_FLASH", "graph_ir").is_err());
+    assert!(check_family("LILY_GRAPH_IR_DIR", "gemma4").is_err());
 }
 
 // The machine-wide lock is per process. Also serialize test threads if a

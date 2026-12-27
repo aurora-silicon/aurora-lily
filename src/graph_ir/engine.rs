@@ -100,6 +100,12 @@ pub(crate) fn gemma4_served_id_of(
     }
 }
 
+// The same Qwen4 architecture tag covers both checkpoints. Use the text
+// width for directory and GGUF weights, retaining the legacy fallback.
+fn qwen4_served_id(width: Option<u64>) -> &'static str {
+    if width == Some(2048) { "qwen4-35b-a3b" } else { "Qwen3.8-Flash-Next" }
+}
+
 fn qwen35_served_id(name: &str) -> &'static str {
     let mut id = String::new();
     for c in name.chars().flat_map(char::to_lowercase) {
@@ -4285,7 +4291,12 @@ impl LanguageModel for GraphModel {
                         crate::inkling2::config::ARCH_LOOP
                         | crate::inkling2::config::ARCH_PLAIN,
                     ) => return "inkling-2-mini",
-                    Some("qwen4_exp" | "qwen4_moe") => return "Qwen3.8-Flash-Next",
+                    Some("qwen4_exp" | "qwen4_moe") => {
+                        let text = val.get("text_config").unwrap_or(&val);
+                        return qwen4_served_id(
+                            text.get("hidden_size").and_then(serde_json::Value::as_u64),
+                        );
+                    }
                     _ => {}
                 }
             }
@@ -4307,16 +4318,10 @@ impl LanguageModel for GraphModel {
             Some(crate::glimmer::ARCH) => "muse-glimmer-1.5-30b",
             Some(crate::glm53::config::ARCH) => "glm-5.3-flash",
             Some(crate::deepseek4::config::ARCH) => "deepseek-v4-flash",
-            Some(crate::qwen4exp::gguf::ARCH) => {
-                if g.get("qwen4exp.embedding_length")
-                    .and_then(crate::gguf::Value::as_u64)
-                    == Some(2048)
-                {
-                    "qwen4-35b-a3b"
-                } else {
-                    "Qwen3.8-Flash-Next"
-                }
-            }
+            Some(crate::qwen4exp::gguf::ARCH) => qwen4_served_id(
+                g.get("qwen4exp.embedding_length")
+                    .and_then(crate::gguf::Value::as_u64),
+            ),
             Some(
                 crate::inkling2::config::ARCH_LOOP
                 | crate::inkling2::config::ARCH_PLAIN,
