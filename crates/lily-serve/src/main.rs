@@ -75,9 +75,9 @@ struct Cli {
     /// the live Vulkan budget when available) leaves
     /// after the weights, the paged n-gram table (32 GB of page cache with
     /// `--ngram-table paged`) and 8 GiB of headroom for other applications,
-    /// but at least 5 GiB with q8 K/V caches (8 GiB with bf16); with the
-    /// expert cache exactly one full session at `--max-seq`, which its plan
-    /// kept free. The log states the derivation. With `--kv-cache bf16` a
+    /// but at least 5 GiB with q8 K/V caches (8 GiB with bf16). The automatic
+    /// native expert plan instead reserves one full session at `--max-seq`.
+    /// The log states the derivation. With `--kv-cache bf16` a
     /// value below 8 GiB refuses to start.
     #[arg(long)]
     cache_bytes: Option<String>,
@@ -141,8 +141,8 @@ struct Cli {
     /// next prompt that diverges inside the answer (a client re-sending it
     /// as text, re-tokenized) resumes near the divergence instead of at the
     /// end of the previous prompt. Each costs one snapshot (113 MB on the
-    /// full model) in the session budget. Off under the expert cache; `0`
-    /// turns it off.
+    /// full model) in the session budget. The automatic native expert plan
+    /// disables these checkpoints. Use `0` to disable them elsewhere.
     #[arg(long, default_value_t = 2048)]
     decode_checkpoint_tokens: usize,
 
@@ -313,8 +313,8 @@ struct Cli {
     /// checkpoint files as requests route to them, which costs prefill and
     /// decode speed the more experts are left out; requests are served one
     /// at a time (--max-batch above 1 refuses to start), speculative
-    /// decoding stays on, the K/V caches are q8 only and the session cache holds
-    /// one full session, the rest spilling to the disk tier. See
+    /// decoding stays on and K/V caches support q8, q4 and nvfp4. The
+    /// automatic native plan budgets one full session in memory. See
     /// docs/low-ram-experts.md. To try that mode on a bigger machine,
     /// LILY_MEMORY_GB=64 plans as if the machine had 64 GB.
     #[arg(long)]

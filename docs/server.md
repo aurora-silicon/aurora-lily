@@ -209,8 +209,8 @@ A request is prepared from one look at the settings, so a change never
 reaches a request already running. `--queue` (it sizes the engine's
 channel when the server starts) and `--decode-checkpoint-tokens` (a
 running generation keeps the interval it was admitted with while the batch
-admission budgets newcomers by the store's, and the expert cache's plan
-turns checkpoints off whatever the flag says) stay restart-only.
+admission budgets newcomers by the store's, and the automatic native
+expert plan disables decode checkpoints regardless of the flag) stay restart-only.
 
 **Test and benchmark servers** run with `--stats-db off`. Every lily on the
 machine shares the default database, so a server started for an e2e run, a
@@ -432,17 +432,18 @@ touched, and a directory that is a link or another account's is left as it
 is (with a line in the log when it is the format's own).
 
 On Qwen4, `LILY_KV_CACHE` overrides `--kv-cache` for the live K/V caches and
-the memory reserved for them. The native affine expert plan reserves room
-for three prompt checkpoints and disables decode checkpoints. The startup
+the memory reserved for them. The automatic native affine expert plan reserves
+room for three prompt checkpoints and disables decode checkpoints. The startup
 session estimate counts only the checkpoints the store is configured to
 keep. GGUF context fitting includes decode checkpoints when enabled.
 
 With the Qwen4 expert cache enabled (see
 [low-ram-experts.md](low-ram-experts.md)) the caches default to q8 and
-requests are served one at a time: `--kv-cache bf16` or `--max-batch` above 1
-refuses to start there. Its default budget is the one full `--max-seq`
-session the plan reserved (2.7 GB at 131 072 tokens), not the floor
-above. While active sessions sit below peak KV or vision reservation, the
+requests are served one at a time. Lily rejects `--kv-cache bf16` and
+`--max-batch` above 1 even with explicit `--cache-bytes`. Only the automatic
+native plan defaults to a fixed budget of one full `--max-seq` session.
+GGUF and explicit `LILY_EXPERT_SLOTS` use the configured checkpoint policy.
+While active sessions sit below peak KV or vision reservation, the
 expert cache dynamically borrows idle headroom for extra expert slots and
 reclaims them deterministically before KV cache growth or vision passes.
 
