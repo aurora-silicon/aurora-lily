@@ -2418,6 +2418,14 @@ impl LoadedGraph {
                 }
             }
         }
+        // This loader and its optional MTP head only construct GGUF linears.
+        // Only matrix-unit GGUF routes and grouped int8 MoE stage weights or
+        // activations here. DFlash2 owns separate scratch. Size the graph before
+        // plan_and_fit probes it so admission sees the same allocation as serving.
+        #[cfg(target_os = "linux")]
+        if !ctx.matrix_units() && !ctx.matrix16_int8() {
+            graph.max_dequant_elems = 0;
+        }
         graph.plan_and_fit(ctx, &arch, options)?;
         Ok(graph)
     }

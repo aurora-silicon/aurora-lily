@@ -4124,8 +4124,16 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
         };
 
     let ctx = runner_context();
+    #[cfg(target_os = "linux")]
+    let expected_dequant_bytes = if ctx.matrix_units() || ctx.matrix16_int8() {
+        qkv_dim * h * 2
+    } else {
+        2 // One BF16 placeholder.
+    };
     let mut runner =
         GraphRunner::load_gguf(ctx, &gguf, &spec, 64).expect("load tiled GDN runner");
+    #[cfg(target_os = "linux")]
+    assert_eq!(runner.dequant_scratch_bytes(), expected_dequant_bytes);
 
     // 1. 6-token prefill (m = 6 > 4, exercising `qwen36::gdn`) + 2 decode steps
     //    (m = 1 <= 4, exercising `qwen36::gdn_step` + `qwen36::gdn_conv_window`).

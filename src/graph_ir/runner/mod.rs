@@ -2330,6 +2330,11 @@ impl GraphRunner {
         Ok(Self { ctx, graph, max_seq, state, exec, logits_buf })
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(super) fn dequant_scratch_bytes(&self) -> usize {
+        self.exec.dequant_scratch.byte_len()
+    }
+
     /// The loaded [`ModelGraphSpec`].
     pub fn spec(&self) -> &ModelGraphSpec {
         &self.graph.spec
