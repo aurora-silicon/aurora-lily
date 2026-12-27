@@ -4183,6 +4183,83 @@ fn q4_k_and_q5_k_sgemm_and_moe_preserve_exact_zero_weights() {
     }
 }
 
+/// Check the padded Q4_K ping-pong tile against its unpadded fallback.
+/// The first N tile uses BF16 operands. The last tile must replay in FP32.
+#[test]
+fn sgemm_part_m8_q4k_pad_matches_cpu_and_t64_bits() {
+    let ctx = ctx();
+    if !ctx.matrix8_bf16()
+        || !ctx.matrix8_f16()
+        || !ctx.shader_int8()
+        || ctx.max_workgroup_invocations() < 256
+        || ctx.max_workgroup_shared_memory() < Q4K_M8_PAD_BYTES
+    {
+        return;
+    }
+
+    let mut rng = StdRng::seed_from_u64(7188);
+    let (m, n, k) = (67usize, 69usize, 768usize);
+    let (ldx, ldy, off) = (k + 8, n + 6, 3);
+    let ty = GgmlType::Q4K;
+    let mut raw = random_blocks(&mut rng, ty, n * k);
+    let last = &mut raw[(n - 1) * ty.row_bytes(k).unwrap()..];
+    last.fill(0);
+    let mut x: Vec<_> =
+        (0..m * ldx).map(|_| round_bf16(rng.gen_range(-1.0..1.0))).collect();
+    // The very last high nibble has a scale above the FP32 replay threshold.
+    // Rounding 2050 to BF16 would cancel the preceding block to zero.
+    for (block, scale, sign) in [(1, 2048.0, 1.0), (2, 2050.0, -1.0)] {
+        let base = block * ty.block_bytes();
+        put_f16(last, base, scale);
+        last[base + 15] = 1;
+        last[base + 143] = 0x10;
+        x[block * 256 + 255] = sign;
+    }
+    let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[m, ldx]).unwrap();
+    let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+    let mut weights = decode(ty, &raw);
+    for v in &mut weights[..64 * k] {
+        *v = round_bf16(*v);
+    }
+    let packed: Vec<_> =
+        x.chunks_exact(ldx).flat_map(|row| row[..k].iter().copied()).collect();
+    let expect = crate::cpu_ref::gemm_nt(&packed, &weights, m, k, n);
+    assert_eq!(expect[n - 1], -2.0);
+    for dtype in [DType::BF16, DType::F32] {
+        let dispatch = |name: &'static str| {
+            let y = Tensor::zeros(&ctx, &[m, ldy], dtype).unwrap();
+            run(&ctx, |p| {
+                sgemm_part_dispatch(
+                    &ctx,
+                    p,
+                    name,
+                    false,
+                    &tx,
+                    &w,
+                    &y,
+                    m,
+                    ldx,
+                    ldy,
+                    off,
+                    usize::from(dtype == DType::BF16),
+                )
+                .unwrap();
+            });
+            y.to_f32().unwrap()
+        };
+        let base = dispatch("qg_sgemm_q4_k_m8_t64");
+        let name = "qg_sgemm_q4_k_m8_pad_t64";
+        let got = dispatch(name);
+        for (i, (a, b)) in got.iter().zip(&base).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "{name} {dtype:?} at {i}");
+        }
+        for (row, target) in got.chunks_exact(ldy).zip(expect.chunks_exact(n)) {
+            assert!(row[..off].iter().chain(&row[off + n..]).all(|&v| v == 0.0));
+            assert_close(&row[off..off + n], target, 5e-3, 5e-3);
+        }
+    }
+}
+
 #[test]
 fn sgemm_part_m8_partial_n_col_off_and_f32_precision_match_cpu() {
     let ctx = ctx();

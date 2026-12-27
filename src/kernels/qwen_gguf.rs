@@ -3962,6 +3962,9 @@ fn moe_verify_grouped_inner(
     dispatch_moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
 }
 
+// Two 64x40 BF16 buffers per operand plus 8x64 F32 outputs and one flag.
+const Q4K_M8_PAD_BYTES: usize = 2 * 2 * 64 * 40 * 2 + 8 * 64 * 4 + 4;
+
 fn sgemm_m8_name(ty: GgmlType, small: bool) -> Option<&'static str> {
     Some(match (ty, small) {
         (GgmlType::Q4K, false) => "qg_sgemm_q4_k_m8",
@@ -4077,6 +4080,13 @@ pub fn sgemm_part(
         } else if can_m8_base && ctx.matrix8_bf16() && ctx.matrix8_f16() {
             if !small && m > 32 && crate::kernels::glm53::m8_pingpong_enabled() {
                 match w.ty {
+                    GgmlType::Q4K
+                        if ctx.shader_int8()
+                            && ctx.max_workgroup_shared_memory()
+                                >= Q4K_M8_PAD_BYTES =>
+                    {
+                        Some("qg_sgemm_q4_k_m8_pad_t64")
+                    }
                     GgmlType::Q4K => Some("qg_sgemm_q4_k_m8_t64"),
                     GgmlType::Q8_0 => Some("qg_sgemm_q8_0_m8_t64"),
                     _ => sgemm_m8_name(w.ty, small),
