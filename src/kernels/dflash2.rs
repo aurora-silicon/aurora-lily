@@ -1362,8 +1362,9 @@ pub(crate) fn draft_gemm_sets(
 }
 
 /// Match the serial G16 GEMV reduction when packing short requests would
-/// otherwise switch BF16 projections to a prefill GEMM. The two variants
-/// share the serial dot products and read each weight once for all rows.
+/// otherwise switch BF16 projections to a prefill GEMM. The wide kernel
+/// assigns four inputs per subgroup and reuses them for two output columns
+/// per lane. All subgroups in the workgroup read the same weight tile.
 pub(crate) fn draft_bf16_sets(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -1408,7 +1409,7 @@ pub(crate) fn draft_bf16_sets(
     let kernel = if k >= 512 && n <= 640 {
         ("dflash2_g16_bf16_narrow", 8, 256)
     } else {
-        ("dflash2_g16_bf16", 16, 128)
+        ("dflash2_g16_bf16", 8, 32 * m.div_ceil(4))
     };
     dispatch_draft_sets(ctx, pass, x, sets, m, kernel)
 }

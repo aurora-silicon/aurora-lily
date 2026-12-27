@@ -2543,7 +2543,7 @@ void main() {
 #elif defined(KERNEL_qg_g16_gemv_bf16_m8)
 #define QG16_BF16_M 8u
 #elif defined(KERNEL_dflash2_g16_bf16)
-#define QG16_BF16_M 16u
+#define QG16_BF16_M 4u
 #endif
 #ifdef QG16_BF16_M
 void main() {
@@ -2556,7 +2556,6 @@ void main() {
     const uint active_rows = arg_u32(18);
     const uint bf_mask = arg_u32(19);
 #else
-    const uint active_rows = QG16_BF16_M;
     const uint x_row_stride = arg_u32(18);
     const uint y_stride_param = arg_u32(19);
     const uint bf_mask = arg_u32(20);
@@ -2582,11 +2581,55 @@ void main() {
     const uint grp = lane >> 3u;
     const uint l = lane & 7u;
     const uint64_t x_stride_b = 2u * uint64_t(x_row_stride);
+#ifdef KERNEL_dflash2_g16_bf16
+    const uint n0 = tg * bf_rows_per_tg;
+#else
     const uint n0 = (tg * ((QG16_BF16_M <= 4u) ? 2u : 4u) + gl_SubgroupID) * 4u;
+#endif
     if (n0 >= N) return;
     const uint n = n0 + grp;
     const uint64_t w_row = W + uint64_t(min(n, N - 1u)) * uint64_t(row_bytes);
-#if defined(KERNEL_qg_g16_gemv_bf16_m1)
+#if defined(KERNEL_dflash2_g16_bf16)
+    // Each subgroup covers four inputs by eight outputs. Shift a partial
+    // final tile back into X and only store its new rows. This keeps every
+    // load in bounds without a per-input branch inside the K loop.
+    const uint first = gl_SubgroupID * QG16_BF16_M;
+    const uint start = min(first, active_rows - QG16_BF16_M);
+    const uint64_t x_tile = X + uint64_t(start) * x_stride_b;
+    const uint64_t w_row1 = W + uint64_t(min(n + 4u, N - 1u)) * uint64_t(row_bytes);
+    // xy and zw have the same two independent FMA chains as serial GEMV
+    // for columns n and n+4. K is a multiple of 32 BF16 elements.
+    const uint vectors = K >> 3u;
+    vec4 acc[QG16_BF16_M];
+    [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) acc[i] = vec4(0.0);
+    for (uint k = l; k < vectors; k += 8u) {
+        const uvec4 w0 = U32x4(w_row).v[k];
+        const uvec4 w1 = U32x4(w_row1).v[k];
+        const vec4 a0 = qg16_bf16_vec4(w0.xy), b0 = qg16_bf16_vec4(w0.zw);
+        const vec4 a1 = qg16_bf16_vec4(w1.xy), b1 = qg16_bf16_vec4(w1.zw);
+        [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
+            const uvec4 xv = U32x4(x_tile).v[i * vectors + k];
+            const vec4 xa = qg16_bf16_vec4(xv.xy), xb = qg16_bf16_vec4(xv.zw);
+            acc[i] = qg16_pfma4(vec4(a0.xy, a1.xy), xa.xyxy, acc[i]);
+            acc[i] = qg16_pfma4(vec4(a0.zw, a1.zw), xa.zwzw, acc[i]);
+            acc[i] = qg16_pfma4(vec4(b0.xy, b1.xy), xb.xyxy, acc[i]);
+            acc[i] = qg16_pfma4(vec4(b0.zw, b1.zw), xb.zwzw, acc[i]);
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
+        const float v0 = qg16_reduce8(qg16_padd(acc[i].x, acc[i].y));
+        const float v1 = qg16_reduce8(qg16_padd(acc[i].z, acc[i].w));
+        if (l == 0u && n < N && start + i >= first) {
+            const uint64_t idx = uint64_t(start + i) * y_row_stride + uint64_t(n);
+            if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(v0);
+            else F32(Y + 4u * idx).v[0] = v0;
+            if (n + 4u < N) {
+                if (out_bf) U16(Y + 2u * (idx + 4u)).v[0] = bf16_bits(v1);
+                else F32(Y + 4u * (idx + 4u)).v[0] = v1;
+            }
+        }
+    }
+#elif defined(KERNEL_qg_g16_gemv_bf16_m1)
     vec2 acc = vec2(0.0);
     const uint k256 = K & ~255u;
     for (uint k0 = 0u; k0 < k256; k0 += 256u) {
@@ -2667,7 +2710,6 @@ void main() {
             const uvec4 wv0 = U32x4(w_row + off0).v[0];
             const vec4 wa = qg16_bf16_vec4(wv0.xy), wb = qg16_bf16_vec4(wv0.zw);
             [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
-                if (i >= active_rows) continue;
                 const uvec4 xv0 = U32x4(X + uint64_t(i) * x_stride_b + off0).v[0];
                 const vec4 xa = qg16_bf16_vec4(xv0.xy), xb = qg16_bf16_vec4(xv0.zw);
                 acc[i] = qg16_pfma2(wa.xy, xa.xy, acc[i]);
@@ -2679,7 +2721,7 @@ void main() {
     }
     [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
         const float out_v = qg16_reduce8(qg16_padd(acc[i].x, acc[i].y));
-        if (l == 0u && n < N && i < active_rows) {
+        if (l == 0u && n < N) {
             const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
             if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v);
             else F32(Y + 4u * idx).v[0] = out_v;
