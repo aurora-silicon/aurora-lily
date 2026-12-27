@@ -3144,7 +3144,7 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
         let wd = QWeight::from_bytes(&ctx, &raw_d, down_ty, ff, experts * h).unwrap();
         for m in [2usize, 3, 4, 6, 8] {
             let pairs = m * used;
-            let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+            let (x, tx) = bf16_input(&ctx, &mut rng, m * k);
             let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
             // Distinct experts per row with heavy overlap across rows (cnt up to 8,
             // splitting across CAP = 4 tiles for m >= 5).
@@ -3166,6 +3166,7 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
             .unwrap();
             let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
             let tsg = Tensor::from_f32(&ctx, &sg, &[m]).unwrap();
+            let mut ref_activations = Vec::with_capacity(pairs * ff * 2);
             let mut ref_bytes = Vec::with_capacity(m * h * 2);
             for row in 0..m {
                 let tx1 = tx.view(row * k, &[k]).unwrap();
@@ -3195,6 +3196,7 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
                     )
                     .unwrap();
                 });
+                ref_activations.extend_from_slice(act1.raw_bytes());
                 ref_bytes.extend_from_slice(out1.raw_bytes());
             }
             let out_grp = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
@@ -3221,6 +3223,13 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
                 )
                 .unwrap();
             });
+            // A rounded down projection can hide a mismatched expert.
+            // Check each routed activation before the weighted reduction.
+            crate::cpu_ref::assert_same_bits::<2>(
+                sc.act.raw_bytes(),
+                &ref_activations,
+                format_args!("grouped gate/up {gu_ty:?} m={m} vs m=1 ungrouped"),
+            );
             crate::cpu_ref::assert_same_bits::<2>(
                 out_grp.raw_bytes(),
                 ref_bytes.as_slice(),
@@ -3228,6 +3237,46 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
                     "verify grouped {gu_ty:?}/{down_ty:?} m={m} vs m=1 ungrouped"
                 ),
             );
+            if m == 4
+                && matches!(gu_ty, GgmlType::Iq1M | GgmlType::Iq2S | GgmlType::Iq2Xs)
+            {
+                // Expert 3 occurs in all four rows. Check both projections
+                // independently of decode, including the two conditional rows.
+                let rows = |ty: GgmlType, raw: &[u8], count: usize| {
+                    let size = count / ty.block_values() * ty.block_bytes();
+                    decode(ty, &raw[3 * size..4 * size])
+                };
+                let gate = rows(gu_ty, &raw_g, ff * k);
+                let up = rows(gu_ty, &raw_u, ff * k);
+                let down = rows(down_ty, &raw_d, h * ff);
+                let act = sc.act.to_f32().unwrap();
+                let projected = sc.down.to_f32().unwrap();
+                for (row, input) in x.chunks_exact(k).enumerate() {
+                    let slot = row * used + (3 - row);
+                    assert_eq!(sel[slot], 3);
+                    let got = &act[slot * ff..(slot + 1) * ff];
+                    let expected: Vec<_> = gate
+                        .chunks_exact(k)
+                        .zip(up.chunks_exact(k))
+                        .map(|(g, u)| {
+                            let g = round_bf16(dot(g, input));
+                            let u = round_bf16(dot(u, input));
+                            round_bf16((g / (1.0 + (-g).exp())) * u)
+                        })
+                        .collect();
+                    assert_close(got, &expected, 2e-2, 2e-3);
+                    let expected: Vec<_> = down
+                        .chunks_exact(ff)
+                        .map(|w| round_bf16(dot(w, got)))
+                        .collect();
+                    assert_close(
+                        &projected[slot * h..(slot + 1) * h],
+                        &expected,
+                        2e-2,
+                        2e-3,
+                    );
+                }
+            }
             // Also verify ungrouped multi-row `moe_gate_up` + `moe_down` at m=2..=8
             // (covering `qg_g16_moe_down2_{q4_k,q5_k,iq4_xs}`) matches m=1 bit-for-bit.
             if matches!(down_ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Iq4Xs) {

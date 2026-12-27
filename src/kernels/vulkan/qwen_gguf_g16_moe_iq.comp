@@ -61,6 +61,38 @@ void qg_iq2_unpack(uvec4 mag, uint si, out vec4 wa, out vec4 wb) {
 // 2. Fast IQ MoE Decode Kernels (shared-memory LUTs, F32 sub-block dots,
 //    2 rows/lane for gate_up = 64 rows/WG, 2 rows/subgroup for down = 16/WG)
 // ===========================================================================
+// Match decode's high-to-low FMA chain. Two independent dot() calls
+// can swap halves when the third and fourth rows are conditional.
+float qg_iq2_dot8(vec4 wa, vec4 wb, uvec4 x) {
+    const vec4 a = qg16_bf16_vec4(x.xy), b = qg16_bf16_vec4(x.zw);
+    precise float s = wb.w * b.w;
+    s = fma(wb.z, b.z, s);
+    s = fma(wb.y, b.y, s);
+    s = fma(wb.x, b.x, s);
+    s = fma(wa.w, a.w, s);
+    s = fma(wa.z, a.z, s);
+    s = fma(wa.y, a.y, s);
+    return qg16_pfma(wa.x, a.x, s);
+}
+
+vec4 qg_iq2_dot_rows(vec4 wa, vec4 wb, uint cnt, uint64_t off,
+                     uint64_t xb0, uint64_t xb1, uint64_t xb2, uint64_t xb3) {
+    vec4 e = vec4(0.0);
+    e.x = qg_iq2_dot8(wa, wb, U32x4(xb0 + off).v[0]);
+    e.y = qg_iq2_dot8(wa, wb, U32x4(xb1 + off).v[0]);
+    if (cnt > 2u) e.z = qg_iq2_dot8(wa, wb, U32x4(xb2 + off).v[0]);
+    if (cnt > 3u) e.w = qg_iq2_dot8(wa, wb, U32x4(xb3 + off).v[0]);
+    return e;
+}
+
+// Apply the common block scale after combining the two 16-value dots,
+// as in single-row decode. Folding it into both scales lets a grouped
+// row fuse a different product into acc and cross a BF16 rounding tie.
+void qg_iq_accumulate(inout vec4 acc, float d, float scale0, float scale1, vec4 s0, vec4 s1) {
+    const vec4 sum = qg16_pfma4(vec4(scale0), s0, qg16_pmul4(vec4(scale1), s1));
+    acc = qg16_pfma4(vec4(d), sum, acc);
+}
+
 #if defined(KERNEL_qg_g16_moe_gate_up_iq2_xxs) || defined(KERNEL_qg_g16_moe_down_iq2_xxs) || \
     defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_xxs) || defined(KERNEL_qg_g16_moe_down_grouped_iq2_xxs)
 shared uvec4 qg_sh_iq2xxs_grid[256];
@@ -123,6 +155,7 @@ void qg_iq_dot_sub_multi(
 // Expand the 512 patterns once per workgroup. The hot loop can then
 // fetch all eight magnitudes with one shared read. Each half-word's two
 // code bits select 0x3c00, 0x4240 or 0x4560, exactly {8, 25, 43} / 8.
+#define QG_IQ_TWO_SCALES
 shared uvec4 qg_sh_iq2xs_grid[512];
 uvec4 qg_iq2xs_mag(uint pattern) {
     const uint pairs = (pattern & 0xffu) | ((pattern & 0xff00u) << 8u);
@@ -164,8 +197,8 @@ void qg_iq_dot_sub_multi(
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
     const uint scb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
-    const float db0 = d * float(2u * (scb & 0xfu) + 1u);
-    const float db1 = d * float(2u * (scb >> 4u) + 1u);
+    const float scale0 = float(2u * (scb & 0xfu) + 1u);
+    const float scale1 = float(2u * (scb >> 4u) + 1u);
     vec4 s0 = vec4(0.0), s1 = vec4(0.0);
     const uint64_t sb_off = uint64_t(sb) * 512u;
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
@@ -174,25 +207,14 @@ void qg_iq_dot_sub_multi(
         vec4 wa, wb;
         qg_iq2_unpack(qg_sh_iq2xs_grid[g], q >> 9u, wa, wb);
         const uint64_t off = sb_off + 16u * l;
-        vec4 e = vec4(0.0);
-        const uvec4 v0 = U32x4(xb0 + off).v[0];
-        e.x = dot(wa, qg16_bf16_vec4(v0.xy)) + dot(wb, qg16_bf16_vec4(v0.zw));
-        const uvec4 v1 = U32x4(xb1 + off).v[0];
-        e.y = dot(wa, qg16_bf16_vec4(v1.xy)) + dot(wb, qg16_bf16_vec4(v1.zw));
-        if (cnt > 2u) {
-            const uvec4 v2 = U32x4(xb2 + off).v[0];
-            e.z = dot(wa, qg16_bf16_vec4(v2.xy)) + dot(wb, qg16_bf16_vec4(v2.zw));
-        }
-        if (cnt > 3u) {
-            const uvec4 v3 = U32x4(xb3 + off).v[0];
-            e.w = dot(wa, qg16_bf16_vec4(v3.xy)) + dot(wb, qg16_bf16_vec4(v3.zw));
-        }
+        const vec4 e = qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
         if (l < 2u) s0 += e; else s1 += e;
     }
-    acc += fma(vec4(db0), s0, vec4(db1) * s1);
+    qg_iq_accumulate(acc, d, scale0, scale1, s0, s1);
 }
 #elif defined(KERNEL_qg_g16_moe_gate_up_iq2_s) || defined(KERNEL_qg_g16_moe_down_iq2_s) || \
       defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_s) || defined(KERNEL_qg_g16_moe_down_grouped_iq2_s)
+#define QG_IQ_TWO_SCALES
 shared uint qg_sh_iq2s_p[512];
 shared u16vec4 qg_sh_iq2_4lut[256];
 u16vec4 qg_iq2_4lut_h(uint li) {
@@ -245,8 +267,8 @@ void qg_iq_dot_sub_multi(
     const uint sg = pack32(QgU16x2(b + 34u + 4u * ib).v[0]);
     const uint hs = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
     const uint scb = (uint(U16(b + 74u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
-    const float db0 = d * float(2u * (scb & 0xfu) + 1u);
-    const float db1 = d * float(2u * (scb >> 4u) + 1u);
+    const float scale0 = float(2u * (scb & 0xfu) + 1u);
+    const float scale1 = float(2u * (scb >> 4u) + 1u);
     vec4 s0 = vec4(0.0), s1 = vec4(0.0);
     const uint64_t sb_off = uint64_t(sb) * 512u;
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
@@ -264,22 +286,10 @@ void qg_iq_dot_sub_multi(
         const vec4 wa = vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p & 0xffu] ^ slo));
         const vec4 wb = vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p >> 8u] ^ shi));
         const uint64_t off = sb_off + 16u * l;
-        vec4 e = vec4(0.0);
-        const uvec4 v0 = U32x4(xb0 + off).v[0];
-        e.x = dot(wa, qg16_bf16_vec4(v0.xy)) + dot(wb, qg16_bf16_vec4(v0.zw));
-        const uvec4 v1 = U32x4(xb1 + off).v[0];
-        e.y = dot(wa, qg16_bf16_vec4(v1.xy)) + dot(wb, qg16_bf16_vec4(v1.zw));
-        if (cnt > 2u) {
-            const uvec4 v2 = U32x4(xb2 + off).v[0];
-            e.z = dot(wa, qg16_bf16_vec4(v2.xy)) + dot(wb, qg16_bf16_vec4(v2.zw));
-        }
-        if (cnt > 3u) {
-            const uvec4 v3 = U32x4(xb3 + off).v[0];
-            e.w = dot(wa, qg16_bf16_vec4(v3.xy)) + dot(wb, qg16_bf16_vec4(v3.zw));
-        }
+        const vec4 e = qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
         if (l < 2u) s0 += e; else s1 += e;
     }
-    acc += fma(vec4(db0), s0, vec4(db1) * s1);
+    qg_iq_accumulate(acc, d, scale0, scale1, s0, s1);
 }
 #elif defined(KERNEL_qg_g16_moe_gate_up_iq1_m) || defined(KERNEL_qg_g16_moe_gate_up_iq1_s) || \
       defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_m) || defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_s)
@@ -300,6 +310,7 @@ void qg_init_iq_lut() {
     barrier();
 }
 #if defined(KERNEL_qg_g16_moe_gate_up_iq1_m) || defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_m)
+#define QG_IQ_TWO_SCALES
 float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
     const uint64_t b = row + uint64_t(sb) * 56u;
     const u16vec4 sv = QgU16x4(b + 48u).v[0];
@@ -337,8 +348,8 @@ void qg_iq_dot_sub_multi(
     const float d = glm53_h2f(dbits);
     const uint sc = uint(sv[ib >> 1u]);
     const uint sh = 6u * (ib & 1u);
-    const float dl1 = d * float(2u * ((sc >> sh) & 7u) + 1u);
-    const float dl2 = d * float(2u * ((sc >> (sh + 3u)) & 7u) + 1u);
+    const float scale0 = float(2u * ((sc >> sh) & 7u) + 1u);
+    const float scale1 = float(2u * ((sc >> (sh + 3u)) & 7u) + 1u);
     const uint qs = U32(b).v[ib];
     const uint qh = uint(U16(b + 32u).v[ib]);
     vec4 s0 = vec4(0.0), s1 = vec4(0.0);
@@ -378,7 +389,7 @@ void qg_iq_dot_sub_multi(
         }
         if (l < 2u) s0 += e; else s1 += e;
     }
-    acc += fma(vec4(dl1), s0, vec4(dl2) * s1);
+    qg_iq_accumulate(acc, d, scale0, scale1, s0, s1);
 }
 #else
 float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
@@ -594,9 +605,21 @@ void main() {
 }
 #endif
 
+#ifdef QG_IQ_TWO_SCALES
+// Finish one output before starting the next. Interleaving the two
+// accumulators with both partial sums live spills on the M1 Air.
+vec4 qg_iq_dot_row(uint64_t row, uint nb, uint ib, uint cnt,
+                   uint64_t xb0, uint64_t xb1, uint64_t xb2, uint64_t xb3) {
+    vec4 acc = vec4(0.0);
+    for (uint sb = 0u; sb < nb; sb++) {
+        qg_iq_dot_sub_multi(row, sb, ib, cnt, xb0, xb1, xb2, xb3, acc);
+    }
+    return acc;
+}
+#endif
+
 // Grouped exact-F32 Gate/Up MoE for verify passes (m = 2..=4, cap = 4):
-// 1 row/lane x 4 groups/subgroup = 32 rows/WG (keeps register footprint
-// identical to down_grouped for full occupancy), deduplicating shared experts
+// 1 row/lane x 4 groups/subgroup = 32 rows/WG, deduplicating shared experts
 // across verified rows while staying bit-identical to m = 1.
 // Buffers: 0 X, 1 gate, 2 act out, 3 pairs, 4 tiles, 5 tile_count, 6 up.
 // Params: 7 F, 8 K, 9 row_bytes, 10 used, 11 ldy.
@@ -666,11 +689,16 @@ void main() {
     const uint64_t xb1 = arg(0) + 2u * (uint64_t(s1 / used) * K + uint64_t(ib) * 32u);
     const uint64_t xb2 = arg(0) + 2u * (uint64_t(s2 / used) * K + uint64_t(ib) * 32u);
     const uint64_t xb3 = arg(0) + 2u * (uint64_t(s3 / used) * K + uint64_t(ib) * 32u);
+#ifdef QG_IQ_TWO_SCALES
+    const vec4 ag = qg_iq_dot_row(gate_row, nb, ib, cnt, xb0, xb1, xb2, xb3);
+    const vec4 au = qg_iq_dot_row(up_row, nb, ib, cnt, xb0, xb1, xb2, xb3);
+#else
     vec4 ag = vec4(0.0), au = vec4(0.0);
     for (uint sb = 0u; sb < nb; sb++) {
         qg_iq_dot_sub_multi(gate_row, sb, ib, cnt, xb0, xb1, xb2, xb3, ag);
         qg_iq_dot_sub_multi(up_row, sb, ib, cnt, xb0, xb1, xb2, xb3, au);
     }
+#endif
     const uvec4 sv = uvec4(s0, s1, s2, s3);
     [[unroll]] for (uint t = 0u; t < 4u; t++) {
         if (t < cnt) {
@@ -757,11 +785,16 @@ void main() {
     const uint64_t xb1 = arg(0) + 2u * (uint64_t(s1) * ldx + uint64_t(ib) * 32u);
     const uint64_t xb2 = arg(0) + 2u * (uint64_t(s2) * ldx + uint64_t(ib) * 32u);
     const uint64_t xb3 = arg(0) + 2u * (uint64_t(s3) * ldx + uint64_t(ib) * 32u);
+#ifdef QG_IQ_TWO_SCALES
+    const vec4 acc0 = qg_iq_dot_row(row0, nb, ib, cnt, xb0, xb1, xb2, xb3);
+    const vec4 acc1 = qg_iq_dot_row(row1, nb, ib, cnt, xb0, xb1, xb2, xb3);
+#else
     vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
     for (uint sb = 0u; sb < nb; sb++) {
         qg_iq_dot_sub_multi(row0, sb, ib, cnt, xb0, xb1, xb2, xb3, acc0);
         qg_iq_dot_sub_multi(row1, sb, ib, cnt, xb0, xb1, xb2, xb3, acc1);
     }
+#endif
     const uvec4 sv = uvec4(s0, s1, s2, s3);
     [[unroll]] for (uint t = 0u; t < 4u; t++) {
         if (t < cnt) {
