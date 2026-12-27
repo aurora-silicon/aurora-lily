@@ -3151,6 +3151,8 @@ fn ref_q8_gate_up(
 }
 
 /// CPU reference for fused down + combine + optional gated shared add.
+/// Decode accumulates in F32 through the shared add. Verification has a
+/// BF16 boundary after the weighted sum, even with just one input row.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn ref_q8_down_combine(
@@ -3162,6 +3164,7 @@ fn ref_q8_down_combine(
     shared_out_bf16: Option<&[f32]>,
     shared_gate: Option<&[f32]>,
     top_k: usize,
+    round_before_shared: bool,
 ) -> Vec<f32> {
     let k_in = down.k_in;
     let m = indices.len() / top_k;
@@ -3181,7 +3184,10 @@ fn ref_q8_down_combine(
         }
         let g = shared_gate.map(|sg| cpu_ref::sigmoid(sg[row])).unwrap_or(0.0);
         for col in 0..h {
-            let mut v = bf16::from_f32(combined[col]).to_f32();
+            let mut v = combined[col];
+            if round_before_shared {
+                v = bf16::from_f32(v).to_f32();
+            }
             if let Some(sh) = shared_out_bf16 {
                 v += g * sh[row * h + col];
             }
@@ -3318,6 +3324,7 @@ fn gather_gemv_q8_matches_cpu_and_variants_bit_identical() {
                 if with_shared { Some(&sh_out_bf16) } else { None },
                 if with_shared { Some(&sh_gate_slice) } else { None },
                 top_k,
+                false,
             );
             let got_out = out_ship.to_f32().expect("out read");
             let out_scale = want_out.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
@@ -3476,6 +3483,7 @@ fn smallm_q8_and_chunked_match_cpu_and_row_invariant() {
                 Some(&sh_out_bf16),
                 Some(&sh_gate_bf16),
                 top_k,
+                true,
             );
             let got_out = out.to_f32().expect("out f32");
             let out_scale = want_out.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
@@ -3612,6 +3620,7 @@ fn smallm_q8_and_chunked_match_cpu_and_row_invariant() {
         Some(&inp.shared_out.to_f32().expect("sh out")),
         Some(&inp.shared_gate.to_f32().expect("sh gate")),
         top_k,
+        true,
     );
     let got_w = out_w.to_f32().expect("out w f32");
     let w_scale = want_w.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
@@ -3637,6 +3646,125 @@ fn moe_q8_down_512_shape_boundaries() {
     }
     for streams in [3, 5] {
         assert!(!q8_down_512_shape(512, 64, 2048, 8, streams));
+    }
+}
+
+/// Compare the decode tile directly with the original fused kernel and
+/// the f32 reference. The gate must be F32 even though verification takes
+/// BF16. A partial tile and an absent shared expert exercise the fallback.
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_q8_decode_down_512_matches_i8_and_cpu() {
+    let ctx = MetalContext::new().expect("context");
+    if !ctx.shader_int8() || !moe_m1_i8_enabled() {
+        eprintln!("skipping Q8 decode test because shaderInt8 decode is disabled");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0x08de_c512);
+    let (e, k, gs, slots, g) = (16, 512, 64, 8, 4);
+    for (h, shared, fast) in
+        [(2048, true, true), (264, true, true), (258, true, false), (256, false, false)]
+    {
+        let down = random_q8_stack(&ctx, &mut rng, e * h, k, gs);
+        let eligible = |rows| q8_decode_down_512(&down.w, h, slots, g, shared, rows);
+        assert_eq!(eligible(None), fast);
+        assert_eq!(eligible(Some(8)), fast);
+        assert!(!eligible(Some(4)));
+        assert!(!eligible(Some(16)));
+        let inp = smallm_inputs(&ctx, &mut rng, e, slots * k, h, 1, slots, "random");
+        let gate = Tensor::from_f32(&ctx, &[0.37123], &[1]).unwrap();
+        let hv = random_vec(&mut rng, g * h, -2.0, 2.0);
+        let hyper = || Tensor::from_f32_as_bf16(&ctx, &hv, &[g, h]).unwrap();
+        let inj =
+            Tensor::from_f32_as_bf16(&ctx, &random_vec(&mut rng, g, -3.0, 3.0), &[g])
+                .unwrap();
+        let got = hyper();
+        let pass = ctx.begin().unwrap();
+        moe_gather_gemv_q8_down_combine_hc_inject(
+            &ctx,
+            &pass,
+            &down.w,
+            h,
+            &inp.x,
+            &inp.indices,
+            &inp.scores,
+            shared.then_some((&inp.shared_out, &gate)),
+            &got,
+            &inj,
+            g,
+        )
+        .unwrap();
+        let dispatch = |name: &'static str, rows: usize| {
+            let t = hyper();
+            let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+            pass.dispatch_at(
+                &pipeline,
+                &[
+                    down.w.codes.binding(),
+                    down.w.scales.binding(),
+                    down.w.biases.binding(),
+                    inp.x.binding(),
+                    inp.indices.binding(),
+                    inp.scores.binding(),
+                    inp.shared_out.binding(),
+                    gate.binding(),
+                    t.binding(),
+                    inj.binding(),
+                ],
+                &[
+                    &u32_bytes(k),
+                    &u32_bytes(gs),
+                    &u32_bytes(h),
+                    &u32_bytes(slots),
+                    &u32_bytes(usize::from(shared)),
+                    &u32_bytes(g),
+                    &(1.0f32 / g as f32).to_ne_bytes(),
+                    &u32_bytes(rows),
+                ],
+                Grid::Threadgroups {
+                    groups: (h.div_ceil(rows), 1, 1),
+                    threadgroup: (32 * slots, 1, 1),
+                },
+            )
+            .unwrap();
+            t
+        };
+        let old = dispatch("moe_gather_gemv_q8_down_combine_hc_inject_i8", 16);
+        let tile = eligible(None).then(|| {
+            dispatch("moe_gather_gemv_q8_down_combine_hc_inject_k512_g64_i8", 8)
+        });
+        pass.commit_wait().unwrap();
+        assert_eq!(got.contents(), old.contents(), "h={h} shared={shared}");
+        if let Some(t) = tile {
+            assert_eq!(t.contents(), old.contents(), "decode tile mismatch");
+        }
+        let sh = inp.shared_out.to_f32().unwrap();
+        let gate_val = gate.to_f32().unwrap();
+        let branch = ref_q8_down_combine(
+            &down,
+            h,
+            &inp.x.to_f32().unwrap(),
+            &inp.indices.to_u32().unwrap(),
+            &inp.scores.to_f32().unwrap(),
+            shared.then_some(&sh),
+            shared.then_some(&gate_val),
+            slots,
+            false,
+        );
+        let expected = cpu_ref::hc_inject(
+            &cpu_ref::round_bf16(&hv),
+            &branch,
+            &inj.to_f32().unwrap(),
+            h,
+            g,
+        );
+        let scale = branch.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+        cpu_ref::assert_close(
+            &got.to_f32().unwrap(),
+            &expected,
+            (3e-2f32).max(2e-2 * scale),
+            2e-2,
+        );
     }
 }
 
@@ -3806,6 +3934,7 @@ fn moe_q8_down_combine_hc_inject_matches_unfused_bits() {
                     Some(&inp.shared_out.to_f32().unwrap()),
                     Some(&inp.shared_gate.to_f32().unwrap()),
                     top_k,
+                    true,
                 );
                 let expected = cpu_ref::hc_inject(
                     &cpu_ref::round_bf16(&hv),
@@ -3949,6 +4078,7 @@ fn moe_q8_smallm_k512_matches_i8_and_cpu_bits() {
                         Some(&inp.shared_out.to_f32().expect("sho")),
                         Some(&inp.shared_gate.to_f32().expect("shg")),
                         top_k,
+                        true,
                     );
                     let got_out = out_k512.to_f32().expect("out");
                     let out_scale =

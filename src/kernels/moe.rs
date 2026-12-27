@@ -990,9 +990,27 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject_supported(
         && g.checked_mul(h).is_some()
 }
 
+/// Decode can use the eight-row verification tile with its own reduction
+/// order and F32 shared gate. Respect explicit row counts and keep the
+/// rebased 64-bit weight addressing for large stacks.
+#[cfg(target_os = "linux")]
+fn q8_decode_down_512(
+    w: &QuantWeights,
+    h: usize,
+    slots: usize,
+    g: usize,
+    shared: bool,
+    rows: Option<usize>,
+) -> bool {
+    shared
+        && rows.is_none_or(|r| r == VULKAN_SMALLM_DOWN_ROWS)
+        && q8_down_512_shape(w.in_features(), w.group_size, h, slots, g)
+        && !large_stack(w)
+}
+
 /// Fused single-token decode Q8 MoE down + combine + gated shared add +
-/// `hc_inject_bf16` epilogue (`moe_gather_gemv_q8_down_combine_hc_inject_i8`),
-/// bit-identical to `moe_gather_gemv_down_combine` followed by `hc_inject_bf16`.
+/// `hc_inject_bf16` epilogue, bit-identical to `moe_gather_gemv_down_combine`
+/// followed by `hc_inject_bf16`.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 pub fn moe_gather_gemv_q8_down_combine_hc_inject(
@@ -1057,13 +1075,23 @@ pub fn moe_gather_gemv_q8_down_combine_hc_inject(
     let s_u32 = u32::try_from(slots).context("slots exceeds u32")?;
     let has_shared_u32 = u32::from(shared.is_some());
     let g_u32 = u32::try_from(g).context("g exceeds u32")?;
-    let down_rows = moe_down_rows(ctx);
+    let (name, down_rows) = if q8_decode_down_512(
+        w,
+        h,
+        slots,
+        g,
+        shared.is_some(),
+        crate::env_tuning::knobs().moe_down_rows,
+    ) {
+        (
+            "moe_gather_gemv_q8_down_combine_hc_inject_k512_g64_i8",
+            VULKAN_SMALLM_DOWN_ROWS,
+        )
+    } else {
+        ("moe_gather_gemv_q8_down_combine_hc_inject_i8", moe_down_rows(ctx))
+    };
     let down_rows_u32 = u32::try_from(down_rows).context("down_rows exceeds u32")?;
-    let pipeline = ctx.pipeline(
-        "moe_gather_gemv_q8_down_combine_hc_inject_i8",
-        SOURCE,
-        MslVersion::V3_1,
-    )?;
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
