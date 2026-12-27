@@ -585,10 +585,8 @@ impl GenericGraphState {
     ) -> Result<()> {
         let from_pos = src.core.pos();
         ensure!(tokens <= from_pos, "prefix of {tokens} from a state at {from_pos}");
-        ensure!(
-            self.core.can_snapshot_at() || tokens == from_pos,
-            "cannot copy partial prefix ({tokens} < {from_pos}) of recurrent GDN state",
-        );
+        // A GDN fork restores its recurrent slots from the caller's saved
+        // checkpoint. It need not synthesize an older snapshot from live state.
         ensure!(
             self.spec.dflash2_state().is_none() || tokens == from_pos,
             "cannot copy partial prefix ({tokens} < {from_pos}) of DFlash2 state",

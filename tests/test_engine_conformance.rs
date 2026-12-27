@@ -117,7 +117,8 @@ fn run<M: LanguageModel>(path: &Path, speculative: bool, disk: bool) -> Result<(
     let options = LoadOptions {
         mtp_drafts: if speculative { DRAFTS } else { 0 },
         // Restore comparisons below require bitwise identical logits. The
-        // default INT8 snapshot intentionally rounds recurrent state.
+        // default INT8 snapshot intentionally rounds recurrent state. Leave
+        // LILY_CACHED_STATES unset or set it to exact for this suite.
         cached_states: lily::kernels::state_codec::CachedStates::Exact,
         vision: VisionMode::Off,
         ..Default::default()
@@ -443,7 +444,7 @@ impl<M: LanguageModel> Engine<'_, M> {
         if model.supports_sampled_copy() {
             // External proposals use point masses in place of neural draft
             // distributions. Wide suffix bursts are greedy-only. Match the
-            // sampled limit used in generate::speculate_with_checkpoints.
+            // sampled limit used in generate::speculate_checkpointed.
             let copy = prompt(model.max_copy_drafts().min(lily::spec::MAX_COPY));
             ensure!(!copy.is_empty(), "sampled copy advertised with no verify rows");
             let mut replay = || {

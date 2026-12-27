@@ -3226,6 +3226,30 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
         assert_eq!(a.to_bits(), b.to_bits(), "GDN hybrid restored logit {i}");
     }
 
+    // The source advanced past the checkpoint. A fork needs the older KV
+    // prefix from that source and the GDN recurrence saved at the split.
+    let mut fork = model.new_state(&ctx, cap).expect("fork state");
+    assert!(state.pos() > prompt.len());
+    fork.copy_prefix_from(&ctx, &state, prompt.len()).expect("copy older prefix");
+    fork.restore(&ctx, &snap).expect("restore fork");
+    crate::engine::submit_decode(
+        &model,
+        &ctx,
+        &mut fork,
+        &scratch,
+        0,
+        first_tok,
+        Draw { params: &greedy, step: 1 },
+    )
+    .expect("fork decode")
+    .wait()
+    .expect("wait fork");
+    let fork_logits = scratch.logits().to_f32().expect("fork logits");
+    assert_eq!(orig_logits.len(), fork_logits.len());
+    for (i, (&a, &b)) in orig_logits.iter().zip(&fork_logits).enumerate() {
+        assert_eq!(a.to_bits(), b.to_bits(), "GDN hybrid fork logit {i}");
+    }
+
     // Also exercise default CachedStates::Int8 persistence (snapshot/live_layout/read_snapshot/restore).
     let int8_model =
         GraphModel::load_locked(&ctx, tmp.path(), &LoadOptions::default(), || Ok(()))
