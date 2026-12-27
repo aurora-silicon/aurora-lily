@@ -2031,9 +2031,12 @@ impl Recording {
             if let Waited::Stop = waited {
                 break;
             }
+            // A row that woke the wait can find lily busy. Recheck the
+            // deadline before reading the clock because the first deadline
+            // is Instant::now() and would otherwise keep moving ahead.
+            let due = self.next_sample(sampled);
             let now = Instant::now();
-            // Looked at again: a row that woke the wait can find lily busy.
-            if now >= self.next_sample(sampled) {
+            if now >= due {
                 if !self.sample(&mut writer, super::now_ms()) {
                     break;
                 }

@@ -958,7 +958,13 @@ fn the_recorder_takes_the_samplers_windows_and_the_history_shows_their_energy() 
         eventually(|| {
             recorder
                 .read(|c| history::read(c, Range::QuarterHour, edge + 1, None, false))
-                .is_ok_and(|h| h.is_some_and(|h| h.summary.energy_wh.is_some()))
+                // Each minute commits separately. The first already has energy.
+                .is_ok_and(|h| {
+                    h.is_some_and(|h| {
+                        h.summary.energy_wh.is_some()
+                            && h.points.iter().filter_map(|p| p.power_w).count() == 2
+                    })
+                })
         }),
         "the first tick takes the queue and writes it"
     );
