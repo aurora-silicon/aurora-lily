@@ -112,7 +112,11 @@ fn unknown_dtype_does_not_prevent_reading_i64() {
     );
     let path = temp_file("other-dtype", &bytes);
     let ckpt = Checkpoint::open_file(&path).unwrap();
+    // A missing tensor would also fail to read. Model loaders need its metadata.
+    let unknown = ckpt.meta("x").expect("unknown tensor missing from checkpoint");
+    assert_eq!(unknown.dtype, SafetensorsDType::Other("TEST_UNKNOWN".into()));
     assert!(ckpt.read("x").is_err());
+    assert_eq!(ckpt.meta("y").unwrap().dtype, SafetensorsDType::I64);
     assert_eq!(ckpt.read("y").unwrap(), value);
     let _ = std::fs::remove_file(&path);
 }
