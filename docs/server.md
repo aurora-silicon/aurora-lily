@@ -414,7 +414,7 @@ The following KV sizes and defaults apply to Qwen3.8-Flash-Next.
 |---|---|---|
 | `--kv-cache` | `q8`: 8-bit attention K/V caches (q8_0), 18 304 bytes per token of context (Inkling 2 also defaults to `q8` on GPUs without matrix units, `17/32` of F16) | `q4`: affine 4-bit block-32 K/V caches (`q4_gs32`, 20 bytes per 32 values = `0.625 B/val`, 1.7x smaller than `q8` and 3.2x smaller than `bf16`, shared across Qwen4 and generic GraphIR full-attention models such as Qwen3.5/3.6 and wired checkpoints; rejected on Inkling 2, ignored by specialized non-`KvCache` backends such as Gemma 4, Glimmer, Mistral 5, GLM 5.3, and DeepSeek V4); `nvfp4`: block-16 E2M1 K/V caches; `bf16`: the model's precision, 30 784 bytes per token (F16 on Inkling 2) |
 | `--cached-states` | `int8`: block-32 INT8 codes + BF16 scales for cached GDN recurrent-state checkpoints (~3.76x smaller than FP32; overridden by `LILY_CACHED_STATES`) | `exact`: uncompressed FP32 recurrent-state checkpoints |
-| `--cache-bytes` | what the working set leaves after the weights and 8 GiB of headroom, at least 5 GiB with q8 (8 GiB with bf16, about the same context) | any size with q8; with bf16 at least 8 GiB, or the server refuses to start |
+| `--cache-bytes` | the remaining working set after weights and headroom, subject to the model floor and memory limit | explicit budgets must meet the model's minimum. Without a model floor, bf16 requires at least 8 GiB |
 | `--max-batch` | 4 | 1 serves one request at a time |
 | `--pin-weights` / `--pin-hold` | `auto` / `1m`: sets Vulkan buffer memory priority to `1.0` (`VK_EXT_pageable_device_local_memory`) while requests are active, resetting to `0.5` after `--pin-hold` or under memory pressure | `always` pins whenever below the limit; `off` disables pinning (recommended on large GGUF loads where weights are read-only page-cache mappings) |
 | `--repack-q8` / `--repack-q4k` | off (`LILY_REPACK_Q8=1` / `LILY_REPACK_Q4K=1`) | repacks `Q8_0` or `Q4_K` projections into `16×32` NAX tiles at load time on matrix-unit GPUs for coalesced `U32x4` loads |
@@ -435,7 +435,9 @@ On Qwen4, `LILY_KV_CACHE` overrides `--kv-cache` for the live K/V caches and
 the memory reserved for them. The automatic native affine expert plan reserves
 room for three prompt checkpoints and disables decode checkpoints. The startup
 session estimate counts only the checkpoints the store is configured to
-keep. GGUF context fitting includes decode checkpoints when enabled.
+keep. GGUF expert planning and context fitting include decode checkpoints
+when enabled. The minimum explicit cache budget for Qwen4 is the larger
+of a 256-token session without snapshots and 1 MiB.
 
 With the Qwen4 expert cache enabled (see
 [low-ram-experts.md](low-ram-experts.md)) the caches default to q8 and

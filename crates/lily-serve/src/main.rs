@@ -75,10 +75,10 @@ struct Cli {
     /// the live Vulkan budget when available) leaves
     /// after the weights, the paged n-gram table (32 GB of page cache with
     /// `--ngram-table paged`) and 8 GiB of headroom for other applications,
-    /// but at least 5 GiB with q8 K/V caches (8 GiB with bf16). The automatic
-    /// native expert plan instead reserves one full session at `--max-seq`.
-    /// The log states the derivation. With `--kv-cache bf16` a
-    /// value below 8 GiB refuses to start.
+    /// subject to the model floor and memory limit. The automatic native
+    /// expert plan instead reserves one full session at `--max-seq`.
+    /// Explicit budgets must meet the model minimum. Without a model
+    /// floor, bf16 requires at least 8 GiB. The log states the derivation.
     #[arg(long)]
     cache_bytes: Option<String>,
 

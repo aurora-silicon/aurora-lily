@@ -547,10 +547,10 @@ pub struct LoadOptions {
     /// ranking); `None` persists nothing. `LILY_EXPERT_USAGE_OUT` overrides
     /// it.
     pub expert_usage_out: Option<std::path::PathBuf>,
-    /// The session the server keeps room for when the expert cache engages
-    /// (its `--max-seq` and checkpoints per session): the plan reserves one
-    /// full session and the server budgets exactly that. `None` (the bench,
-    /// the probes) reserves nothing.
+    /// The server's requested session for expert planning. The automatic
+    /// native plan reserves it in full. GGUF sizes the expert slab using
+    /// this context and the configured snapshot count, then fits the final
+    /// context. Benchmarks and probes leave this unset.
     pub session_context: Option<memory::SessionContext>,
     /// The attention K/V caches' element format (`--kv-cache`).
     pub kv_format: crate::kernels::attention::KvFormat,
@@ -573,9 +573,9 @@ pub struct LoadOptions {
     /// `LILY_LOOP_SIDECAR` when `None`).
     pub loop_sidecar: Option<crate::engine::sidecar::LoopSidecarOptions>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
-    /// its decode checkpoints when those are on. Gemma 4 fits the context
-    /// of `memory_limit` around them; `None` (the bench, the tools) means
-    /// the server's defaults.
+    /// its decode checkpoints when those are on. Qwen4 GGUF and Gemma 4
+    /// fit the context around them. Without an explicit count, GGUF keeps
+    /// the supplied reservation count or estimates a default session.
     pub session_checkpoints: Option<usize>,
     /// Repack `Q8_0` projection weights into 16x32 NAX tile layout at load
     /// time (`--repack-q8`; `LILY_REPACK_Q8=1`). Adds ~1-2s to load time for

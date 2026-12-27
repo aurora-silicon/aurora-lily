@@ -40,8 +40,23 @@ fn kv_override_applies_to_the_live_cache_and_expert_reserve() {
             opts.resolve_session_kv(Some(env)),
             (env, Some(SessionContext { kv_format: env, ..sc }))
         );
+        assert_eq!(opts.resolve_gguf_session(None), (cli, Some(sc)));
+        for count in [1, 5] {
+            opts.session_checkpoints = Some(count);
+            let gguf = SessionContext { checkpoints: count, kv_format: env, ..sc };
+            assert_eq!(opts.resolve_gguf_session(Some(env)), (env, Some(gguf)));
+            assert_eq!(
+                opts.resolve_gguf_session(None),
+                (cli, Some(SessionContext { checkpoints: count, ..sc }))
+            );
+            assert_eq!(
+                opts.resolve_session_kv(Some(env)),
+                (env, Some(SessionContext { kv_format: env, ..sc }))
+            );
+        }
         opts.session_context = None;
         assert_eq!(opts.resolve_session_kv(Some(env)), (env, None));
+        assert_eq!(opts.resolve_gguf_session(Some(env)), (env, None));
     }
 }
 

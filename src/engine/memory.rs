@@ -330,6 +330,21 @@ impl super::LoadOptions {
         let session = self.session_context.map(|s| SessionContext { kv_format, ..s });
         (kv_format, session)
     }
+
+    /// GGUF keeps decode snapshots when streaming experts. Plan the slab and
+    /// ANE headroom for the same count used in the final context fit. Native
+    /// affine checkpoints have a separate, fixed prompt-only reservation.
+    pub(crate) fn resolve_gguf_session(
+        &self,
+        override_format: Option<KvFormat>,
+    ) -> (KvFormat, Option<SessionContext>) {
+        let (format, session) = self.resolve_session_kv(override_format);
+        let session = session.map(|s| SessionContext {
+            checkpoints: self.session_checkpoints.unwrap_or(s.checkpoints),
+            ..s
+        });
+        (format, session)
+    }
 }
 
 /// The derived budget never goes below this with bf16 K/V caches (two full

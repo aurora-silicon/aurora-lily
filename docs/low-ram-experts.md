@@ -34,8 +34,9 @@ When the full checkpoint plus scratch and one full session at `--max-seq` does
 not fit, lily automatically switches into expert-streaming mode:
 
 - **Qwen3.8-Flash-Next (affine Q4/Q4-XL):** reserves one full `--max-seq`
-  session (`q8` KV only: ~2.7 GB at 131 072 tokens, ~4.9 GB at 262 144),
-  serves requests serially (`--max-batch` above 1 and `--kv-cache bf16` refuse
+  session with `q8` KV by default (~2.7 GB at 131 072 tokens, ~4.9 GB at
+  262 144). The cache also supports `q4` and `nvfp4`. Lily serves requests
+  serially (`--max-batch` above 1 and `--kv-cache bf16` refuse
   to start), and keeps speculative decoding active (the draft head's own
   experts stay resident).
 - **GGUF MoE models (`Qwen4-35B-A3B`, `Gemma 4 26B-A4B`, `Inkling 2 Mini`):**

@@ -1912,7 +1912,7 @@ impl Qwen4ExpGraphExec {
         };
 
         let (kv_format, session_context) =
-            options.resolve_session_kv(kv_format_from_env()?);
+            options.resolve_gguf_session(kv_format_from_env()?);
         let cached_states = CachedStates::from_env()?.unwrap_or(options.cached_states);
         let expert_slots = std::env::var("LILY_EXPERT_SLOTS")
             .ok()
