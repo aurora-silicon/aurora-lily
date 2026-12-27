@@ -32,8 +32,8 @@ cargo test --profile release-test --locked -p lily --lib -- --test-threads=1
 ```
 
 The checkpoint-backed tokenizer and model tests read `LILY_MODEL_DIR_FLASH`
-or the backend-specific checkpoint variables described below. See the
-README for invocations.
+or backend-specific checkpoint variables. See the engine conformance
+example below.
 
 Two things to know before trusting a green run:
 

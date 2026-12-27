@@ -540,9 +540,9 @@ build time by `crates/lily-shaders` with `glslc`
 cargo test --locked
 ```
 
-runs the kernel tests against CPU references, the shader compilation test
-and the API tests on the local GPU; they need no checkpoint. Tests that need
-weights are ignored by default and take `LILY_MODEL_DIR_FLASH` (Qwen3.8-Flash-Next),
+The build compiles Vulkan shaders to SPIR-V. The test suite checks GPU
+kernels against CPU references and exercises the API without a checkpoint.
+Tests that need weights are ignored by default and take `LILY_MODEL_DIR_FLASH` (Qwen3.8-Flash-Next),
 `LILY_QWEN36_GGUF`, `LILY_GLM53_GGUF`, `LILY_DS4_GGUF` or `LILY_GEMMA4_GGUF`.
 [CONTRIBUTING.md](CONTRIBUTING.md) has the gates.
 
