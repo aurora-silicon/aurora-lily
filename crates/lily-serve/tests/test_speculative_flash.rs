@@ -13,9 +13,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use lily::engine::{DecodeStateApi, LanguageModel, LoadOptions, SnapshotApi};
 use lily::generate::{FinishReason, GenerateOptions, Generator};
+use lily::graph_ir::{GraphModel, GraphState};
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
-use lily::graph_ir::{GraphModel, GraphState};
 use lily::thinking::{
     Action, ThinkingControl, ThinkingSettings, ThinkingTexts, ThinkingTokens,
 };

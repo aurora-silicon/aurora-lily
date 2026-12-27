@@ -592,9 +592,9 @@ impl SessionFit {
         #[cfg(target_os = "linux")]
         let limit =
             cap_limit_to_working_set(limit, ctx.recommended_working_set() as u64);
-        let checkpoints = options.session_checkpoints.unwrap_or(
-            CHECKPOINTS_PER_SESSION + DECODE_CHECKPOINTS_PER_SESSION,
-        );
+        let checkpoints = options
+            .session_checkpoints
+            .unwrap_or(CHECKPOINTS_PER_SESSION + DECODE_CHECKPOINTS_PER_SESSION);
         let before = ctx.current_allocated();
         anyhow::ensure!(
             (before as u64) < limit,

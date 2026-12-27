@@ -73,6 +73,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use api::{Defaults, ImagePolicy, Kind, Prepared};
 use lily::engine::memory::SessionContext;
 use lily::engine::ngram::{BackgroundPreload, NgramStorage};
 use lily::engine::{
@@ -86,7 +87,6 @@ use lily::metal::MetalContext;
 use lily::qwen4exp::image::ImageLimits;
 use lily::registry::EmbeddingBackend;
 use lily::thinking::{ThinkingTexts, ThinkingTokens};
-use api::{Defaults, ImagePolicy, Kind, Prepared};
 use request::{Admitted, Alone, Decoded, Ending, Opened};
 use session::SessionStore;
 use timings::TimingsLog;
@@ -109,7 +109,9 @@ const BODIES_IN_FLIGHT: usize = 4;
 /// Open connections beyond `--queue` (the dashboard's polls, `/health`,
 /// requests decoding); past the limit a connection gets 503 at once.
 const EXTRA_CONNECTIONS: usize = 64;
-pub use lily::engine::memory::{CHECKPOINTS_PER_SESSION, DECODE_CHECKPOINTS_PER_SESSION};
+pub use lily::engine::memory::{
+    CHECKPOINTS_PER_SESSION, DECODE_CHECKPOINTS_PER_SESSION,
+};
 pub use lily::registry::{
     SamplingOverrides, checkpoint_model_type, needs_auto_wire, read_config,
     read_graph_dims, sampling_defaults, sampling_unvalidated,
@@ -2089,9 +2091,8 @@ fn image_policy(model_dir: &Path, options: &ServeOptions) -> Result<ImagePolicy>
             if let Some(p) = mmproj_path {
                 let mg = lily::gguf::Gguf::open(&p)
                     .with_context(|| format!("opening mmproj {}", p.display()))?;
-                let vcfg = lily::glimmer::vision::GlimmerVisionConfig::from_gguf(
-                    &mg, hidden,
-                )?;
+                let vcfg =
+                    lily::glimmer::vision::GlimmerVisionConfig::from_gguf(&mg, hidden)?;
                 vcfg.validate_gguf(&mg)?;
                 return Ok(ImagePolicy {
                     limits,

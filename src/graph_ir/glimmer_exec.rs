@@ -363,11 +363,8 @@ impl GlimmerGraphState {
 
     pub(crate) fn snapshot(&self, ctx: &MetalContext) -> Result<GlimmerGraphSnapshot> {
         let core = self.core.snapshot(ctx)?;
-        let draft = self
-            .draft
-            .as_ref()
-            .map(|d| d.snapshot(ctx).map(Rc::new))
-            .transpose()?;
+        let draft =
+            self.draft.as_ref().map(|d| d.snapshot(ctx).map(Rc::new)).transpose()?;
         Ok(GlimmerGraphSnapshot { core, draft })
     }
 
@@ -387,11 +384,8 @@ impl GlimmerGraphState {
         let Some(core) = self.core.snapshot_at(ctx, pos, fed_from)? else {
             return Ok(None);
         };
-        let draft = self
-            .draft
-            .as_ref()
-            .map(|d| d.snapshot(ctx).map(Rc::new))
-            .transpose()?;
+        let draft =
+            self.draft.as_ref().map(|d| d.snapshot(ctx).map(Rc::new)).transpose()?;
         Ok(Some(GlimmerGraphSnapshot { core, draft }))
     }
 
@@ -1460,10 +1454,9 @@ impl GlimmerGraphExec {
         let vision = match mmproj_path.as_deref() {
             Some(p) => MultimodalTower::Glimmer {
                 vision: Box::new(
-                    vision::GlimmerVision::load(ctx, p, d.hidden_size)
-                        .with_context(|| {
-                            format!("loading Glimmer mmproj {}", p.display())
-                        })?,
+                    vision::GlimmerVision::load(ctx, p, d.hidden_size).with_context(
+                        || format!("loading Glimmer mmproj {}", p.display()),
+                    )?,
                 ),
             },
             None => MultimodalTower::None,
@@ -1964,10 +1957,7 @@ impl GlimmerGraphExec {
             self.canonical,
             "pipelined GPU decode requires canonical Muse Glimmer geometry"
         );
-        ensure!(
-            state.pos() < state.capacity(),
-            "Glimmer step exceeds cache capacity"
-        );
+        ensure!(state.pos() < state.capacity(), "Glimmer step exceeds cache capacity");
         ensure!(
             out_logits.dtype() == DType::F32 && out_logits.numel() >= self.vocab_size,
             "out_logits must be F32 with at least {} elements",

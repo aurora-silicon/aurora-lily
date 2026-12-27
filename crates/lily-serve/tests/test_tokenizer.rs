@@ -17,8 +17,8 @@ use lily::chat::{Conversation, Message};
 use lily::generate::{Generator, Thinking};
 use lily::kernels::sample::SamplingParams;
 use lily::qwen4exp::image::ImageLimits;
-use lily_serve::api::{self, ChatRequest, Defaults, ImagePolicy, PlaceholderIds};
 use lily::tokenizer::{ChatRender, Tokenizer};
+use lily_serve::api::{self, ChatRequest, Defaults, ImagePolicy, PlaceholderIds};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use serde::Deserialize;
@@ -41,8 +41,9 @@ fn generator() -> Result<Generator> {
 #[ignore = "requires LILY_MODEL_DIR_FLASH"]
 fn chat_prompt_matches_the_reference_rendering() -> Result<()> {
     let generator = generator()?;
-    let golden: Golden =
-        serde_json::from_slice(include_bytes!("../../../tests/goldens/golden_flash_chat.json"))?;
+    let golden: Golden = serde_json::from_slice(include_bytes!(
+        "../../../tests/goldens/golden_flash_chat.json"
+    ))?;
     let conversation: Conversation = vec![Message::new_user(&golden.prompt)];
     let rendered =
         generator.tokenizer().render_chat(&conversation, Thinking::Enabled)?;
@@ -94,8 +95,9 @@ struct ToolsGolden {
 #[ignore = "requires LILY_MODEL_DIR_FLASH"]
 fn tools_and_tool_calls_match_the_reference_rendering() -> Result<()> {
     let generator = generator()?;
-    let golden: ToolsGolden =
-        serde_json::from_slice(include_bytes!("../../../tests/goldens/golden_flash_tools_chat.json"))?;
+    let golden: ToolsGolden = serde_json::from_slice(include_bytes!(
+        "../../../tests/goldens/golden_flash_tools_chat.json"
+    ))?;
     let rendered = generator.tokenizer().render(&lily::tokenizer::ChatRender {
         messages: &golden.messages,
         tools: Some(&golden.tools),
@@ -237,10 +239,12 @@ fn call(name: &str, arguments: Value) -> Value {
 /// repository's own, with any special spelling they may carry broken up,
 /// `<|` to `< |`, so they stay ordinary text as they change).
 fn ordinary_cases() -> Result<Vec<Case>> {
-    let golden: Golden =
-        serde_json::from_slice(include_bytes!("../../../tests/goldens/golden_flash_chat.json"))?;
-    let tools_golden: ToolsGolden =
-        serde_json::from_slice(include_bytes!("../../../tests/goldens/golden_flash_tools_chat.json"))?;
+    let golden: Golden = serde_json::from_slice(include_bytes!(
+        "../../../tests/goldens/golden_flash_chat.json"
+    ))?;
+    let tools_golden: ToolsGolden = serde_json::from_slice(include_bytes!(
+        "../../../tests/goldens/golden_flash_tools_chat.json"
+    ))?;
     let ordinary = |text: &str| text.replace("<|", "< |");
     let readme = ordinary(include_str!("../../../README.md"));
     let tools_rs = ordinary(include_str!("../src/tools.rs"));
@@ -349,8 +353,9 @@ fn ordinary_prompts_encode_exactly_as_before() -> Result<()> {
         );
         tokens += got.len();
     }
-    let golden: Golden =
-        serde_json::from_slice(include_bytes!("../../../tests/goldens/golden_flash_chat.json"))?;
+    let golden: Golden = serde_json::from_slice(include_bytes!(
+        "../../../tests/goldens/golden_flash_chat.json"
+    ))?;
     let conversation: Conversation = vec![Message::new_user(&golden.prompt)];
     ensure!(
         tok.encode_conversation(&conversation, Thinking::Enabled)?

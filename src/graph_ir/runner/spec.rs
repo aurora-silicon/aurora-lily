@@ -373,10 +373,8 @@ impl LoadedGraph {
         let wide = spec_state.draft_vocab.wide(pos + 1);
         if use_df2 {
             let df = self.dflash2.as_ref().context("missing DFlash2 weights")?;
-            let dst =
-                spec_state.dflash2.as_ref().context("missing DFlash2 state")?;
-            let dsc =
-                spec_sc.dflash2.as_ref().context("missing DFlash2 scratch")?;
+            let dst = spec_state.dflash2.as_ref().context("missing DFlash2 state")?;
+            let dsc = spec_sc.dflash2.as_ref().context("missing DFlash2 scratch")?;
             let attn_len = df.config.attn_block_len(limit);
             let mut block_ids = vec![df.config.mask_token_id; attn_len];
             block_ids[0] = first;
@@ -420,10 +418,8 @@ impl LoadedGraph {
         spec_sc.mtp_io.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[first]))?;
         spec_sc.mtp_hbuf.view(0, &[h])?.write_bytes(m.pending_h.contents())?;
         let ms = spec_state.mtp.as_ref().context("missing MTP state")?;
-        let mtp_step0 = spec_state
-            .hybrid
-            .as_ref()
-            .map_or(step0, |h| h.next_mtp_rng_step(limit));
+        let mtp_step0 =
+            spec_state.hybrid.as_ref().map_or(step0, |h| h.next_mtp_rng_step(limit));
         let token = spec_sc.mtp_io.view(0, &[1])?;
         let hin = spec_sc.mtp_hbuf.view(0, &[h])?;
         let mut pass = Some(ctx.begin_concurrent()?);
@@ -721,11 +717,10 @@ impl LoadedGraph {
             && spec_sc.dflash2.is_some();
         let has_mtp = self.mtp.is_some() && spec_state.mtp.is_some();
 
-        let propose = propose && next_drafts > 0 && draft_fits(pos0 + kept, max_capacity);
-        let mtp_cap = spec_state
-            .mtp
-            .as_ref()
-            .map_or(max_capacity, GenericMtpState::capacity);
+        let propose =
+            propose && next_drafts > 0 && draft_fits(pos0 + kept, max_capacity);
+        let mtp_cap =
+            spec_state.mtp.as_ref().map_or(max_capacity, GenericMtpState::capacity);
         let (pairs, draft_ok) = mtp_pairs(pos0, accepted, propose, mtp_cap);
         let limit = if (has_mtp && draft_ok) || (has_df2 && use_df2 && propose) {
             let room = max_capacity.saturating_sub(state.pos() + 2);
@@ -739,7 +734,10 @@ impl LoadedGraph {
             0
         };
         let next_mtp_pos = pos0 + 1 + pairs;
-        if has_mtp && folded && let Some(m) = &mut spec_state.mtp {
+        if has_mtp
+            && folded
+            && let Some(m) = &mut spec_state.mtp
+        {
             m.pos = next_mtp_pos;
         }
         if limit > 0 {
@@ -767,10 +765,7 @@ impl LoadedGraph {
                 .view(0, &[1])?
                 .write_bytes(bytemuck::cast_slice(&[pending]))?;
             if let Some(m) = &spec_state.mtp {
-                spec_sc
-                    .mtp_hbuf
-                    .view(0, &[h])?
-                    .write_bytes(m.pending_h.contents())?;
+                spec_sc.mtp_hbuf.view(0, &[h])?.write_bytes(m.pending_h.contents())?;
             }
         }
         let host_embedded = if need_df2_draft {
@@ -930,8 +925,7 @@ impl LoadedGraph {
             }
         }
         if let Some(ms) = &mut spec_state.mtp {
-            let last_bf =
-                spec_sc.mtp_hidden_norm_bf16.view(accepted * h, &[h])?;
+            let last_bf = spec_sc.mtp_hidden_norm_bf16.view(accepted * h, &[h])?;
             let last_f32: Vec<f32> =
                 bytemuck::cast_slice::<u8, bf16>(last_bf.contents())
                     .iter()

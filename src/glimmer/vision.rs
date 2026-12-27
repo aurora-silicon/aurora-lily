@@ -108,9 +108,7 @@ impl GlimmerVisionConfig {
             })
             .unwrap_or(2);
         let proj_dim = g.u64("clip.vision.projection_dim")? as usize;
-        let ln_eps = g
-            .f32("clip.vision.attention.layer_norm_epsilon")
-            .unwrap_or(1e-5);
+        let ln_eps = g.f32("clip.vision.attention.layer_norm_epsilon").unwrap_or(1e-5);
         let rope_theta = g.f32("clip.vision.rope.freq_base").unwrap_or(10000.0);
         let sparse_factor = g
             .get("clip.vision.muse_glimmer.sparse_factor")
@@ -296,7 +294,10 @@ impl GlimmerVisionConfig {
 }
 
 /// Discovers a companion Muse Glimmer `mmproj` GGUF in the same directory as `model_path`.
-pub fn find_mmproj_beside(model_path: &Path, text_hidden: usize) -> Result<Option<PathBuf>> {
+pub fn find_mmproj_beside(
+    model_path: &Path,
+    text_hidden: usize,
+) -> Result<Option<PathBuf>> {
     let dir = if model_path.is_dir() {
         model_path
     } else {
@@ -313,7 +314,9 @@ pub fn find_mmproj_beside(model_path: &Path, text_hidden: usize) -> Result<Optio
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_file()
-            && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("gguf"))
         {
             paths.push(p);
         }
@@ -413,11 +416,7 @@ fn sinc(x: f64) -> f64 {
 #[inline]
 fn lanczos_filter(x: f64) -> f64 {
     let x = x.abs();
-    if x < LANCZOS_SUPPORT {
-        sinc(x) * sinc(x / LANCZOS_SUPPORT)
-    } else {
-        0.0
-    }
+    if x < LANCZOS_SUPPORT { sinc(x) * sinc(x / LANCZOS_SUPPORT) } else { 0.0 }
 }
 
 struct AxisPlan {
@@ -445,7 +444,8 @@ fn lanczos_axis_plan(in_size: usize, out_size: usize) -> AxisPlan {
         let count = xmax.saturating_sub(xmin);
         let mut ww = 0.0;
         for (x, slot) in k.iter_mut().take(count).enumerate() {
-            let w = lanczos_filter(((x + xmin) as f64 - center + 0.5) * inv_filterscale);
+            let w =
+                lanczos_filter(((x + xmin) as f64 - center + 0.5) * inv_filterscale);
             *slot = w;
             ww += w;
         }
@@ -556,7 +556,8 @@ pub fn preprocess_rgb(
     let patch_dim = 3 * patch_area;
 
     let mut patches = vec![0.0f32; n_patches * patch_dim];
-    let inv_std = [1.0 / cfg.image_std[0], 1.0 / cfg.image_std[1], 1.0 / cfg.image_std[2]];
+    let inv_std =
+        [1.0 / cfg.image_std[0], 1.0 / cfg.image_std[1], 1.0 / cfg.image_std[2]];
     let mean = cfg.image_mean;
 
     patches.par_chunks_exact_mut(patch_dim).enumerate().for_each(|(p_idx, dst)| {
@@ -585,15 +586,7 @@ pub fn preprocess_rgb(
         }
     }
 
-    Ok(VisionInput {
-        patches,
-        pos_x,
-        pos_y,
-        grid_w,
-        grid_h,
-        n_patches,
-        soft_tokens,
-    })
+    Ok(VisionInput { patches, pos_x, pos_y, grid_w, grid_h, n_patches, soft_tokens })
 }
 
 // ---------------------------------------------------------------------------
@@ -906,7 +899,13 @@ pub(super) fn dispatch_rope2d(
     let pipe = ctx.pipeline("glimmer_v_rope2d", "", MslVersion::V3_1)?;
     p.dispatch_at(
         &pipe,
-        &[q.binding(), k.binding(), pos_w.binding(), pos_h.binding(), inv_freq.binding()],
+        &[
+            q.binding(),
+            k.binding(),
+            pos_w.binding(),
+            pos_h.binding(),
+            inv_freq.binding(),
+        ],
         &[&u32_bytes(m), &u32_bytes(n_head), &u32_bytes(head_dim)],
         Grid::Threads {
             grid: (m * n_head * (head_dim / 2), 1, 1),
@@ -920,8 +919,9 @@ fn vision_attn_mu_enabled(ctx: &MetalContext, head_dim: usize) -> bool {
     if !ctx.matrix_units() || head_dim != 96 {
         return false;
     }
-    !std::env::var("LILY_GLIMMER_VISION_ATTN_MU")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    !std::env::var("LILY_GLIMMER_VISION_ATTN_MU").is_ok_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -943,7 +943,12 @@ pub(super) fn dispatch_attn(
         p.dispatch_at(
             &pipe,
             &[q.binding(), k.binding(), v.binding(), bounds.binding(), out.binding()],
-            &[&u32_bytes(m), &u32_bytes(n_head), &u32_bytes(head_dim), &f32_bytes(scale)],
+            &[
+                &u32_bytes(m),
+                &u32_bytes(n_head),
+                &u32_bytes(head_dim),
+                &f32_bytes(scale),
+            ],
             Grid::Threadgroups {
                 groups: (n_head, m.div_ceil(32), 1),
                 threadgroup: (128, 1, 1),
@@ -1139,8 +1144,11 @@ impl GlimmerVision {
         let mut patches_perm = vec![0.0f32; n_tok * self.patch_dim_padded];
         let mut pos_perm = vec![0.0f32; n_tok * h];
         for (i, &orig) in plan.sp_perm.iter().enumerate() {
-            patches_perm[i * self.patch_dim_padded..i * self.patch_dim_padded + patch_dim]
-                .copy_from_slice(&input.patches[orig * patch_dim..(orig + 1) * patch_dim]);
+            patches_perm
+                [i * self.patch_dim_padded..i * self.patch_dim_padded + patch_dim]
+                .copy_from_slice(
+                    &input.patches[orig * patch_dim..(orig + 1) * patch_dim],
+                );
             pos_perm[i * h..(i + 1) * h]
                 .copy_from_slice(&pos_raster[orig * h..(orig + 1) * h]);
         }
@@ -1152,9 +1160,8 @@ impl GlimmerVision {
         }
 
         let ffn_chunk = n_tok.min(FFN_CHUNK);
-        let xb_len = (n_tok * self.patch_dim_padded)
-            .max(n_tok * h)
-            .max(ffn_chunk * ff_dim);
+        let xb_len =
+            (n_tok * self.patch_dim_padded).max(n_tok * h).max(ffn_chunk * ff_dim);
 
         let h_perm = {
             let pos_w_t = tensor_from_u32(ctx, &plan.pos_w)?;
@@ -1172,11 +1179,21 @@ impl GlimmerVision {
 
             // Patch projection + 2D learned position embedding + pre-LN -> x.
             let init_x = || -> Result<()> {
-                let patches_t =
-                    Tensor::from_f32(ctx, &patches_perm, &[n_tok * self.patch_dim_padded])?;
+                let patches_t = Tensor::from_f32(
+                    ctx,
+                    &patches_perm,
+                    &[n_tok * self.patch_dim_padded],
+                )?;
                 let pos_t = Tensor::from_f32(ctx, &pos_perm, &[n_tok * h])?;
                 let p = ctx.begin_concurrent()?;
-                project_rows(ctx, &p, &patches_t, &xb, &[(&self.patch_proj, &h_buf)], n_tok)?;
+                project_rows(
+                    ctx,
+                    &p,
+                    &patches_t,
+                    &xb,
+                    &[(&self.patch_proj, &h_buf)],
+                    n_tok,
+                )?;
                 dispatch_bias_add(ctx, &p, &h_buf, &pos_t, 1, n_tok * h)?;
                 dispatch_layernorm(
                     ctx,
@@ -1193,7 +1210,10 @@ impl GlimmerVision {
             };
             init_x()?;
 
-            let run_gpu_ffn = |p: &ComputePass<'_>, l: &VisionLayer, rows: usize| -> Result<()> {
+            let run_gpu_ffn = |p: &ComputePass<'_>,
+                               l: &VisionLayer,
+                               rows: usize|
+             -> Result<()> {
                 for off in (0..rows).step_by(ffn_chunk) {
                     let m = (rows - off).min(ffn_chunk);
                     let h_s = h_buf.view(off * h, &[m * h])?;
@@ -1216,14 +1236,7 @@ impl GlimmerVision {
                         let l = &self.layers[il];
                         // LN1 + Q/K/V projections + biases + 2D RoPE
                         dispatch_layernorm(
-                            ctx,
-                            &p,
-                            &x,
-                            &l.ln1_w,
-                            &l.ln1_b,
-                            &h_buf,
-                            n_tok,
-                            h,
+                            ctx, &p, &x, &l.ln1_w, &l.ln1_b, &h_buf, n_tok, h,
                             cfg.ln_eps,
                         )?;
                         project_rows(
@@ -1249,8 +1262,11 @@ impl GlimmerVision {
                             cfg.n_head,
                             cfg.head_dim,
                         )?;
-                        let bounds =
-                            if cfg.is_global_layer(il) { &global_b_t } else { &sparse_b_t };
+                        let bounds = if cfg.is_global_layer(il) {
+                            &global_b_t
+                        } else {
+                            &sparse_b_t
+                        };
                         dispatch_attn(
                             ctx,
                             &p,
@@ -1269,14 +1285,7 @@ impl GlimmerVision {
 
                         // LN2 + chunked FFN (up -> bias+gelu_erf -> down -> bias+residual)
                         dispatch_layernorm(
-                            ctx,
-                            &p,
-                            &x,
-                            &l.ln2_w,
-                            &l.ln2_b,
-                            &h_buf,
-                            n_tok,
-                            h,
+                            ctx, &p, &x, &l.ln2_w, &l.ln2_b, &h_buf, n_tok, h,
                             cfg.ln_eps,
                         )?;
                         run_gpu_ffn(&p, l, n_tok)?;
@@ -1302,7 +1311,8 @@ impl GlimmerVision {
             let mut ane_done = false;
             #[cfg(target_os = "linux")]
             if let Some(ane) = self.ane.as_ref().filter(|a| {
-                a.has_any_healthy() && (!a.mode.is_hybrid() || a.hybrid_ane_rows(n_tok) > 0)
+                a.has_any_healthy()
+                    && (!a.mode.is_hybrid() || a.hybrid_ane_rows(n_tok) > 0)
             }) {
                 match (|| -> Result<()> {
                     let mut ring = super::vision_ane::AneGlimmerVision::new_ring();
@@ -1311,14 +1321,7 @@ impl GlimmerVision {
                     for il in 0..cfg.n_layer {
                         let l = &self.layers[il];
                         dispatch_layernorm(
-                            ctx,
-                            &p,
-                            &x,
-                            &l.ln1_w,
-                            &l.ln1_b,
-                            &h_buf,
-                            n_tok,
-                            h,
+                            ctx, &p, &x, &l.ln1_w, &l.ln1_b, &h_buf, n_tok, h,
                             cfg.ln_eps,
                         )?;
                         if n_ane > 0 && ane.has_qkv(il) {
@@ -1347,8 +1350,12 @@ impl GlimmerVision {
                                         &[(&l.q, &qg), (&l.k, &kg), (&l.v, &vg)],
                                         n_gpu,
                                     )?;
-                                    dispatch_bias_add(ctx, pass, &qg, &l.q_b, n_gpu, h)?;
-                                    dispatch_bias_add(ctx, pass, &kg, &l.k_b, n_gpu, h)?;
+                                    dispatch_bias_add(
+                                        ctx, pass, &qg, &l.q_b, n_gpu, h,
+                                    )?;
+                                    dispatch_bias_add(
+                                        ctx, pass, &kg, &l.k_b, n_gpu, h,
+                                    )?;
                                     dispatch_bias_add(ctx, pass, &vg, &l.v_b, n_gpu, h)
                                 },
                             )?;
@@ -1381,8 +1388,11 @@ impl GlimmerVision {
                             cfg.n_head,
                             cfg.head_dim,
                         )?;
-                        let bounds =
-                            if cfg.is_global_layer(il) { &global_b_t } else { &sparse_b_t };
+                        let bounds = if cfg.is_global_layer(il) {
+                            &global_b_t
+                        } else {
+                            &sparse_b_t
+                        };
                         dispatch_attn(
                             ctx,
                             &p,
@@ -1396,21 +1406,24 @@ impl GlimmerVision {
                             cfg.head_dim,
                         )?;
                         if !ane.mode.is_hybrid() && ane.has_wo(il) {
-                            p = ane.run_wo_full(ctx, p, &mut ring, il, &h_buf, &q, n_tok, h)?;
-                            dispatch_bias_residual(ctx, &p, &x, &q, &self.zeros_h, n_tok, h)?;
+                            p = ane.run_wo_full(
+                                ctx, p, &mut ring, il, &h_buf, &q, n_tok, h,
+                            )?;
+                            dispatch_bias_residual(
+                                ctx,
+                                &p,
+                                &x,
+                                &q,
+                                &self.zeros_h,
+                                n_tok,
+                                h,
+                            )?;
                         } else {
                             project_rows(ctx, &p, &h_buf, &xb, &[(&l.o, &q)], n_tok)?;
                             dispatch_bias_residual(ctx, &p, &x, &q, &l.o_b, n_tok, h)?;
                         }
                         dispatch_layernorm(
-                            ctx,
-                            &p,
-                            &x,
-                            &l.ln2_w,
-                            &l.ln2_b,
-                            &h_buf,
-                            n_tok,
-                            h,
+                            ctx, &p, &x, &l.ln2_w, &l.ln2_b, &h_buf, n_tok, h,
                             cfg.ln_eps,
                         )?;
                         if n_ane > 0 && ane.has_ff_mlp(il) {
@@ -1439,8 +1452,18 @@ impl GlimmerVision {
                                 h,
                             )?;
                         } else if !ane.mode.is_hybrid() && ane.has_ff_mlp(il) {
-                            p = ane.run_ff_full(ctx, p, &mut ring, il, &h_buf, &q, n_tok, h)?;
-                            dispatch_bias_residual(ctx, &p, &x, &q, &self.zeros_h, n_tok, h)?;
+                            p = ane.run_ff_full(
+                                ctx, p, &mut ring, il, &h_buf, &q, n_tok, h,
+                            )?;
+                            dispatch_bias_residual(
+                                ctx,
+                                &p,
+                                &x,
+                                &q,
+                                &self.zeros_h,
+                                n_tok,
+                                h,
+                            )?;
                         } else {
                             run_gpu_ffn(&p, l, n_tok)?;
                         }

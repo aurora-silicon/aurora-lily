@@ -141,10 +141,7 @@ impl EmbeddingTokenizer {
     }
 
     #[doc(hidden)]
-    pub fn from_raw_parts(
-        mut inner: tokenizers::Tokenizer,
-        cfg: &Config,
-    ) -> Self {
+    pub fn from_raw_parts(mut inner: tokenizers::Tokenizer, cfg: &Config) -> Self {
         let d = MultimodalTokens::default();
         let mm = MultimodalTokens {
             boi: inner.token_to_id("<|image>").unwrap_or(d.boi),

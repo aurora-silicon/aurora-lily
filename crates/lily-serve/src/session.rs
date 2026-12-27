@@ -104,9 +104,7 @@ use super::transcript::{
     DivergenceKind, PrefixDivergence, RETOKENIZATION_BOUNDARY_SLACK, TokenDecoder,
     TurnMarkers, classify_prefix_divergence,
 };
-use lily::engine::{
-    DecodeStateApi, LanguageModel, Segment, SnapshotApi, write_layout,
-};
+use lily::engine::{DecodeStateApi, LanguageModel, Segment, SnapshotApi, write_layout};
 use lily::generate::DecodeCheckpointer;
 use lily::metal::MetalContext;
 use lily::qwen4exp::ImageSpan;

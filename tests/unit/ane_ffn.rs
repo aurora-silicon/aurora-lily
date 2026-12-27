@@ -550,10 +550,7 @@ fn drain_ane_fence_and_pending_ring_drop_quarantine_only_failed_fences() {
         assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
         let byte = [1u8];
         // SAFETY: valid write end fd.
-        assert_eq!(
-            unsafe { libc::write(fds[1], byte.as_ptr().cast(), byte.len()) },
-            1
-        );
+        assert_eq!(unsafe { libc::write(fds[1], byte.as_ptr().cast(), byte.len()) }, 1);
         // SAFETY: valid write end fd.
         unsafe { libc::close(fds[1]) };
         // SAFETY: `fds[0]` is a newly created owned fd.
@@ -862,8 +859,9 @@ fn h17_nano_gdp_timing() -> Result<()> {
 #[ignore]
 fn fused_quant_gelu_mlp_silicon_parity_and_bench() -> Result<()> {
     let devs = probe_devices()?;
-    let Some(dev) =
-        devs.into_iter().find(|d| d.abi_version == DRM_ANE_ABI_V3 && d.wedged != Some(true))
+    let Some(dev) = devs
+        .into_iter()
+        .find(|d| d.abi_version == DRM_ANE_ABI_V3 && d.wedged != Some(true))
     else {
         eprintln!("no ABI v3 ANE device");
         return Ok(());
@@ -894,7 +892,8 @@ fn fused_quant_gelu_mlp_silicon_parity_and_bench() -> Result<()> {
             for o in 0..mid_c {
                 let mut acc = f64::from(b_up[o]);
                 for ci in 0..in_c {
-                    acc += f64::from(x[row * in_c + ci]) * f64::from(w_up[o * in_c + ci]);
+                    acc +=
+                        f64::from(x[row * in_c + ci]) * f64::from(w_up[o * in_c + ci]);
                 }
                 // Abramowitz-Stegun erf matching gelu_erf
                 let a = (acc * inv_sqrt2).abs();
@@ -902,7 +901,8 @@ fn fused_quant_gelu_mlp_silicon_parity_and_bench() -> Result<()> {
                 let poly = t
                     * (0.254829592
                         + t * (-0.284496736
-                            + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+                            + t * (1.421413741
+                                + t * (-1.453152027 + t * 1.061405429))));
                 let erf = (1.0 - poly * (-a * a).exp()).copysign(acc);
                 mid[o] = 0.5 * acc * (1.0 + erf);
             }

@@ -422,21 +422,13 @@ impl AneVisionAccel {
 
         let mut projector = None;
         if !stopped {
-            let mm1_w = read_f32(g, "mm.1.weight")
-                .or_else(|_| read_f32(g, "mm.0.weight"))?;
+            let mm1_w =
+                read_f32(g, "mm.1.weight").or_else(|_| read_f32(g, "mm.0.weight"))?;
             let mm2_w = read_f32(g, "mm.2.weight")?;
             let fused_proj = if !force_no_subgraph {
                 compile_gelu_mlp_weights(
-                    chip,
-                    quant,
-                    chunk_m,
-                    merged_dim,
-                    merged_dim,
-                    proj_dim,
-                    &mm1_w,
-                    None,
-                    &mm2_w,
-                    None,
+                    chip, quant, chunk_m, merged_dim, merged_dim, proj_dim, &mm1_w,
+                    None, &mm2_w, None,
                 )
                 .ok()
             } else {
@@ -466,44 +458,34 @@ impl AneVisionAccel {
             }
             if projector.is_none()
                 && let (Ok(mm1_hwx), Ok(mm2_hwx)) = (
-                compile_weights_with_bias(
-                    chip,
-                    quant,
-                    chunk_m,
-                    merged_dim,
-                    merged_dim,
-                    &mm1_w,
-                    None,
-                ),
-                compile_weights_with_bias(
-                    chip,
-                    quant,
-                    chunk_m,
-                    merged_dim,
-                    proj_dim,
-                    &mm2_w,
-                    None,
-                ),
-            ) && let (Ok(mm1_lin), Ok(mm2_lin)) = (
-                AneLinear::load_hwx(
-                    ctx,
-                    &dev.path,
-                    &mm1_hwx,
-                    chunk_m,
-                    merged_dim,
-                    merged_dim,
-                    dmabuf_sync,
-                ),
-                AneLinear::load_hwx(
-                    ctx,
-                    &dev.path,
-                    &mm2_hwx,
-                    chunk_m,
-                    merged_dim,
-                    proj_dim,
-                    dmabuf_sync,
-                ),
-            ) {
+                    compile_weights_with_bias(
+                        chip, quant, chunk_m, merged_dim, merged_dim, &mm1_w, None,
+                    ),
+                    compile_weights_with_bias(
+                        chip, quant, chunk_m, merged_dim, proj_dim, &mm2_w, None,
+                    ),
+                )
+                && let (Ok(mm1_lin), Ok(mm2_lin)) = (
+                    AneLinear::load_hwx(
+                        ctx,
+                        &dev.path,
+                        &mm1_hwx,
+                        chunk_m,
+                        merged_dim,
+                        merged_dim,
+                        dmabuf_sync,
+                    ),
+                    AneLinear::load_hwx(
+                        ctx,
+                        &dev.path,
+                        &mm2_hwx,
+                        chunk_m,
+                        merged_dim,
+                        proj_dim,
+                        dmabuf_sync,
+                    ),
+                )
+            {
                 let pair = AneGeluMlp::Pair(mm1_lin, Box::new(mm2_lin));
                 projector = Some(std::cell::RefCell::new(pair));
                 loaded_projs += 2;
@@ -580,7 +562,8 @@ impl AneVisionAccel {
         while start < rows {
             let m = (rows - start).min(self.chunk_m);
             let tx_view = tx.view(0, &[m, h])?;
-            tx_view.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            tx_view
+                .write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
@@ -633,7 +616,8 @@ impl AneVisionAccel {
         while start < rows {
             let m = (rows - start).min(self.chunk_m);
             let tx_view = tx.view(0, &[m, h])?;
-            tx_view.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            tx_view
+                .write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
@@ -682,7 +666,8 @@ impl AneVisionAccel {
         while start < rows {
             let m = (rows - start).min(self.chunk_m);
             let tx_view = tx.view(0, &[m, h])?;
-            tx_view.write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
+            tx_view
+                .write_bytes(bytemuck::cast_slice(&x[start * h..(start + m) * h]))?;
             let pass = ctx.begin()?;
             pass.set_short();
             let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
@@ -1286,8 +1271,13 @@ impl Inkling2Vision {
 
         #[cfg(target_os = "linux")]
         if let Some(ane) = &self.ane
-            && let Some(proj_tensor) =
-                ane.run_projector(ctx, &merged, n_merged, merged_dim, self.cfg.proj_dim)?
+            && let Some(proj_tensor) = ane.run_projector(
+                ctx,
+                &merged,
+                n_merged,
+                merged_dim,
+                self.cfg.proj_dim,
+            )?
         {
             return Ok(proj_tensor);
         }

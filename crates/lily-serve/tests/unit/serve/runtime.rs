@@ -143,10 +143,8 @@ fn thinking_values_are_checked_by_the_flags_own_parsers() {
     {
         let expected = format!(
             "{:#}",
-            crate::api::check_tool_turn_factor(
-                value.as_f64().unwrap_or(f64::NAN)
-            )
-            .unwrap_err()
+            crate::api::check_tool_turn_factor(value.as_f64().unwrap_or(f64::NAN))
+                .unwrap_err()
         );
         assert_eq!(refused("thinking_budget_tool_turn_factor", value), expected);
         assert_eq!(

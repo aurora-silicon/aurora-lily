@@ -32,7 +32,8 @@ mod linux {
         HwxSections, probe_devices,
     };
     use lily::ane_ffn::{
-        AneLinear, AneQuant, DEFAULT_PENDING_RING, PendingRing, compile_weights_with_bias,
+        AneLinear, AneQuant, DEFAULT_PENDING_RING, PendingRing,
+        compile_weights_with_bias,
     };
     use lily::ane_hwx::{
         WeightMatrix, compile_gelu_mlp, compile_linear_fp16, compile_linear_int4,
@@ -867,8 +868,8 @@ mod linux {
                 {
                     let in_dmabuf = prog.export_surface_dmabuf(in_idx, true)?;
                     let out_dmabuf = prog.export_surface_dmabuf(out_idx, false)?;
-                    let gpu_ane_in = ctx
-                        .import_dma_buf_device_only(in_dmabuf, in_map.mapped_len())?;
+                    let gpu_ane_in =
+                        ctx.import_dma_buf_device_only(in_dmabuf, in_map.mapped_len())?;
                     let gpu_ane_out = ctx
                         .import_dma_buf_device_only(out_dmabuf, out_map.mapped_len())?;
 
@@ -1044,8 +1045,7 @@ mod linux {
         let poly = t
             * (0.254829592
                 + t * (-0.284496736
-                    + t * (1.421413741
-                        + t * (-1.453152027 + t * 1.061405429))));
+                    + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
         let erf = sign * (1.0 - poly * (-a * a).exp());
         0.5 * x * (1.0 + erf)
     }
@@ -1072,16 +1072,17 @@ mod linux {
                 "SwiGLU FFN requires out_c == in_c (got in_c={in_c}, out_c={out_c})"
             );
         }
-        let checked_alloc_len = |count: usize, elem_bytes: usize, label: &str| -> Result<usize> {
-            let bytes = count
-                .checked_mul(elem_bytes)
-                .ok_or_else(|| anyhow!("{label} byte size overflow ({count} x {elem_bytes})"))?;
-            ensure!(
-                bytes <= isize::MAX as usize,
-                "{label} byte size {bytes} exceeds maximum allocation"
-            );
-            Ok(count)
-        };
+        let checked_alloc_len =
+            |count: usize, elem_bytes: usize, label: &str| -> Result<usize> {
+                let bytes = count.checked_mul(elem_bytes).ok_or_else(|| {
+                    anyhow!("{label} byte size overflow ({count} x {elem_bytes})")
+                })?;
+                ensure!(
+                    bytes <= isize::MAX as usize,
+                    "{label} byte size {bytes} exceeds maximum allocation"
+                );
+                Ok(count)
+            };
         let x_len = checked_alloc_len(
             m.checked_mul(in_c)
                 .ok_or_else(|| anyhow!("input size overflow ({m} x {in_c})"))?,
@@ -1089,16 +1090,16 @@ mod linux {
             "subgraph input",
         )?;
         let w1_len = checked_alloc_len(
-            mid_c
-                .checked_mul(in_c)
-                .ok_or_else(|| anyhow!("up/gate weight size overflow ({mid_c} x {in_c})"))?,
+            mid_c.checked_mul(in_c).ok_or_else(|| {
+                anyhow!("up/gate weight size overflow ({mid_c} x {in_c})")
+            })?,
             std::mem::size_of::<f32>(),
             "subgraph up/gate weights",
         )?;
         let w2_len = checked_alloc_len(
-            out_c
-                .checked_mul(mid_c)
-                .ok_or_else(|| anyhow!("down weight size overflow ({out_c} x {mid_c})"))?,
+            out_c.checked_mul(mid_c).ok_or_else(|| {
+                anyhow!("down weight size overflow ({out_c} x {mid_c})")
+            })?,
             std::mem::size_of::<f32>(),
             "subgraph down weights",
         )?;
@@ -1108,7 +1109,11 @@ mod linux {
             std::mem::size_of::<f32>(),
             "subgraph output",
         )?;
-        let _ = checked_alloc_len(mid_c, std::mem::size_of::<f64>(), "subgraph mid buffer")?;
+        let _ = checked_alloc_len(
+            mid_c,
+            std::mem::size_of::<f64>(),
+            "subgraph mid buffer",
+        )?;
         let _ = checked_alloc_len(out_c, std::mem::size_of::<f32>(), "subgraph bias")?;
         let dev_info = match device {
             Some(p) => lily::ane::probe_device(&p)?
@@ -1140,23 +1145,20 @@ mod linux {
         let x_f16: Vec<u16> = (0..x_len)
             .map(|i| f16::from_f32(det_val(i as u64 ^ 0x1111, 0.5)).to_bits())
             .collect();
-        let x_f32: Vec<f32> = x_f16.iter().map(|&h| f16::from_bits(h).to_f32()).collect();
+        let x_f32: Vec<f32> =
+            x_f16.iter().map(|&h| f16::from_bits(h).to_f32()).collect();
 
         let w1_scale = 1.0 / (in_c as f32).sqrt();
         let w2_scale = 1.0 / (mid_c as f32).sqrt();
         let w_gate_f32: Vec<f32> = if matches!(kind, SubgraphKind::Swiglu) {
-            (0..w1_len)
-                .map(|i| det_val(i as u64 ^ 0x2222_0001, w1_scale))
-                .collect()
+            (0..w1_len).map(|i| det_val(i as u64 ^ 0x2222_0001, w1_scale)).collect()
         } else {
             Vec::new()
         };
-        let w_up_f32: Vec<f32> = (0..w1_len)
-            .map(|i| det_val(i as u64 ^ 0x3333_0001, w1_scale))
-            .collect();
-        let w_down_f32: Vec<f32> = (0..w2_len)
-            .map(|i| det_val(i as u64 ^ 0x4444_0001, w2_scale))
-            .collect();
+        let w_up_f32: Vec<f32> =
+            (0..w1_len).map(|i| det_val(i as u64 ^ 0x3333_0001, w1_scale)).collect();
+        let w_down_f32: Vec<f32> =
+            (0..w2_len).map(|i| det_val(i as u64 ^ 0x4444_0001, w2_scale)).collect();
         let b_up_f32: Option<Vec<f32>> =
             (matches!(kind, SubgraphKind::GeluMlp) && with_bias).then(|| {
                 (0..mid_c).map(|o| det_val(o as u64 ^ 0x5555_0001, 0.125)).collect()
@@ -1182,8 +1184,12 @@ mod linux {
             fn as_wm<'a>(&'a self, bias: Option<&'a [u16]>) -> WeightMatrix<'a> {
                 match self {
                     Self::Fp16(h) => WeightMatrix::Fp16 { weights: h, bias },
-                    Self::Int8(c, s) => WeightMatrix::Int8 { codes: c, scales: s, bias },
-                    Self::Int4(c, s) => WeightMatrix::Int4 { codes: c, scales: s, bias },
+                    Self::Int8(c, s) => {
+                        WeightMatrix::Int8 { codes: c, scales: s, bias }
+                    }
+                    Self::Int4(c, s) => {
+                        WeightMatrix::Int4 { codes: c, scales: s, bias }
+                    }
                 }
             }
         }
@@ -1291,8 +1297,7 @@ mod linux {
         unpack_fp16_surface(unsafe { out_map.as_slice() }, m, out_c, &mut ane_out_f16)?;
 
         // Check evenly spaced rows against exact CPU f64 reference.
-        let work_per_row =
-            in_c.saturating_add(out_c).saturating_mul(mid_c).max(1);
+        let work_per_row = in_c.saturating_add(out_c).saturating_mul(mid_c).max(1);
         let max_verify_rows = (32_000_000usize / work_per_row).max(4).min(m);
         let verify_rows: Vec<usize> = if max_verify_rows >= m {
             (0..m).collect()
@@ -1349,7 +1354,8 @@ mod linux {
                 if let Some(b) = &b_down_f16 {
                     acc += f64::from(f16::from_bits(b[o]).to_f32());
                 }
-                let got = f64::from(f16::from_bits(ane_out_f16[row * out_c + o]).to_f32());
+                let got =
+                    f64::from(f16::from_bits(ane_out_f16[row * out_c + o]).to_f32());
                 let abs_e = (got - acc).abs();
                 max_abs_err = max_abs_err.max(abs_e);
                 sum_sq_err += abs_e * abs_e;
@@ -1371,10 +1377,13 @@ mod linux {
 
         let flops = match kind {
             SubgraphKind::Swiglu => {
-                2.0 * (m as f64) * (2.0 * (in_c as f64) * (mid_c as f64) + (mid_c as f64) * (out_c as f64))
+                2.0 * (m as f64)
+                    * (2.0 * (in_c as f64) * (mid_c as f64)
+                        + (mid_c as f64) * (out_c as f64))
             }
             SubgraphKind::GeluMlp => {
-                2.0 * (m as f64) * ((in_c as f64) * (mid_c as f64) + (mid_c as f64) * (out_c as f64))
+                2.0 * (m as f64)
+                    * ((in_c as f64) * (mid_c as f64) + (mid_c as f64) * (out_c as f64))
             }
         };
         for _ in 0..2 {
@@ -1485,37 +1494,35 @@ mod linux {
                     dmabuf_sync,
                 )?;
                 let ty_split = Tensor::zeros(&ctx, &[m, out_c], DType::F32)?;
-                let run_split =
-                    |u: &mut AneLinear, d: &mut AneLinear| -> Result<()> {
-                        let pass = ctx.begin()?;
-                        pass.set_short();
-                        let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
-                        let next = AneLinear::run_gelu_erf_pair(
-                            u,
-                            d,
-                            &ctx,
-                            pass,
-                            &mut ring,
-                            |c| {
-                                let p = c.begin()?;
-                                p.set_short();
-                                Ok(p)
-                            },
-                            &tx,
-                            &ty_split,
-                            m,
-                        )?;
-                        ring.push(next.commit()?)?;
-                        ring.wait_all()
-                    };
+                let run_split = |u: &mut AneLinear, d: &mut AneLinear| -> Result<()> {
+                    let pass = ctx.begin()?;
+                    pass.set_short();
+                    let mut ring = PendingRing::new(DEFAULT_PENDING_RING);
+                    let next = AneLinear::run_gelu_erf_pair(
+                        u,
+                        d,
+                        &ctx,
+                        pass,
+                        &mut ring,
+                        |c| {
+                            let p = c.begin()?;
+                            p.set_short();
+                            Ok(p)
+                        },
+                        &tx,
+                        &ty_split,
+                        m,
+                    )?;
+                    ring.push(next.commit()?)?;
+                    ring.wait_all()
+                };
                 run_split(&mut up_lin, &mut down_lin)?;
                 run_split(&mut up_lin, &mut down_lin)?;
                 let t_s = Instant::now();
                 for _ in 0..iters {
                     run_split(&mut up_lin, &mut down_lin)?;
                 }
-                let split_us =
-                    t_s.elapsed().as_secs_f64() * 1e6 / iters.max(1) as f64;
+                let split_us = t_s.elapsed().as_secs_f64() * 1e6 / iters.max(1) as f64;
                 println!(
                     "Unfused 2-prog GELU MLP e2e ({iters} iters): mean={split_us:.1} us (fused speedup={:.2}x)",
                     split_us / fused_us.max(1e-6),
@@ -1533,7 +1540,8 @@ mod linux {
     ) -> Result<()> {
         let ctx = MetalContext::new().context("initializing Vulkan context")?;
         let t0 = Instant::now();
-        let vision = lily::inkling2::vision::Inkling2Vision::load(&ctx, &mmproj, text_hidden)?;
+        let vision =
+            lily::inkling2::vision::Inkling2Vision::load(&ctx, &mmproj, text_hidden)?;
         let load_s = t0.elapsed().as_secs_f64();
         let patch_size = vision.cfg.patch_size;
         let image_size = vision.cfg.image_size;
@@ -1545,14 +1553,17 @@ mod linux {
         let patch_dim = patch_size
             .checked_mul(patch_size)
             .and_then(|v| v.checked_mul(3))
-            .ok_or_else(|| anyhow!("vision patch_dim overflow for patch_size={patch_size}"))?;
-        let total_patch_elems = grid
-            .checked_mul(grid)
-            .and_then(|v| v.checked_mul(patch_dim))
-            .ok_or_else(|| anyhow!("vision patches len overflow ({grid}x{grid}x{patch_dim})"))?;
-        let total_patch_bytes = total_patch_elems
-            .checked_mul(std::mem::size_of::<f32>())
-            .ok_or_else(|| anyhow!("vision patches byte size overflow ({total_patch_elems})"))?;
+            .ok_or_else(|| {
+                anyhow!("vision patch_dim overflow for patch_size={patch_size}")
+            })?;
+        let total_patch_elems =
+            grid.checked_mul(grid).and_then(|v| v.checked_mul(patch_dim)).ok_or_else(
+                || anyhow!("vision patches len overflow ({grid}x{grid}x{patch_dim})"),
+            )?;
+        let total_patch_bytes =
+            total_patch_elems.checked_mul(std::mem::size_of::<f32>()).ok_or_else(
+                || anyhow!("vision patches byte size overflow ({total_patch_elems})"),
+            )?;
         ensure!(
             total_patch_bytes <= isize::MAX as usize,
             "vision patches byte size {total_patch_bytes} exceeds maximum allocation"
@@ -1584,7 +1595,12 @@ mod linux {
         for r in 0..runs {
             let ts = Instant::now();
             let _ = vision.encode(&ctx, &patches, grid, grid)?;
-            println!("run {r}: encode {}x{} in {:.3}s", grid, grid, ts.elapsed().as_secs_f64());
+            println!(
+                "run {r}: encode {}x{} in {:.3}s",
+                grid,
+                grid,
+                ts.elapsed().as_secs_f64()
+            );
         }
         Ok(())
     }

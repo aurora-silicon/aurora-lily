@@ -590,8 +590,8 @@ fn the_kernel_keeps_pinned_memory_resident() {
     let bufs = buffers(&ctx);
     let payload: u64 = bufs.iter().map(|b| b.length() as u64).sum();
     let before = kernel_kept_bytes();
-    let mut pin =
-        WeightPin::new(bufs.clone(), PinDecision::Pin, 60, normal_pressure).expect("pin");
+    let mut pin = WeightPin::new(bufs.clone(), PinDecision::Pin, 60, normal_pressure)
+        .expect("pin");
     assert!(pin.before_request(Instant::now()).pinned());
     assert!(wired(&bufs).into_iter().all(|held| held));
     let pinned = kernel_kept_bytes();

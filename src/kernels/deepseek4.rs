@@ -60,7 +60,10 @@ pub fn x_f16_iq2(
 ) -> Result<()> {
     check(&[x], DType::F32)?;
     check(&[out], DType::F16)?;
-    ensure!(k.is_multiple_of(8) && x.numel() >= m * k && out.numel() >= m * k, "f16 activations");
+    ensure!(
+        k.is_multiple_of(8) && x.numel() >= m * k && out.numel() >= m * k,
+        "f16 activations"
+    );
     let pipeline = ctx.pipeline("ds4_x_f16_iq2", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -381,7 +384,8 @@ pub fn indexer_scores(
     ensure!(keys.numel() >= n * 128, "indexer keys");
     if m > ATTEND_MU_ABOVE && heads == 64 {
         // A prompt run: the matrix-unit kernel, a threadgroup a row.
-        let pipeline = ctx.pipeline("ds4_indexer_scores_mu", SOURCE, MslVersion::V3_1)?;
+        let pipeline =
+            ctx.pipeline("ds4_indexer_scores_mu", SOURCE, MslVersion::V3_1)?;
         return pass.dispatch_at(
             &pipeline,
             &[q.binding(), w.binding(), keys.binding(), scores.binding()],
@@ -476,7 +480,9 @@ pub fn attend(
     raw: RawWindow,
 ) -> Result<()> {
     let matrix = m > ATTEND_MU_ABOVE && raw.at.is_none() && heads.is_multiple_of(16);
-    attend_with(ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, matrix)
+    attend_with(
+        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, matrix,
+    )
 }
 
 /// [`attend`], on the matrix units or not as `matrix` says (the f32
@@ -498,7 +504,9 @@ pub fn attend_with(
     raw: RawWindow,
     matrix: bool,
 ) -> Result<()> {
-    attend_inner(ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, matrix, None)
+    attend_inner(
+        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, matrix, None,
+    )
 }
 
 /// What [`attend_prompt`] folds into the matrix-unit attention: the RoPE
@@ -569,7 +577,9 @@ pub fn attend_fused(
     fuse: PromptFuse<'_>,
 ) -> Result<()> {
     let raw = RawWindow::MODEL;
-    attend_fused_raw(ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, fuse)
+    attend_fused_raw(
+        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, fuse,
+    )
 }
 
 /// [`attend_fused`], on the matrix units or not as `matrix` says (wide verify
@@ -630,7 +640,20 @@ pub fn attend_fused_raw(
 ) -> Result<()> {
     let matrix = m > ATTEND_MU_ABOVE && raw.at.is_none() && heads.is_multiple_of(16);
     attend_inner(
-        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, matrix, Some(fuse),
+        ctx,
+        pass,
+        q,
+        kv_run,
+        ring,
+        comp,
+        sinks,
+        out,
+        m,
+        heads,
+        pos0,
+        raw,
+        matrix,
+        Some(fuse),
     )
 }
 
@@ -659,7 +682,11 @@ fn attend_inner(
     check(&[out], if matrix && fuse.is_some() { DType::BF16 } else { DType::F32 })?;
     if let Some(f) = fuse {
         check(&[f.table], DType::F32)?;
-        ensure!(f.table.numel() >= (f.t0 + m) * 64, "RoPE table of {}", f.table.numel());
+        ensure!(
+            f.table.numel() >= (f.t0 + m) * 64,
+            "RoPE table of {}",
+            f.table.numel()
+        );
     }
     if let Some(at) = raw.at {
         ensure!(at >= pos0 && raw.lo <= at, "raw window at {at}");

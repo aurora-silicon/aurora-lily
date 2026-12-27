@@ -129,7 +129,10 @@ pub fn copy_row<'t>(
             &pipeline,
             &[src.binding(), dst.binding()],
             &[Param::U32(vec4s as u32), Param::U32(rows as u32), row.param()],
-            Grid::Threads { grid: (threads, 1, 1), threadgroup: (256.min(threads), 1, 1) },
+            Grid::Threads {
+                grid: (threads, 1, 1),
+                threadgroup: (256.min(threads), 1, 1),
+            },
         );
     }
     let pipeline = ctx.pipeline("copy_row_u32", SOURCE, MslVersion::V3_1)?;
@@ -206,7 +209,8 @@ pub fn spec_draft_gate_indirect(
         indirect_out.dtype() == DType::U32 && indirect_out.numel() >= 3,
         "indirect_out must hold 3 U32 words"
     );
-    let pipeline = ctx.pipeline("spec_draft_gate_indirect", SOURCE, MslVersion::V3_1)?;
+    let pipeline =
+        ctx.pipeline("spec_draft_gate_indirect", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &pipeline,
         &[draft_probs.binding(), indirect_out.binding()],

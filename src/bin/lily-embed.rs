@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
+use lily::base64::encode_base64;
 use lily::embeddinggemma2::config::Config;
 use lily::embeddinggemma2::media::{
     AudioMelChunk, DecodedVideo, ImageLimits, VideoOptions, VisionInput,
@@ -24,7 +25,6 @@ use lily::embeddinggemma2::multimodal::{
 };
 use lily::gguf::Gguf;
 use lily::metal::MetalContext;
-use lily::base64::encode_base64;
 use rayon::prelude::*;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]

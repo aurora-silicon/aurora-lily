@@ -3,11 +3,11 @@
 //! from speculative turns and looks for exact suffixes while a step runs.
 
 use super::*;
+use anyhow::Context as _;
 use lily::engine::VerifyBlock;
 use lily::spec::control::{
     ContextCopy, context_copy_env, trace_spec_env, verified_prefix,
 };
-use anyhow::Context as _;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Policy {

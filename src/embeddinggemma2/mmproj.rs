@@ -147,7 +147,8 @@ impl VisionConfig {
             pos.dims
         );
         let pos_size = pos.dims[1] as usize;
-        let has_std = g.tensor("v.std_bias").is_some() || g.tensor("v.std_scale").is_some();
+        let has_std =
+            g.tensor("v.std_bias").is_some() || g.tensor("v.std_scale").is_some();
 
         let c = Self {
             n_layer,

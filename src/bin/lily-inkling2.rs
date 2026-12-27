@@ -425,15 +425,13 @@ fn run() -> Result<()> {
         }
         Cmd::Profile { iters, kernel_profile, ctx_len } => {
             ensure!(ctx_len >= 1, "ctx_len must be >= 1");
-            let ids: Vec<u32> = (0..ctx_len).map(|i| (100 + (i % 1000)) as u32).collect();
+            let ids: Vec<u32> =
+                (0..ctx_len).map(|i| (100 + (i % 1000)) as u32).collect();
             let extra = if kernel_profile { 128 } else { iters + 128 };
             let mut state = model.new_state(&ctx, ctx_len + extra)?;
             let mut scratch = model.new_scratch_with_capacity(&ctx, prefill_rows)?;
-            let min_extra = if kernel_profile {
-                4 + model.max_drafts()
-            } else {
-                iters + 1
-            };
+            let min_extra =
+                if kernel_profile { 4 + model.max_drafts() } else { iters + 1 };
             ensure!(
                 ctx_len + min_extra <= state.capacity(),
                 "ctx_len={ctx_len} leaves fewer than {min_extra} KV slots below capacity {}",
@@ -443,9 +441,8 @@ fn run() -> Result<()> {
             let params = SamplingParams::greedy();
             if kernel_profile {
                 // Warmup one short forward first so pipelines are compiled.
-                let warm_ids: Vec<u32> = (0..prefill_rows.min(ctx_len))
-                    .map(|i| (100 + i) as u32)
-                    .collect();
+                let warm_ids: Vec<u32> =
+                    (0..prefill_rows.min(ctx_len)).map(|i| (100 + i) as u32).collect();
                 model.prefill(
                     &ctx,
                     &mut state,

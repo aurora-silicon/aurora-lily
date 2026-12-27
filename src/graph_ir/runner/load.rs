@@ -2029,11 +2029,16 @@ impl LoadedGraph {
                                 )?);
                             }
                         }
-                        let qkv = LinearWeights::Gguf(GgufLinear { parts: vec![qkv_q] });
-                        let gate = LinearWeights::Gguf(GgufLinear { parts: vec![gate_q] });
-                        let alpha = LinearWeights::Gguf(GgufLinear { parts: vec![alpha_q] });
-                        let beta = LinearWeights::Gguf(GgufLinear { parts: vec![beta_q] });
-                        let out = LinearWeights::Gguf(GgufLinear { parts: vec![out_q] });
+                        let qkv =
+                            LinearWeights::Gguf(GgufLinear { parts: vec![qkv_q] });
+                        let gate =
+                            LinearWeights::Gguf(GgufLinear { parts: vec![gate_q] });
+                        let alpha =
+                            LinearWeights::Gguf(GgufLinear { parts: vec![alpha_q] });
+                        let beta =
+                            LinearWeights::Gguf(GgufLinear { parts: vec![beta_q] });
+                        let out =
+                            LinearWeights::Gguf(GgufLinear { parts: vec![out_q] });
                         max_linear_k = max_linear_k.max(v_dim);
                         max_out_features = max_out_features
                             .max(qkv_dim)

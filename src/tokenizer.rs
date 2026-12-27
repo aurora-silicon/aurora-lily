@@ -728,9 +728,7 @@ impl Tokenizer {
         // `is undefined` defaults apply otherwise.
         let mut extra = serde_json::Map::new();
         // Meta has no off setting. Use its minimum effort for these requests.
-        if self.tool_grammar == ToolGrammar::Glimmer
-            && !chat.enable_thinking
-        {
+        if self.tool_grammar == ToolGrammar::Glimmer && !chat.enable_thinking {
             extra.insert("reasoning_effort".into(), serde_json::json!("low"));
         } else if let Some(effort) = chat.reasoning_effort {
             let effort = self.template_effort(effort).unwrap_or(effort);
@@ -767,9 +765,7 @@ impl Tokenizer {
     /// accepts `low`/`medium`/`xhigh` (`high` -> `xhigh`); Qwen4 accepts
     /// `low`/`high`/`xhigh` (`medium` -> `high`, `high` -> `high`).
     pub fn template_effort(&self, value: &str) -> Option<&'static str> {
-        if self.tool_grammar == ToolGrammar::Glimmer
-            && value == "high"
-        {
+        if self.tool_grammar == ToolGrammar::Glimmer && value == "high" {
             return Some("high");
         }
         if self.effort_has_high {

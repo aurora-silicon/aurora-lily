@@ -734,10 +734,10 @@ impl RuntimeSettings {
 #[cfg(test)]
 pub mod testing {
     use super::*;
-    use lily::kernels::sample::SamplingParams;
     use crate::api::ThinkingDefaults;
     use crate::dashboard::contract::Setting;
     use crate::dashboard::settings::{self, FlagValue};
+    use lily::kernels::sample::SamplingParams;
 
     /// The thinking budget's flag default.
     pub const BUDGET: &str = "low=8000,medium=8000,xhigh=16000";

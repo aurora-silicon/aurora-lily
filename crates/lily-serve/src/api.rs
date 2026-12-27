@@ -564,10 +564,7 @@ pub fn expand_glimmer_placeholders(
         .iter()
         .filter(|m| matches!(m.payload, Gemma4MediaPayload::Image(_)))
         .count();
-    ensure!(
-        n_img == media.len(),
-        "Glimmer only supports image media items"
-    );
+    ensure!(n_img == media.len(), "Glimmer only supports image media items");
     ensure!(
         count(ids.boi) == 0 && count(ids.eoi) == 0,
         "the prompt carries stray <|image_start|> or <|image_end|> delimiter tokens"
@@ -1950,13 +1947,12 @@ impl PreparedEmbedding {
             v.patches.len() * std::mem::size_of::<f32>()
                 + (v.pos_x.len() + v.pos_y.len()) * std::mem::size_of::<u32>()
         };
-        let audio_bytes =
-            |chunks: &[lily::embeddinggemma2::media::AudioMelChunk]| {
-                chunks
-                    .iter()
-                    .map(|c| c.data.len() * std::mem::size_of::<f32>())
-                    .sum::<usize>()
-            };
+        let audio_bytes = |chunks: &[lily::embeddinggemma2::media::AudioMelChunk]| {
+            chunks
+                .iter()
+                .map(|c| c.data.len() * std::mem::size_of::<f32>())
+                .sum::<usize>()
+        };
         match &self.kind {
             PreparedEmbeddingKind::Tokens(_) => 0,
             PreparedEmbeddingKind::Multimodal(inputs) => inputs

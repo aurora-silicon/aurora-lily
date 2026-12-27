@@ -11,9 +11,9 @@ use std::time::Instant;
 use anyhow::{Context as _, Result, ensure};
 use clap::{Parser, Subcommand};
 use lily::engine::{Draw, LanguageModel, LoadOptions, ScratchApi};
+use lily::graph_ir::GraphModel;
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
-use lily::graph_ir::GraphModel;
 use lily::tokenizer::Tokenizer;
 
 #[derive(Parser)]

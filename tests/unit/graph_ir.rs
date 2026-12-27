@@ -1119,10 +1119,8 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
     );
 
     // 5. Embedding checkpoints keep their own model_type and never need --auto-wire.
-    for emb in [
-        crate::embeddinggemma2::config::ARCH,
-        crate::mistral_embed::MODEL_TYPE,
-    ] {
+    for emb in [crate::embeddinggemma2::config::ARCH, crate::mistral_embed::MODEL_TYPE]
+    {
         let dir = TempDir::new(&format!("detect-embed-{emb}"));
         fs::write(
             dir.path().join("config.json"),
@@ -1130,7 +1128,10 @@ fn checkpoint_model_type_routes_builtin_and_graph_ir() {
         )
         .expect("write config");
         assert!(!crate::registry::needs_auto_wire(dir.path()));
-        assert_eq!(crate::registry::checkpoint_model_type(dir.path()).expect("embed"), emb);
+        assert_eq!(
+            crate::registry::checkpoint_model_type(dir.path()).expect("embed"),
+            emb
+        );
     }
 
     // 6. Directory with lily-graph.json and no config.json -> graph_ir.
@@ -3122,9 +3123,8 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
         cached_states: crate::kernels::state_codec::CachedStates::Exact,
         ..LoadOptions::default()
     };
-    let model =
-        GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
-            .expect("load GDN hybrid GraphModel");
+    let model = GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
+        .expect("load GDN hybrid GraphModel");
     assert!(!model.weight_buffers().is_empty());
     let fmt = model.persistence_format().expect("persistence_format");
     assert!(!fmt.is_empty());
@@ -3255,13 +3255,11 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
     let int8_model =
         GraphModel::load_locked(&ctx, tmp.path(), &LoadOptions::default(), || Ok(()))
             .expect("load GDN hybrid GraphModel (int8)");
-    let gdn_snap_state_bytes =
-        crate::kernels::state_codec::state_codec_layer_bytes(
-            (vh * gd) as usize,
-            gd as usize,
-        ) as u64;
-    let gdn_snap_int8 =
-        gdn_snap_state_bytes + gdn_conv_f32_bytes + gdn_conv_bf16_bytes;
+    let gdn_snap_state_bytes = crate::kernels::state_codec::state_codec_layer_bytes(
+        (vh * gd) as usize,
+        gd as usize,
+    ) as u64;
+    let gdn_snap_int8 = gdn_snap_state_bytes + gdn_conv_f32_bytes + gdn_conv_bf16_bytes;
     assert_eq!(
         int8_model.session_bytes(cap, 1),
         Some(
@@ -3275,7 +3273,13 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
         int8_model.new_scratch_with_capacity(&ctx, cap).expect("int8 scratch");
     int8_sc.begin_request();
     int8_model
-        .prefill(&ctx, &mut int8_state, &mut int8_sc, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut int8_state,
+            &mut int8_sc,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("int8 prefill");
     let int8_snap = int8_state.snapshot(&ctx).expect("int8 snapshot");
     assert_eq!(int8_snap.bytes() as u64, gdn_snap_int8);
@@ -4656,9 +4660,8 @@ fn graph_model_continuous_batching_gdn_hybrid() {
         cached_states: crate::kernels::state_codec::CachedStates::Exact,
         ..LoadOptions::default()
     };
-    let model =
-        GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
-            .expect("load GDN hybrid GraphModel");
+    let model = GraphModel::load_locked(&ctx, tmp.path(), &exact_opts, || Ok(()))
+        .expect("load GDN hybrid GraphModel");
     assert_eq!(model.max_batch_rows(), crate::graph_ir::runner::MAX_BATCH_ROWS);
     assert!(model.supports_rows_parking());
     assert!(!model.uses_adaptive_decode());
@@ -4808,10 +4811,7 @@ fn plan_draft_limits_and_mtp_pairs_edge_cases() {
     let huge_mem = 128u64 << 30;
     assert_eq!(plan_draft_limits(false, 4, None, huge_mem), (0, 0));
     assert_eq!(plan_draft_limits(true, 0, None, huge_mem), (0, 0));
-    assert_eq!(
-        plan_draft_limits(true, 4, None, huge_mem),
-        (4, WIDE_MAX_DRAFTS)
-    );
+    assert_eq!(plan_draft_limits(true, 4, None, huge_mem), (4, WIDE_MAX_DRAFTS));
     assert_eq!(
         plan_draft_limits(true, 16, None, huge_mem),
         (MTP_MAX_DRAFTS, WIDE_MAX_DRAFTS)
@@ -4963,10 +4963,7 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
             SyntheticGgufMeta::U32(cfg.n_head_kv as u32),
         ),
         ("qwen35.attention.key_length", SyntheticGgufMeta::U32(cfg.head_dim as u32)),
-        (
-            "qwen35.attention.value_length",
-            SyntheticGgufMeta::U32(cfg.head_dim as u32),
-        ),
+        ("qwen35.attention.value_length", SyntheticGgufMeta::U32(cfg.head_dim as u32)),
         ("qwen35.rope.dimension_count", SyntheticGgufMeta::U32(cfg.rope_dim as u32)),
         ("qwen35.rope.freq_base", SyntheticGgufMeta::F32(cfg.rope_theta)),
         ("qwen35.feed_forward_length", SyntheticGgufMeta::U32(cfg.ff_dense as u32)),
@@ -5247,9 +5244,16 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     // Blocker A regression: warm_up sequence (prefill -> plain decode -> draft_initial).
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut state, &mut scratch, &[1, 2], Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut state,
+            &mut scratch,
+            &[1, 2],
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("warm_up prefill");
-    let mut tok = scratch.next_token().view(0, &[1]).expect("tok").to_u32().expect("u32")[0];
+    let mut tok =
+        scratch.next_token().view(0, &[1]).expect("tok").to_u32().expect("u32")[0];
     for (step, slot) in [(1usize, 0usize), (2, 1)] {
         crate::engine::submit_decode(
             &model,
@@ -5263,7 +5267,12 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
         .expect("plain decode")
         .wait()
         .expect("wait plain decode");
-        tok = scratch.next_token().view(1 - slot, &[1]).expect("tok").to_u32().expect("u32")[0];
+        tok = scratch
+            .next_token()
+            .view(1 - slot, &[1])
+            .expect("tok")
+            .to_u32()
+            .expect("u32")[0];
     }
     let warm_drafts = model
         .draft_initial(&ctx, &mut state, &mut scratch, tok, 3, &greedy, 3)
@@ -5275,10 +5284,17 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     let mut base_state = model.new_state(&ctx, 32).expect("base_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut base_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut base_state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("baseline prefill");
     let mut baseline = Vec::with_capacity(5);
-    let mut cur = scratch.next_token().view(0, &[1]).expect("b0").to_u32().expect("u32")[0];
+    let mut cur =
+        scratch.next_token().view(0, &[1]).expect("b0").to_u32().expect("u32")[0];
     baseline.push(cur);
     for step in 1..5 {
         let slot_in = (step - 1) & 1;
@@ -5307,16 +5323,39 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     let mut partial_state = model.new_state(&ctx, 32).expect("partial_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut partial_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut partial_state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("partial prefill");
     let snap_at_4 = partial_state.snapshot(&ctx).expect("snapshot at pos 4");
     let _ = model
-        .draft_initial(&ctx, &mut partial_state, &mut scratch, baseline[0], 3, &greedy, 1)
+        .draft_initial(
+            &ctx,
+            &mut partial_state,
+            &mut scratch,
+            baseline[0],
+            3,
+            &greedy,
+            1,
+        )
         .expect("partial draft_initial");
     let wrong0 = (baseline[1] + 1) % cfg.vocab as u32;
     let wrong1 = (baseline[2] + 1) % cfg.vocab as u32;
     let (draws, pending) = model
-        .verify(&ctx, &mut partial_state, &mut scratch, baseline[0], &[wrong0, wrong1], &greedy, 1, 3)
+        .verify(
+            &ctx,
+            &mut partial_state,
+            &mut scratch,
+            baseline[0],
+            &[wrong0, wrong1],
+            &greedy,
+            1,
+            3,
+        )
         .expect("partial verify");
     assert_eq!(draws[0], baseline[1]);
     let _ = model
@@ -5324,7 +5363,16 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
         .expect("partial finish_speculation");
     // Follow-up verify runs with folded MTP catch-up (ms.pos == state.pos() + 1).
     let (draws2, pending2) = model
-        .verify(&ctx, &mut partial_state, &mut scratch, baseline[1], &[baseline[2]], &greedy, 2, 3)
+        .verify(
+            &ctx,
+            &mut partial_state,
+            &mut scratch,
+            baseline[1],
+            &[baseline[2]],
+            &greedy,
+            2,
+            3,
+        )
         .expect("partial follow-up folded verify");
     assert_eq!(draws2[0], baseline[2]);
     assert_eq!(draws2[1], baseline[3]);
@@ -5336,13 +5384,28 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     let mut full_state = model.new_state(&ctx, 32).expect("full_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut full_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut full_state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("full prefill");
     let _ = model
         .draft_initial(&ctx, &mut full_state, &mut scratch, baseline[0], 3, &greedy, 1)
         .expect("full draft_initial");
     let (fdraws, fpending) = model
-        .verify(&ctx, &mut full_state, &mut scratch, baseline[0], &[baseline[1], baseline[2]], &greedy, 1, 3)
+        .verify(
+            &ctx,
+            &mut full_state,
+            &mut scratch,
+            baseline[0],
+            &[baseline[1], baseline[2]],
+            &greedy,
+            1,
+            3,
+        )
         .expect("full verify");
     assert_eq!(fdraws[0], baseline[1]);
     assert_eq!(fdraws[1], baseline[2]);
@@ -5374,34 +5437,62 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     let mut whole_state = model.new_state(&ctx, 32).expect("whole_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut whole_state, &mut scratch, &prompt, Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut whole_state,
+            &mut scratch,
+            &prompt,
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("whole prefill");
     let whole_pending = whole_state.snapshot(&ctx).expect("whole snapshot");
     let whole_layout = whole_pending.layout().expect("whole layout");
     let whole_h: Vec<f32> = match whole_layout.last().expect("whole pending_h") {
         crate::engine::Segment::Bytes(b) => bytemuck::cast_slice::<u8, f32>(b).to_vec(),
-        crate::engine::Segment::Host(_) => panic!("expected Bytes segment for pending_h"),
+        crate::engine::Segment::Host(_) => {
+            panic!("expected Bytes segment for pending_h")
+        }
     };
 
     // Poison scratch with an unrelated prefill before the 1-token final step.
     let mut poison_state = model.new_state(&ctx, 32).expect("poison_state");
     model
-        .prefill(&ctx, &mut poison_state, &mut scratch, &[15, 14, 13, 12], Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut poison_state,
+            &mut scratch,
+            &[15, 14, 13, 12],
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("poison prefill");
 
     let mut split_state = model.new_state(&ctx, 32).expect("split_state");
     scratch.begin_request();
     model
-        .prefill(&ctx, &mut split_state, &mut scratch, &prompt[..prompt.len() - 1], None)
+        .prefill(
+            &ctx,
+            &mut split_state,
+            &mut scratch,
+            &prompt[..prompt.len() - 1],
+            None,
+        )
         .expect("split prefix prefill");
     model
-        .prefill(&ctx, &mut split_state, &mut scratch, &prompt[prompt.len() - 1..], Some(Draw { params: &greedy, step: 0 }))
+        .prefill(
+            &ctx,
+            &mut split_state,
+            &mut scratch,
+            &prompt[prompt.len() - 1..],
+            Some(Draw { params: &greedy, step: 0 }),
+        )
         .expect("split 1-token final prefill");
     let split_pending = split_state.snapshot(&ctx).expect("split snapshot");
     let split_layout = split_pending.layout().expect("split layout");
     let split_h: Vec<f32> = match split_layout.last().expect("split pending_h") {
         crate::engine::Segment::Bytes(b) => bytemuck::cast_slice::<u8, f32>(b).to_vec(),
-        crate::engine::Segment::Host(_) => panic!("expected Bytes segment for pending_h"),
+        crate::engine::Segment::Host(_) => {
+            panic!("expected Bytes segment for pending_h")
+        }
     };
     assert_eq!(whole_h.len(), split_h.len());
     let max_diff = whole_h

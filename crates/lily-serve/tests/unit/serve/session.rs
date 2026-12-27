@@ -346,13 +346,13 @@ mod store {
         Acquired, DecodeCheckpoints, DiskCopy, Evictions, Lineage, Lineages,
         SessionStore,
     };
+    use crate::disk::DiskStore;
     use lily::engine::{
         DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, Segment,
         SnapshotApi,
     };
     use lily::generate::DecodeCheckpointer;
     use lily::metal::{EncodedPass, MetalContext};
-    use crate::disk::DiskStore;
     use lily::tensor::Tensor;
 
     /// Budget bytes per token of capacity: a 300-token session is 300 000.

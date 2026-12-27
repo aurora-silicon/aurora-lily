@@ -41,7 +41,9 @@ pub fn mistral5_nano_spec() -> ModelGraphSpec {
             input: "x".into(),
             output: out_name.into(),
             streams,
-            weights: vec![format!("layers.{{layer}}.{side}_connection.reader.read_logit")],
+            weights: vec![format!(
+                "layers.{{layer}}.{side}_connection.reader.read_logit"
+            )],
             norm_weight: Some(format!("layers.{{layer}}.{side}_norm.weight")),
             low_rank: None,
             sinkhorn_iters: None,
@@ -111,10 +113,14 @@ pub fn mistral5_nano_spec() -> ModelGraphSpec {
             o_weight: "layers.{layer}.attention.wo".into(),
             indexer_q_weight: "layers.{layer}.attention.indexer.wq_b".into(),
             indexer_k_weight: "layers.{layer}.attention.indexer.wk".into(),
-            indexer_weights_proj: "layers.{layer}.attention.indexer.weights_proj".into(),
-            indexer_q_norm_weight: "layers.{layer}.attention.indexer.q_input_norm.weight".into(),
-            indexer_q_norm_bias: "layers.{layer}.attention.indexer.q_input_norm.bias".into(),
-            indexer_k_norm_weight: "layers.{layer}.attention.indexer.k_norm.weight".into(),
+            indexer_weights_proj: "layers.{layer}.attention.indexer.weights_proj"
+                .into(),
+            indexer_q_norm_weight:
+                "layers.{layer}.attention.indexer.q_input_norm.weight".into(),
+            indexer_q_norm_bias: "layers.{layer}.attention.indexer.q_input_norm.bias"
+                .into(),
+            indexer_k_norm_weight: "layers.{layer}.attention.indexer.k_norm.weight"
+                .into(),
             indexer_k_norm_bias: "layers.{layer}.attention.indexer.k_norm.bias".into(),
             num_q_heads: nq,
             num_kv_heads: nkv,
@@ -1875,7 +1881,9 @@ pub fn glm53_spec_from_config(cfg: &crate::glm53::config::Config) -> ModelGraphS
             (crate::glm53::config::LayerKind::Dsa, true) => "dsa",
             (crate::glm53::config::LayerKind::Dsa, false) => "dsa_dense",
         };
-        layer_templates.entry(tpl.to_string()).or_insert_with(|| build_layer(kind, is_moe));
+        layer_templates
+            .entry(tpl.to_string())
+            .or_insert_with(|| build_layer(kind, is_moe));
         layer_schedule.push(tpl.to_string());
     }
     let mut skip_prefixes = Vec::new();
@@ -2225,8 +2233,8 @@ pub fn qwen4exp_spec_from_config(
         concurrent_shortcut: false,
         routed_scaling_factor: None,
     };
-    let make_ple_op = |ple: &crate::qwen4exp::config::PleConfig| {
-        GraphOp::PerLayerEmbedding {
+    let make_ple_op =
+        |ple: &crate::qwen4exp::config::PleConfig| GraphOp::PerLayerEmbedding {
             input: "x".into(),
             output: "x".into(),
             table_weight: (ple.table_shards > 0)
@@ -2244,8 +2252,7 @@ pub fn qwen4exp_spec_from_config(
             paged: ple.table_shards > 0,
             eps,
             zero_centered: true,
-        }
-    };
+        };
     let build_layer = |lt: crate::qwen4exp::config::LayerType, with_ple: bool| {
         let mut ops = Vec::new();
         if with_ple && let Some(ple) = &cfg.ple {
@@ -2572,11 +2579,7 @@ pub fn inkling2_spec_from_config(
         let nkv = cfg.n_head_kv.get(i).copied().unwrap_or(1);
         let has_attn_res = i > 0;
         let base = if is_swa { "swa" } else { "global" };
-        let tpl = if has_attn_res {
-            base.to_string()
-        } else {
-            format!("{base}_first")
-        };
+        let tpl = if has_attn_res { base.to_string() } else { format!("{base}_first") };
         layer_templates
             .entry(tpl.clone())
             .or_insert_with(|| build_layer(is_swa, nq, nkv, has_attn_res));

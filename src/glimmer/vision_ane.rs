@@ -67,7 +67,9 @@ pub(super) fn parse_vision_ane_env(
         Some("int8") => Some(AneVisionMode::Full(AneQuant::Int8)),
         Some("int4") => Some(AneVisionMode::Full(AneQuant::Int4)),
         Some("hybrid" | "hybrid:int8") => Some(AneVisionMode::Hybrid(AneQuant::Int8)),
-        Some("hybrid:fp16" | "hybrid:f16") => Some(AneVisionMode::Hybrid(AneQuant::Fp16)),
+        Some("hybrid:fp16" | "hybrid:f16") => {
+            Some(AneVisionMode::Hybrid(AneQuant::Fp16))
+        }
         Some("hybrid:int4") => Some(AneVisionMode::Hybrid(AneQuant::Int4)),
         _ => auto_enable.then_some(AneVisionMode::Full(AneQuant::Fp16)),
     }
@@ -148,9 +150,11 @@ impl AneGlimmerVision {
 
         let dmabuf_sync =
             !force_no_dmabuf && dev.supports_h16_dmabuf_sync() && vk_dmabuf_sync;
-        let Some((mode, auto_enabled)) =
-            resolve_vision_ane_mode(env_val.as_deref(), ctx.matrix_units(), dmabuf_sync)
-        else {
+        let Some((mode, auto_enabled)) = resolve_vision_ane_mode(
+            env_val.as_deref(),
+            ctx.matrix_units(),
+            dmabuf_sync,
+        ) else {
             if parse_vision_ane_env(env_val.as_deref(), false)
                 .is_some_and(AneVisionMode::is_hybrid)
                 && !dmabuf_sync
@@ -234,7 +238,15 @@ impl AneGlimmerVision {
                     (|| -> Result<Vec<u8>> {
                         let wo = read_f32(g, &n("attn_out.weight"))?;
                         let bo = read_f32(g, &n("attn_out.bias"))?;
-                        compile_weights_with_bias(chip, quant, chunk_m, h, h, &wo, Some(&bo))
+                        compile_weights_with_bias(
+                            chip,
+                            quant,
+                            chunk_m,
+                            h,
+                            h,
+                            &wo,
+                            Some(&bo),
+                        )
                     })()
                     .ok()
                 } else {
@@ -273,9 +285,7 @@ impl AneGlimmerVision {
 
         for (il, (qkv_hwx, wo_hwx, ff_hwx)) in compiled.into_iter().enumerate() {
             let mut b = AneVisionBlock { qkv: None, wo: None, ff_mlp: None };
-            if !stopped
-                && let Some(hwx) = qkv_hwx
-            {
+            if !stopped && let Some(hwx) = qkv_hwx {
                 match AneLinear::load_hwx_with_shared_surfaces(
                     ctx,
                     &dev.path,
@@ -298,9 +308,7 @@ impl AneGlimmerVision {
                     }
                 }
             }
-            if !stopped
-                && let Some(hwx) = wo_hwx
-            {
+            if !stopped && let Some(hwx) = wo_hwx {
                 match AneLinear::load_hwx_with_shared_surfaces(
                     ctx,
                     &dev.path,
@@ -323,9 +331,7 @@ impl AneGlimmerVision {
                     }
                 }
             }
-            if !stopped
-                && let Some(hwx) = ff_hwx
-            {
+            if !stopped && let Some(hwx) = ff_hwx {
                 match AneLinear::load_hwx_with_shared_surfaces(
                     ctx,
                     &dev.path,
@@ -368,7 +374,10 @@ impl AneGlimmerVision {
                 let blk = cell.borrow();
                 blk.qkv.as_ref().map_or(0, AneLinear::non_vulkan_resident_bytes)
                     + blk.wo.as_ref().map_or(0, AneLinear::non_vulkan_resident_bytes)
-                    + blk.ff_mlp.as_ref().map_or(0, AneLinear::non_vulkan_resident_bytes)
+                    + blk
+                        .ff_mlp
+                        .as_ref()
+                        .map_or(0, AneLinear::non_vulkan_resident_bytes)
             })
             .sum();
 
@@ -428,10 +437,9 @@ impl AneGlimmerVision {
     }
 
     pub(super) fn has_ff_mlp(&self, il: usize) -> bool {
-        self.blocks
-            .get(il)
-            .and_then(|o| o.as_ref())
-            .is_some_and(|c| c.borrow().ff_mlp.as_ref().is_some_and(AneLinear::is_healthy))
+        self.blocks.get(il).and_then(|o| o.as_ref()).is_some_and(|c| {
+            c.borrow().ff_mlp.as_ref().is_some_and(AneLinear::is_healthy)
+        })
     }
 
     /// Number of trailing rows to offload to ANE in hybrid GPU+ANE mode for a
@@ -515,20 +523,14 @@ impl AneGlimmerVision {
         let qs = q.view(n_gpu * h, &[n_ane * h])?;
         let ks = k.view(n_gpu * h, &[n_ane * h])?;
         let vs = v.view(n_gpu * h, &[n_ane * h])?;
-        let (pass, handle) = match qkv.kick_f32(
-            ctx,
-            pass,
-            ring,
-            |c| c.begin_concurrent(),
-            &xs,
-            n_ane,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                qkv.quarantine();
-                return Err(e);
-            }
-        };
+        let (pass, handle) =
+            match qkv.kick_f32(ctx, pass, ring, |c| c.begin_concurrent(), &xs, n_ane) {
+                Ok(res) => res,
+                Err(e) => {
+                    qkv.quarantine();
+                    return Err(e);
+                }
+            };
         gpu_work(&pass, n_gpu)?;
         // Commit the GPU slice immediately so GPU and ANE execute concurrently
         // instead of buffering GPU work behind the next ANE kick.
@@ -650,20 +652,14 @@ impl AneGlimmerVision {
         let ff = blk.ff_mlp.as_mut().expect("checked has_ff_mlp");
         let xs = x.view(n_gpu * h, &[n_ane * h])?;
         let os = out.view(n_gpu * h, &[n_ane * h])?;
-        let (pass, handle) = match ff.kick_f32(
-            ctx,
-            pass,
-            ring,
-            |c| c.begin_concurrent(),
-            &xs,
-            n_ane,
-        ) {
-            Ok(res) => res,
-            Err(e) => {
-                ff.quarantine();
-                return Err(e);
-            }
-        };
+        let (pass, handle) =
+            match ff.kick_f32(ctx, pass, ring, |c| c.begin_concurrent(), &xs, n_ane) {
+                Ok(res) => res,
+                Err(e) => {
+                    ff.quarantine();
+                    return Err(e);
+                }
+            };
         gpu_work(&pass, n_gpu)?;
         ring.push(pass.commit()?)?;
         let pass = ctx.begin_concurrent()?;

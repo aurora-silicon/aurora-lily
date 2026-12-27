@@ -6714,7 +6714,8 @@ fn kv_prep_q8_matches_cpu_ref_and_handles_edge_cases() {
             for (tag, cpu_row, gpu_bytes) in
                 [("K", &k_cpu, k_bytes), ("V", &v_cpu, v_bytes)]
             {
-                let (want_q, want_s) = crate::cpu_ref::quantize_q8(cpu_row, KV_Q8_GROUP);
+                let (want_q, want_s) =
+                    crate::cpu_ref::quantize_q8(cpu_row, KV_Q8_GROUP);
                 let got_row = &gpu_bytes[r * row_b..(r + 1) * row_b];
                 for (g, &ws) in want_s.iter().enumerate() {
                     let at = c + 2 * g;
@@ -7044,8 +7045,7 @@ fn attention_sessions_q8_mix_direct_and_split_rows() {
         }
         if grouped {
             pass.memory_barrier().unwrap();
-            combine_sessions(&ctx, &pass, &scratch, &out, &gate, nh, &counts)
-                .unwrap();
+            combine_sessions(&ctx, &pass, &scratch, &out, &gate, nh, &counts).unwrap();
         }
         pass.commit_wait().unwrap();
         out.to_f32().unwrap()
@@ -7325,13 +7325,7 @@ fn make_q8_0_weight(
 
 /// CPU Splash INT8 dot product matching `inkling2_gemm_i8.comp`: accumulates
 /// `sx[g] * (d[g] * sum_j(q_x * q_w))` per 32-element group in F32.
-fn cpu_i8_q8_0_dot(
-    qx: &[i8],
-    sx: &[f32],
-    qw: &[i8],
-    dw: &[f32],
-    k: usize,
-) -> f32 {
+fn cpu_i8_q8_0_dot(qx: &[i8], sx: &[f32], qw: &[i8], dw: &[f32], k: usize) -> f32 {
     let groups = k / 32;
     let mut acc = 0.0f32;
     for g in 0..groups {
@@ -7728,7 +7722,8 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
 
         // PR #280 guard: slotted layers with per-expert scales must be rejected.
         if let Some(sa) = slot_arg {
-            let dummy_sc = Tensor::from_f32(&ctx, &vec![1.0; c.n_exp], &[c.n_exp]).unwrap();
+            let dummy_sc =
+                Tensor::from_f32(&ctx, &vec![1.0; c.n_exp], &[c.n_exp]).unwrap();
             assert!(!moe_grouped_mu_i8_supported(
                 &ctx,
                 &gu_w,

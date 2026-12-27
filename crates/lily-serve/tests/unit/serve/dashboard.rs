@@ -754,9 +754,7 @@ fn without_an_open_database_a_write_changes_nothing_and_says_why() {
 }
 
 /// A dashboard over a running recorder on a fresh database, open.
-fn live(
-    tag: &str,
-) -> (PathBuf, Arc<Board>, Dashboard, crate::recorder::Recorder) {
+fn live(tag: &str) -> (PathBuf, Arc<Board>, Dashboard, crate::recorder::Recorder) {
     use crate::recorder::Recorder;
     let root = std::env::temp_dir()
         .join(format!("lily-dashboard-test-{tag}-{}", std::process::id()));

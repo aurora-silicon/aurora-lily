@@ -71,8 +71,9 @@ fn tensors_of_another_arrangement_or_type_are_refused() {
     let e =
         err(&|m| m.get_mut("blk.0.ffn_down_exps.weight").unwrap().1 = GgmlType::Q5K);
     assert!(e.contains("Q5K"), "{e}");
-    let e =
-        err(&|m| m.get_mut("blk.0.ffn_gate_up_exps.weight").unwrap().1 = GgmlType::Q5_0);
+    let e = err(&|m| {
+        m.get_mut("blk.0.ffn_gate_up_exps.weight").unwrap().1 = GgmlType::Q5_0
+    });
     assert!(e.contains("Q5_0"), "{e}");
     let e =
         err(&|m| m.get_mut("blk.0.ffn_gate_inp.weight").unwrap().1 = GgmlType::Q8_0);

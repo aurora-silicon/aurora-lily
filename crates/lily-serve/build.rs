@@ -23,8 +23,9 @@ const TYPES: &[(&str, &str)] = &[
 ];
 
 fn main() {
-    let root = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
-        .join("../..");
+    let root =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("manifest dir"))
+            .join("../..");
     let dist = root.join("dashboard").join("dist");
     println!("cargo:rerun-if-changed={}", dist.display());
     if !dist.join("index.html").is_file() {

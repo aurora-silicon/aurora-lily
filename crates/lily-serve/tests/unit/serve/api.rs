@@ -257,8 +257,8 @@ fn a_thinking_budget_of_zero_is_refused() {
 
 #[test]
 fn embedding_request_validation_and_response_encoding() {
-    use lily::embeddinggemma2::config::{Config, Pooling};
     use crate::data_uri::decode_base64;
+    use lily::embeddinggemma2::config::{Config, Pooling};
 
     let cfg = Config {
         n_layer: 2,
@@ -400,11 +400,11 @@ fn minimal_wav_16k(n_samples: usize) -> Vec<u8> {
 
 #[test]
 fn multimodal_embedding_requests_parse_preprocess_and_reject_unsafe_inputs() {
+    use crate::data_uri::encode_base64;
     use lily::embeddinggemma2::config::{Config, Pooling};
     use lily::embeddinggemma2::mmproj::{AudioConfig, VisionConfig};
     use lily::embeddinggemma2::multimodal::MultimodalPart;
     use lily::embeddinggemma2::tokenizer::EmbeddingTokenizer;
-    use crate::data_uri::encode_base64;
 
     let mut cfg = Config {
         n_layer: 2,

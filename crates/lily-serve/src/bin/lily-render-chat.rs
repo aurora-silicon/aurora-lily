@@ -17,9 +17,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 use clap::Parser;
+use lily::tokenizer::Tokenizer;
 use lily_serve::api::ChatRequest;
 use lily_serve::transcript::{Transcript, render_transcript};
-use lily::tokenizer::Tokenizer;
 
 #[derive(Parser)]
 #[command(
