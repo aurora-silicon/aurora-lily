@@ -30,6 +30,144 @@ pub(crate) fn projection_i8_available(ctx: &MetalContext) -> bool {
     }
 }
 
+/// BF16 conversion policy for the fallback path of
+/// [`ProjectionRows::project_large_with_scratch`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Bf16FallbackPolicy {
+    /// Convert `x` to BF16 only when `ctx.matrix_units()` holds: for a mixed
+    /// `rest` slice only when some weight satisfies `glm53::gemm_bx_takes`,
+    /// and unconditionally on all-fallback.
+    MatrixUnitsGemmBx,
+    /// Convert `x` to BF16 unconditionally on all-fallback, and for a mixed
+    /// `rest` slice whenever some weight satisfies `glm53::gemm_bx_with_takes`
+    /// (which also accepts `F16` and does not gate on `ctx.matrix_units()`).
+    AlwaysGemmBxWith,
+}
+
+impl Bf16FallbackPolicy {
+    fn needs_bf16_all(self, matrix_units: bool) -> bool {
+        match self {
+            Self::MatrixUnitsGemmBx => matrix_units,
+            Self::AlwaysGemmBxWith => true,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn needs_bf16_rest(self, matrix_units: bool, sets: &[(&QWeight, &Tensor)]) -> bool {
+        match self {
+            Self::MatrixUnitsGemmBx => {
+                matrix_units && sets.iter().any(|(w, _)| glm53::gemm_bx_takes(w))
+            }
+            Self::AlwaysGemmBxWith => {
+                sets.iter().any(|(w, _)| glm53::gemm_bx_with_takes(w))
+            }
+        }
+    }
+}
+
+/// Bucket classification for mixed large-row INT8 projection splitting.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum I8Bucket {
+    Q8,
+    Kq,
+    Other,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn i8_bucket(ty: crate::gguf::GgmlType) -> I8Bucket {
+    match ty {
+        crate::gguf::GgmlType::Q8_0 => I8Bucket::Q8,
+        crate::gguf::GgmlType::Q4K
+        | crate::gguf::GgmlType::Q5K
+        | crate::gguf::GgmlType::Q6K => I8Bucket::Kq,
+        _ => I8Bucket::Other,
+    }
+}
+
+/// Partitioned slices for a mixed large-row projection batch.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct I8Split<T> {
+    q8: Vec<T>,
+    kq: Vec<T>,
+    rest: Vec<T>,
+}
+
+/// Splits `items` into `Q8_0`, K-quant (`Q4_K`/`Q5_K`/`Q6_K`), and other
+/// buckets while preserving order within each bucket. Returns `None` unless an
+/// INT8-eligible bucket shares the batch with at least one other distinct
+/// bucket, since a single-bucket batch already failed whole-set selection.
+#[cfg(any(target_os = "linux", test))]
+fn split_i8_sets<T: Copy>(
+    items: &[T],
+    ty_of: impl Fn(T) -> crate::gguf::GgmlType,
+) -> Option<I8Split<T>> {
+    let (&first, rest) = items.split_first()?;
+    let first = i8_bucket(ty_of(first));
+    if rest.iter().all(|&item| i8_bucket(ty_of(item)) == first) {
+        return None;
+    }
+    let (mut q8, mut kq, mut rest) = (Vec::new(), Vec::new(), Vec::new());
+    for &item in items {
+        match i8_bucket(ty_of(item)) {
+            I8Bucket::Q8 => q8.push(item),
+            I8Bucket::Kq => kq.push(item),
+            I8Bucket::Other => rest.push(item),
+        }
+    }
+    Some(I8Split { q8, kq, rest })
+}
+
+/// Appends rejected INT8 buckets into `split.rest` (`q8` before `kq`), keeping
+/// each bucket's relative order.
+#[cfg(any(target_os = "linux", test))]
+fn merge_rejected_i8<T>(split: &mut I8Split<T>, q8_ok: bool, kq_ok: bool) {
+    if !q8_ok {
+        split.rest.append(&mut split.q8);
+    }
+    if !kq_ok {
+        split.rest.append(&mut split.kq);
+    }
+}
+
+/// Only a validated group can use a direct INT8 dispatch. The conversion
+/// scratch is shared, so the caller orders writes between groups.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
+enum I8Kernel {
+    Q8,
+    RepackedQ4,
+    RawK,
+}
+
+#[cfg(target_os = "linux")]
+impl I8Kernel {
+    fn encode(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        x: &Tensor,
+        scratch: &Tensor,
+        sets: &[(&QWeight, &Tensor)],
+        len: usize,
+    ) -> Result<()> {
+        use super::embeddinggemma2::{
+            dispatch_i8_q4_k_repacked_sets_f32, dispatch_i8_q8_0_sets_f32,
+        };
+        match self {
+            Self::Q8 => dispatch_i8_q8_0_sets_f32(ctx, pass, x, scratch, sets, len)?,
+            Self::RepackedQ4 => {
+                dispatch_i8_q4_k_repacked_sets_f32(ctx, pass, x, scratch, sets, len)?
+            }
+            Self::RawK => glm53::dispatch_i8_kquant_raw_sets_f32(
+                ctx, pass, x, scratch, sets, len,
+            )?,
+        }
+        crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, len)
+    }
+}
+
 /// Shared GGUF projection policy. Keep small rows on the exact GEMV
 /// reduction even for a short prompt or several independent sessions.
 #[derive(Clone, Copy)]
@@ -39,19 +177,15 @@ pub(crate) struct ProjectionRows {
 }
 
 impl ProjectionRows {
-    /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` direct Q8_0 prefill
-    /// GEMM path can serve `sets` using `scratch` in place of BF16 `prepare`.
     #[cfg(target_os = "linux")]
-    pub fn can_use_i8_q8_0(
+    fn i8_q8_0_eligible(
         self,
-        ctx: &MetalContext,
         sets: &[(&QWeight, &Tensor)],
         x: &Tensor,
         scratch: &Tensor,
     ) -> bool {
         if self.len <= self.gemv_limit
             || self.len < 32
-            || !projection_i8_available(ctx)
             || sets.is_empty()
             || x.dtype() != crate::tensor::DType::F32
         {
@@ -86,19 +220,27 @@ impl ProjectionRows {
             .is_some_and(|need| scratch.byte_len() >= need)
     }
 
-    /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` repacked `Q4_K`
-    /// prefill GEMM path can serve `sets` using `scratch` in place of BF16
-    /// `prepare` (F32 `x` quantized directly into MatA_i8 + `(sx, qsum)`).
+    /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` direct Q8_0 prefill
+    /// GEMM path can serve `sets` using `scratch` in place of BF16 `prepare`.
     #[cfg(target_os = "linux")]
-    pub fn can_use_i8_q4_k_repacked(
+    pub fn can_use_i8_q8_0(
         self,
         ctx: &MetalContext,
         sets: &[(&QWeight, &Tensor)],
         x: &Tensor,
         scratch: &Tensor,
     ) -> bool {
+        self.i8_q8_0_eligible(sets, x, scratch) && projection_i8_available(ctx)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn i8_q4_k_repacked_eligible(
+        self,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        scratch: &Tensor,
+    ) -> bool {
         if self.len <= self.gemv_limit
-            || !projection_i8_available(ctx)
             || sets.is_empty()
             || x.dtype() != crate::tensor::DType::F32
         {
@@ -126,21 +268,15 @@ impl ProjectionRows {
             .is_some_and(|need| scratch.byte_len() >= need)
     }
 
-    /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` raw K-quant
-    /// (`Q4_K`, `Q5_K`, `Q6_K`, including mixed sets sharing one activation
-    /// quantization) prefill GEMM path can serve `sets` using `scratch` in
-    /// place of BF16 `prepare`.
     #[cfg(target_os = "linux")]
-    pub fn can_use_i8_kquant_raw(
+    fn i8_kquant_raw_eligible(
         self,
-        ctx: &MetalContext,
         sets: &[(&QWeight, &Tensor)],
         x: &Tensor,
         scratch: &Tensor,
     ) -> bool {
         if self.len <= self.gemv_limit
             || self.len < 16
-            || !projection_i8_available(ctx)
             || sets.is_empty()
             || x.dtype() != crate::tensor::DType::F32
             || !x.binding().1.is_multiple_of(4)
@@ -174,12 +310,108 @@ impl ProjectionRows {
             .is_some_and(|need| scratch.byte_len() >= need)
     }
 
-    /// Runs `prepare` + `project`, taking the M5 `SINT8 x SINT8 -> SINT32`
-    /// direct Q8_0 GEMM path (quantizing F32 `x` directly into `scratch`,
-    /// skipping BF16 conversion) whenever `can_use_i8_q8_0` holds, the
-    /// repacked `Q4_K` INT8 GEMM path whenever `can_use_i8_q4_k_repacked`
-    /// holds, and the raw K-quant (`Q4_K`/`Q5_K`/`Q6_K`) INT8 GEMM path
-    /// whenever `can_use_i8_kquant_raw` holds.
+    /// Whether the M5 16x16x16 `SINT8 x SINT8 -> SINT32` raw K-quant
+    /// (`Q4_K`, `Q5_K`, `Q6_K`, including mixed sets sharing one activation
+    /// quantization) prefill GEMM path can serve `sets` using `scratch` in
+    /// place of BF16 `prepare`.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn can_use_i8_kquant_raw(
+        self,
+        ctx: &MetalContext,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        scratch: &Tensor,
+    ) -> bool {
+        projection_i8_available(ctx) && self.i8_kquant_raw_eligible(sets, x, scratch)
+    }
+
+    /// The device and runtime switches have already admitted INT8. Select
+    /// by weight layout and the actual input, output and scratch views.
+    #[cfg(target_os = "linux")]
+    fn i8_kernel(
+        self,
+        sets: &[(&QWeight, &Tensor)],
+        x: &Tensor,
+        scratch: &Tensor,
+    ) -> Option<I8Kernel> {
+        match i8_bucket(sets.first()?.0.ty) {
+            I8Bucket::Q8 if self.i8_q8_0_eligible(sets, x, scratch) => {
+                Some(I8Kernel::Q8)
+            }
+            I8Bucket::Kq if self.i8_q4_k_repacked_eligible(sets, x, scratch) => {
+                Some(I8Kernel::RepackedQ4)
+            }
+            I8Bucket::Kq if self.i8_kquant_raw_eligible(sets, x, scratch) => {
+                Some(I8Kernel::RawK)
+            }
+            _ => None,
+        }
+    }
+
+    /// Project a nonempty prompt group after the executor has handled its
+    /// exact GEMV rows. Prefer one activation quantization. If the weights
+    /// need different formats, reuse scratch in Q8, K-quant, BF16 order.
+    /// The executor retains its own fallback kernels and output barriers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_large_with_scratch(
+        self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        scratch: &Tensor,
+        x: &Tensor,
+        sets: &[(&QWeight, &Tensor)],
+        policy: Bf16FallbackPolicy,
+        fallback: impl FnOnce(&[(&QWeight, &Tensor)], Option<&Tensor>) -> Result<()>,
+    ) -> Result<()> {
+        let convert = |cols| {
+            glm53::to_bf16(ctx, pass, x, scratch, self.len * cols)?;
+            pass.memory_barrier()?;
+            Ok::<_, anyhow::Error>(scratch)
+        };
+        #[cfg(target_os = "linux")]
+        if projection_i8_available(ctx) && x.dtype() == crate::tensor::DType::F32 {
+            if let Some(kernel) = self.i8_kernel(sets, x, scratch) {
+                return kernel.encode(ctx, pass, x, scratch, sets, self.len);
+            }
+            if let Some(mut split) = split_i8_sets(sets, |(w, _)| w.ty) {
+                let q8 = self.i8_kernel(&split.q8, x, scratch);
+                let kq = self.i8_kernel(&split.kq, x, scratch);
+                if let Some(kernel) = q8 {
+                    kernel.encode(ctx, pass, x, scratch, &split.q8, self.len)?;
+                }
+                if let Some(kernel) = kq {
+                    if q8.is_some() {
+                        pass.memory_barrier()?;
+                    }
+                    kernel.encode(ctx, pass, x, scratch, &split.kq, self.len)?;
+                }
+                if q8.is_some() || kq.is_some() {
+                    merge_rejected_i8(&mut split, q8.is_some(), kq.is_some());
+                    if split.rest.is_empty() {
+                        return Ok(());
+                    }
+                    let xb = if policy.needs_bf16_rest(ctx.matrix_units(), &split.rest)
+                    {
+                        pass.memory_barrier()?;
+                        Some(convert(split.rest[0].0.cols)?)
+                    } else {
+                        None
+                    };
+                    return fallback(&split.rest, xb);
+                }
+            }
+        }
+        // If every group missed, preserve the caller's original order.
+        let xb = if policy.needs_bf16_all(ctx.matrix_units()) {
+            Some(convert(sets[0].0.cols)?)
+        } else {
+            None
+        };
+        fallback(sets, xb)
+    }
+
+    /// Share one conversion across compatible weights. Short rows always
+    /// use the executor's exact reduction and skip the INT8 capability query.
     pub fn project_with_scratch(
         self,
         ctx: &MetalContext,
@@ -190,25 +422,11 @@ impl ProjectionRows {
         mode: GemvMode,
     ) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if self.can_use_i8_q8_0(ctx, sets, x, scratch) {
-            super::embeddinggemma2::dispatch_i8_q8_0_sets_f32(
-                ctx, pass, x, scratch, sets, self.len,
-            )?;
-            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, self.len);
-        }
-        #[cfg(target_os = "linux")]
-        if self.can_use_i8_q4_k_repacked(ctx, sets, x, scratch) {
-            super::embeddinggemma2::dispatch_i8_q4_k_repacked_sets_f32(
-                ctx, pass, x, scratch, sets, self.len,
-            )?;
-            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, self.len);
-        }
-        #[cfg(target_os = "linux")]
-        if self.can_use_i8_kquant_raw(ctx, sets, x, scratch) {
-            glm53::dispatch_i8_kquant_raw_sets_f32(
-                ctx, pass, x, scratch, sets, self.len,
-            )?;
-            return crate::lora::apply_lora_qweight_sets(ctx, pass, sets, x, self.len);
+        if self.len > self.gemv_limit
+            && projection_i8_available(ctx)
+            && let Some(kernel) = self.i8_kernel(sets, x, scratch)
+        {
+            return kernel.encode(ctx, pass, x, scratch, sets, self.len);
         }
         let bf16 = self.prepare(ctx, pass, x, sets[0].0.cols, scratch)?;
         self.project(ctx, pass, sets, x, bf16, mode)
@@ -508,3 +726,7 @@ pub(crate) fn gemv_with_chunked(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/kernels/projection.rs"]
+mod tests;

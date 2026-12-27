@@ -52,7 +52,9 @@ use crate::kernels::glm53::{
     self as k, GemmLayout, GemvLayout, GemvMode, MoeGroupScratch, MoeTiles, QWeight,
 };
 use crate::kernels::inkling2;
-use crate::kernels::projection::{ProjectionRows, gemv_with_chunked, row_chunks};
+use crate::kernels::projection::{
+    Bf16FallbackPolicy, ProjectionRows, gemv_with_chunked, row_chunks,
+};
 use crate::kernels::sample::{
     DraftDists, SamplerScratch, SamplingParams, VerifyBarriers, VerifySampling,
     sample_f32, samples,
@@ -3300,9 +3302,9 @@ impl Ds4GraphExec {
     }
 
     /// [`Self::proj_b`], routing dense F32-I/O prompt runs (`Q8_0`, `Q4_K`,
-    /// `Q5_K`, `Q6_K`) through `ProjectionRows::project_with_scratch` onto
-    /// 2x INT8 NAX while reusing `scratch` and keeping `F16` / non-INT8 /
-    /// small-`m` fallbacks intact.
+    /// `Q5_K`, `Q6_K`) through [`ProjectionRows::project_large_with_scratch`]
+    /// onto 2x INT8 NAX while reusing `scratch` and keeping `F16` / non-INT8
+    /// / small-`m` fallbacks intact.
     #[allow(clippy::too_many_arguments)]
     fn proj_b_scratch(
         &self,
@@ -3320,99 +3322,15 @@ impl Ds4GraphExec {
         if m <= exact_rows {
             return self.proj_b(ctx, pass, sets, x, None, m, exact_rows);
         }
-        let policy = ProjectionRows { len: m, gemv_limit: exact_rows };
-        #[cfg(target_os = "linux")]
-        {
-            if policy.can_use_i8_q8_0(ctx, sets, x, scratch)
-                || policy.can_use_i8_q4_k_repacked(ctx, sets, x, scratch)
-                || policy.can_use_i8_kquant_raw(ctx, sets, x, scratch)
-            {
-                return policy.project_with_scratch(
-                    ctx,
-                    pass,
-                    scratch,
-                    x,
-                    sets,
-                    GemvMode::R2,
-                );
-            }
-            if sets.iter().any(|(w, _)| {
-                matches!(
-                    w.ty,
-                    GgmlType::Q8_0 | GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K
-                )
-            }) {
-                let mut q8: Vec<(&QWeight, &Tensor)> = Vec::new();
-                let mut kq: Vec<(&QWeight, &Tensor)> = Vec::new();
-                let mut rest: Vec<(&QWeight, &Tensor)> = Vec::new();
-                for &pair in sets {
-                    match pair.0.ty {
-                        GgmlType::Q8_0 => q8.push(pair),
-                        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K => kq.push(pair),
-                        _ => rest.push(pair),
-                    }
-                }
-                let q8_ok =
-                    !q8.is_empty() && policy.can_use_i8_q8_0(ctx, &q8, x, scratch);
-                let kq_ok = !kq.is_empty()
-                    && (policy.can_use_i8_q4_k_repacked(ctx, &kq, x, scratch)
-                        || policy.can_use_i8_kquant_raw(ctx, &kq, x, scratch));
-                if !q8_ok {
-                    rest.append(&mut q8);
-                }
-                if !kq_ok {
-                    rest.append(&mut kq);
-                }
-                if q8_ok || kq_ok {
-                    let mut scratch_dirty = false;
-                    if q8_ok {
-                        policy.project_with_scratch(
-                            ctx,
-                            pass,
-                            scratch,
-                            x,
-                            &q8,
-                            GemvMode::R2,
-                        )?;
-                        scratch_dirty = true;
-                    }
-                    if kq_ok {
-                        if scratch_dirty {
-                            pass.memory_barrier()?;
-                        }
-                        policy.project_with_scratch(
-                            ctx,
-                            pass,
-                            scratch,
-                            x,
-                            &kq,
-                            GemvMode::R2,
-                        )?;
-                        scratch_dirty = true;
-                    }
-                    if !rest.is_empty() {
-                        let needs_bf16 =
-                            rest.iter().any(|(w, _)| k::gemm_bx_with_takes(w));
-                        let xb = if needs_bf16 {
-                            if scratch_dirty {
-                                pass.memory_barrier()?;
-                            }
-                            k::to_bf16(ctx, pass, x, scratch, m * rest[0].0.cols)?;
-                            pass.memory_barrier()?;
-                            Some(scratch)
-                        } else {
-                            None
-                        };
-                        self.proj_b(ctx, pass, &rest, x, xb, m, exact_rows)?;
-                    }
-                    return Ok(());
-                }
-            }
-        }
-        let _ = policy;
-        k::to_bf16(ctx, pass, x, scratch, m * sets[0].0.cols)?;
-        pass.memory_barrier()?;
-        self.proj_b(ctx, pass, sets, x, Some(scratch), m, exact_rows)
+        ProjectionRows { len: m, gemv_limit: exact_rows }.project_large_with_scratch(
+            ctx,
+            pass,
+            scratch,
+            x,
+            sets,
+            Bf16FallbackPolicy::AlwaysGemmBxWith,
+            |rest, xb| self.proj_b(ctx, pass, rest, x, xb, m, exact_rows),
+        )
     }
 
     /// Converts `m * width` F32 values in `x` to BF16 in `xb` for prompt runs.

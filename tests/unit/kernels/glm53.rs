@@ -9971,3 +9971,164 @@ fn glm53_kda_and_bx_ab_timing() {
         );
     }
 }
+
+/// Regression for `ProjectionRows::project_large_with_scratch` with a mixed
+/// `[Q8_0, Q4_K, BF16]` batch sharing one scratch buffer across the `Q8_0`
+/// `m = 31` -> `32` boundary: asserts the exact fallback set and BF16 flag per
+/// host capability, bit-matches independent single-weight dispatches using
+/// separate scratch buffers, and checks exact-representable integer inputs
+/// against the CPU reference.
+#[test]
+fn projection_large_with_scratch_mixed_m31_m32() -> Result<()> {
+    use crate::kernels::projection::{
+        Bf16FallbackPolicy, ProjectionRows, projection_i8_available,
+    };
+    use GgmlType::{Bf16, Q4K, Q8_0};
+
+    let ctx = ctx();
+    let cols = 256usize;
+    let rows = 64usize;
+
+    // Exact small-integer Q8_0 blocks (d = 1.0, q in {-1, 0, 1}).
+    let mut raw_q8 = vec![0u8; rows * (cols / 32) * 34];
+    for r in 0..rows {
+        for b in 0..(cols / 32) {
+            let blk = &mut raw_q8[(r * (cols / 32) + b) * 34..][..34];
+            blk[..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+            for j in 0..32 {
+                blk[2 + j] = (((r + b * 32 + j) % 3) as i8 - 1) as u8;
+            }
+        }
+    }
+    // Exact small-integer Q4_K block (d = 1.0, dmin = 0.0, scales = 1,
+    // mins = 0, nibbles in {0, 1, 2}).
+    let mut raw_q4k = vec![0u8; rows * (cols / 256) * 144];
+    for r in 0..rows {
+        let blk = &mut raw_q4k[r * 144..][..144];
+        blk[..2].copy_from_slice(&half::f16::from_f32(1.0).to_le_bytes());
+        blk[2..4].copy_from_slice(&half::f16::from_f32(0.0).to_le_bytes());
+        blk[4..8].copy_from_slice(&[1; 4]);
+        blk[8..12].copy_from_slice(&[0; 4]);
+        blk[12..16].copy_from_slice(&[1; 4]);
+        for j in 0..8 {
+            let off = 16 + (j >> 1) * 32;
+            let shift = (j & 1) * 4;
+            for l in 0..32 {
+                let q = ((r + j * 32 + l) % 3) as u8;
+                blk[off + l] |= q << shift;
+            }
+        }
+    }
+    // Exact small-integer BF16 matrix (values in {-1.0, 0.0, 1.0}).
+    let mut raw_bf16 = vec![0u8; rows * cols * 2];
+    for r in 0..rows {
+        for c in 0..cols {
+            let v = (((r + c) % 3) as i32 - 1) as f32;
+            let at = (r * cols + c) * 2;
+            raw_bf16[at..at + 2]
+                .copy_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+        }
+    }
+
+    let w_q8 = QWeight::from_bytes(&ctx, &raw_q8, Q8_0, cols, rows)?;
+    let w_q4k = QWeight::from_bytes(&ctx, &raw_q4k, Q4K, cols, rows)?;
+    let w_bf16 = QWeight::from_bytes(&ctx, &raw_bf16, Bf16, cols, rows)?;
+    let weights = [&w_q8, &w_q4k, &w_bf16];
+    let cpus = [
+        mat(Q8_0, &raw_q8, rows, cols),
+        mat(Q4K, &raw_q4k, rows, cols),
+        mat(Bf16, &raw_bf16, rows, cols),
+    ];
+    let i8_ok = cfg!(target_os = "linux") && projection_i8_available(&ctx);
+
+    for m in [31usize, 32] {
+        // Every 32-element block has amax = 1.0 with values in {-1, 0, 1},
+        // exact in F32, BF16, and symmetric INT8 g32 quantization.
+        let x: Vec<f32> = (0..m * cols)
+            .map(|i| match ((i / cols) + (i % cols)) % 4 {
+                0 => 1.0,
+                2 => -1.0,
+                _ => 0.0,
+            })
+            .collect();
+        let tx = tensor(&ctx, &x);
+        #[cfg(target_os = "linux")]
+        let min_bytes = [
+            crate::kernels::embeddinggemma2::i8_scratch_bytes(m, cols, false)
+                .unwrap_or(0),
+            i8_kquant_scratch_bytes(m, cols).unwrap_or(0),
+            m * cols * 2,
+        ]
+        .into_iter()
+        .max()
+        .unwrap();
+        #[cfg(not(target_os = "linux"))]
+        let min_bytes = m * cols * 2;
+        let scratch_elems = min_bytes.div_ceil(2);
+        let scratch = Tensor::zeros(&ctx, &[scratch_elems], DType::BF16)?;
+        let sc_single = [
+            Tensor::zeros(&ctx, &[scratch_elems], DType::BF16)?,
+            Tensor::zeros(&ctx, &[scratch_elems], DType::BF16)?,
+            Tensor::zeros(&ctx, &[scratch_elems], DType::BF16)?,
+        ];
+        let ys = [zeros(&ctx, m * rows), zeros(&ctx, m * rows), zeros(&ctx, m * rows)];
+        let refs =
+            [zeros(&ctx, m * rows), zeros(&ctx, m * rows), zeros(&ctx, m * rows)];
+        let sets: Vec<(&QWeight, &Tensor)> = weights.iter().copied().zip(&ys).collect();
+
+        let plan = ProjectionRows { len: m, gemv_limit: 8 };
+        let mut fallback_tys = Vec::new();
+        let mut fallback_xb = None;
+        let pass = ctx.begin()?;
+        plan.project_large_with_scratch(
+            &ctx,
+            &pass,
+            &scratch,
+            &tx,
+            &sets,
+            Bf16FallbackPolicy::MatrixUnitsGemmBx,
+            |rest, xb| {
+                fallback_tys.extend(rest.iter().map(|(w, _)| w.ty));
+                fallback_xb = Some(xb.is_some());
+                plan.project(&ctx, &pass, rest, &tx, xb, GemvMode::Standard)
+            },
+        )?;
+        for ((&w, yr), sc) in weights.iter().zip(&refs).zip(&sc_single) {
+            plan.project_with_scratch(
+                &ctx,
+                &pass,
+                sc,
+                &tx,
+                &[(w, yr)],
+                GemvMode::Standard,
+            )?;
+        }
+        pass.commit_wait()?;
+
+        let expected_fallback = if !i8_ok {
+            vec![Q8_0, Q4K, Bf16]
+        } else if m == 31 {
+            vec![Bf16, Q8_0]
+        } else {
+            vec![Bf16]
+        };
+        assert_eq!(fallback_tys, expected_fallback, "m={m} i8_ok={i8_ok}");
+        assert_eq!(fallback_xb, Some(ctx.matrix_units()), "m={m}");
+
+        for (i, ((&w, cpu), (y, yr))) in
+            weights.iter().zip(&cpus).zip(ys.iter().zip(&refs)).enumerate()
+        {
+            assert_eq!(
+                y.raw_bytes(),
+                yr.raw_bytes(),
+                "shared vs single scratch mismatch {:?} m={m}",
+                w.ty
+            );
+            let want: Vec<f32> =
+                x.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+            let tol = if i == 2 { 1e-4 } else { 5e-3 };
+            assert_close(&y.to_f32()?, &want, tol, tol);
+        }
+    }
+    Ok(())
+}
