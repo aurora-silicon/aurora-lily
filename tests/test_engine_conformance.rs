@@ -90,11 +90,14 @@ fn checkpoint<Expected: LanguageModel>(
 fn conformance_distinguishes_families_using_the_same_engine() {
     let families = [
         ("LILY_MODEL_DIR_FLASH", &["qwen4_exp", "qwen4_moe"][..]),
-        ("LILY_QWEN36_GGUF", &["qwen35", "qwen3_5_text"]),
+        (
+            "LILY_QWEN36_GGUF",
+            &["qwen35", "qwen35moe", "qwen3_5", "qwen3_5_text", "qwen3_5_moe"],
+        ),
         ("LILY_GRAPH_IR_DIR", &["graph_ir"]),
-        ("LILY_GEMMA4_GGUF", &["gemma4"]),
-        ("LILY_GLM53_GGUF", &["glm5_next"]),
-        ("LILY_DS4_GGUF", &["deepseek_v4"]),
+        ("LILY_GEMMA4_GGUF", &["gemma4", "gemma4_text"]),
+        ("LILY_GLM53_GGUF", &["glm5-next", "glm5_next"]),
+        ("LILY_DS4_GGUF", &["deepseek4", "deepseek_v4"]),
         ("LILY_INKLING2_GGUF", &["inkling2", "inkling2_loop"]),
         ("LILY_GLIMMER_GGUF", &["muse-glimmer"]),
         #[cfg(target_os = "linux")]

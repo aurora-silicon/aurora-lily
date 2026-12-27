@@ -283,7 +283,9 @@ from `Capabilities::of`. For a standard GGUF, extend
 configuration and tokenizer. Check `checkpoint_model_type` for direct files
 and `has_builtin_graph_dir` for directories that bypass auto-wiring. The server
 reads the context limit from the architecture key. Qwen4 converts its
-different GGUF schema before registry dispatch.
+different GGUF schema before registry dispatch. Check the ID exposed by
+`served_id` and the options accepted by `ensure_loop_sidecar_supported`.
+Directory aliases and GGUF metadata can differ even for the same family.
 
 For a Linux Glimmer checkpoint, after setting `LILY_GLIMMER_GGUF` and
 `LILY_DFLASH2`, run the following on a machine with sufficient memory.

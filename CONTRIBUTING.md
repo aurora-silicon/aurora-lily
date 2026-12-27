@@ -32,6 +32,11 @@ cargo test --profile release-test --locked -p lily --lib -- --test-threads=1
 cargo test --profile release-test --locked -p lily-serve --lib -- --test-threads=1
 ```
 
+The disk-cache tests exercise the production 8 GiB free-space margin.
+Check `df -h "${TMPDIR:-/tmp}"` before running them. On a 16 GB Air the
+default tmpfs can be smaller than the entire margin. Set `TMPDIR` to a
+private directory on a volume with more than 8 GiB free for both builds.
+
 The checkpoint-backed tokenizer and model tests read `LILY_MODEL_DIR_FLASH`
 or backend-specific checkpoint variables. See the engine conformance
 example below.
