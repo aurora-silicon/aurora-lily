@@ -3566,14 +3566,14 @@ fn dspark_fused_markov_q4_head_and_attn_mu_split_q32_match_reference() {
             let tk = Tensor::from_bytes(
                 &ctx,
                 bytemuck::cast_slice(&k_f16),
-                &[slots, nkv, hd],
+                &[slots, nkv * hd],
                 DType::F16,
             )
             .unwrap();
             let tv = Tensor::from_bytes(
                 &ctx,
                 bytemuck::cast_slice(&v_f16),
-                &[slots, nkv, hd],
+                &[slots, nkv * hd],
                 DType::F16,
             )
             .unwrap();
