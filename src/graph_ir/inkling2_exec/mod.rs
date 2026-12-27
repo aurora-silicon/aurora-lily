@@ -1109,6 +1109,9 @@ pub(crate) struct Inkling2GraphExec {
     vision: MultimodalTower,
     /// Optional SSD-backed routed-expert cache (2-tensor fused GGUF mode).
     expert_cache: Option<ExpertCache>,
+    /// Residency belongs to this cache. Reusing scratch from a previous
+    /// load must never suppress a wait on a bucket that can now evict.
+    decode_delays: Vec<usize>,
     #[cfg(target_os = "linux")]
     ane: Option<Inkling2AnePrefill>,
     /// Format of the attention K/V caches (`--kv-cache`, [`resolve_kv_format`]):
@@ -1130,6 +1133,11 @@ impl Inkling2GraphExec {
             layer.slot_of = Some(slot_of);
             layer.n_slots = n_slots;
         }
+        self.decode_delays = if std::env::var_os("LILY_EXPERT_TRACE").is_none() {
+            route_delays(&self.schedule, |ip| cache.fixed_gguf_layer(ip))
+        } else {
+            Vec::new()
+        };
         self.expert_cache = Some(cache);
         Ok(())
     }
@@ -1578,7 +1586,7 @@ pub(crate) struct Inkling2GraphScratch {
     exp_ids: Tensor,
     /// Single-row routing can reuse the prompt allocation with one
     /// non-overlapping view per visit, including repeated physical layers.
-    decode_routes: Vec<(Tensor, usize)>,
+    decode_routes: Vec<Tensor>,
     moe_slots: Option<Tensor>,
     moe_gu_scale_rk: Option<Tensor>,
     moe_dn_scale_rk: Option<Tensor>,
@@ -1750,15 +1758,9 @@ impl Inkling2GraphScratch {
         );
         let exp_ids = Tensor::zeros(ctx, &[r * k_exp], DType::U32)?;
         let mut decode_routes = Vec::new();
-        if let Some(cache) = &exec.expert_cache
-            && r >= exec.schedule.len()
-            && std::env::var_os("LILY_EXPERT_TRACE").is_none()
-        {
-            let delays = route_delays(&exec.schedule, |ip| cache.fixed_gguf_layer(ip));
-            if delays.iter().any(|&d| d > 0) {
-                for (i, delay) in delays.into_iter().enumerate() {
-                    decode_routes.push((exp_ids.view(i * k_exp, &[k_exp])?, delay));
-                }
+        if r >= exec.schedule.len() && exec.decode_delays.iter().any(|&d| d > 0) {
+            for i in 0..exec.schedule.len() {
+                decode_routes.push(exp_ids.view(i * k_exp, &[k_exp])?);
             }
         }
 

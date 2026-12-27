@@ -478,6 +478,13 @@ impl Inkling2GraphExec {
             self.dspark.as_ref().map_or(&[], |d| d.cfg.target_layers.as_slice());
 
         let gated = self.expert_cache.is_some();
+        // Keep deferred reads inside a single borrowed pass. An owned
+        // encoder can split at visit boundaries. Scratch from another
+        // load may lack disjoint views, so fall back for the whole pass.
+        let defer_routes = rows == 1
+            && !fp.is_owned()
+            && self.decode_delays.len() == self.schedule.len()
+            && sc.decode_routes.len() == self.schedule.len();
         for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
             let cp = fp.as_pass();
             let plan = &sc.visit_plans[visit_idx];
@@ -2320,13 +2327,8 @@ impl Inkling2GraphExec {
                 rows,
             )?;
             cp.memory_barrier()?;
-            // Owned passes can split at a visit boundary. Keep all
-            // deferred reads inside one borrowed, single-row pass.
-            let (route_ids, delay) = if rows == 1
-                && !fp.is_owned()
-                && let Some((view, delay)) = sc.decode_routes.get(visit_idx)
-            {
-                (view, *delay)
+            let (route_ids, delay) = if defer_routes {
+                (&sc.decode_routes[visit_idx], self.decode_delays[visit_idx])
             } else {
                 (&sc.exp_ids, 0)
             };

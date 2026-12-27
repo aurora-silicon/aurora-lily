@@ -1992,6 +1992,7 @@ impl Inkling2GraphExec {
             drafts: 0,
             vision: MultimodalTower::None,
             expert_cache: None,
+            decode_delays: Vec::new(),
             #[cfg(target_os = "linux")]
             ane: None,
             kv_format,
@@ -2318,6 +2319,7 @@ impl Inkling2GraphExec {
             drafts: 0,
             vision: MultimodalTower::None,
             expert_cache: None,
+            decode_delays: Vec::new(),
             #[cfg(target_os = "linux")]
             ane: None,
             kv_format,
@@ -2750,6 +2752,7 @@ impl Inkling2GraphExec {
             drafts: 0,
             vision: MultimodalTower::None,
             expert_cache: None,
+            decode_delays: Vec::new(),
             #[cfg(target_os = "linux")]
             ane: None,
             kv_format,
