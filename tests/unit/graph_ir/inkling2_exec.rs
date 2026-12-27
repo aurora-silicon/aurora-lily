@@ -45,6 +45,19 @@ fn situ_out_holds_every_run_off_the_matrix_unit_route() {
 }
 
 #[test]
+fn route_views_must_match_the_active_expert_count() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let ids = Tensor::zeros(&ctx, &[8], DType::U32)?;
+    let views = [ids.view(0, &[4])?, ids.view(4, &[4])?];
+    assert!(route_views_match(&views, 2, 4));
+    assert!(!route_views_match(&views, 2, 8));
+    assert!(!route_views_match(&views, 2, 2));
+    assert!(!route_views_match(&views, 3, 4));
+    assert!(!route_views_match(&[], 0, 4));
+    Ok(())
+}
+
+#[test]
 fn resident_visits_share_only_the_next_wait_in_this_pass() {
     let schedule = [(0, 0, 0), (1, 1, 0), (2, 2, 0), (3, 1, 1), (4, 2, 1), (5, 3, 0)];
     assert_eq!(route_delays(&schedule, |ip| ip != 2), [2, 1, 0, 1, 0, 0]);

@@ -484,7 +484,11 @@ impl Inkling2GraphExec {
         let defer_routes = rows == 1
             && !fp.is_owned()
             && self.decode_delays.len() == self.schedule.len()
-            && sc.decode_routes.len() == self.schedule.len();
+            && route_views_match(
+                &sc.decode_routes,
+                self.schedule.len(),
+                self.cfg.n_expert_used,
+            );
         for (visit_idx, &(slot, ip, pass_idx)) in self.schedule.iter().enumerate() {
             let cp = fp.as_pass();
             let plan = &sc.visit_plans[visit_idx];

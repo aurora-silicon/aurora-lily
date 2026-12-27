@@ -1611,6 +1611,12 @@ pub(crate) struct Inkling2GraphScratch {
     vocab: usize,
 }
 
+/// Scratch can outlive a model load. Each visit gets a view with the same
+/// stride, so a single width check covers every pair of adjacent visits.
+fn route_views_match(views: &[Tensor], visits: usize, top_k: usize) -> bool {
+    views.len() == visits && views.first().is_some_and(|ids| ids.numel() == top_k)
+}
+
 /// Count forward to the next visit that must resolve its experts. Always
 /// wait at the final visit so the worker finishes reading before scratch
 /// is reused, including when the entire slab fits.
