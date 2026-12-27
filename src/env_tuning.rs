@@ -407,6 +407,9 @@ pub struct RuntimeKnobs {
     /// `LILY_QWEN4_TREE_OVERHEAD`: relative `verify_tree` step overhead (default `0.14`).
     pub qwen4_tree_overhead: f32,
 
+    /// `LILY_GLIMMER_PACK_VERIFY`: pack Q4_K tree activations once per projection.
+    pub glimmer_pack_verify: bool,
+
     /// `LILY_ABLATE`: diagnostic decode-kernel ablation bitmask (default `0`).
     pub ablate_mask: u32,
 }
@@ -457,6 +460,7 @@ impl Default for RuntimeKnobs {
             qwen4_tree_min_prob: None,
             qwen4_tree_min_logp: None,
             qwen4_tree_overhead: QWEN4_TREE_DEFAULT_OVERHEAD,
+            glimmer_pack_verify: true,
             ablate_mask: 0,
         }
     }
@@ -599,6 +603,8 @@ impl RuntimeKnobs {
             parse_f32_nonneg(get("LILY_QWEN4_TREE_OVERHEAD").as_deref())
                 .unwrap_or(QWEN4_TREE_DEFAULT_OVERHEAD);
 
+        let glimmer_pack_verify =
+            parse_bool(get("LILY_GLIMMER_PACK_VERIFY").as_deref(), true);
         let ablate_mask =
             crate::ablate::parse_mask(get("LILY_ABLATE").as_deref(), warn);
 
@@ -646,6 +652,7 @@ impl RuntimeKnobs {
             qwen4_tree_min_prob,
             qwen4_tree_min_logp,
             qwen4_tree_overhead,
+            glimmer_pack_verify,
             ablate_mask,
         }
     }
@@ -823,6 +830,9 @@ impl RuntimeKnobs {
                 "LILY_QWEN4_TREE_OVERHEAD",
                 self.qwen4_tree_overhead.to_string(),
             ));
+        }
+        if self.glimmer_pack_verify != d.glimmer_pack_verify {
+            out.push(("LILY_GLIMMER_PACK_VERIFY", bool_str(self.glimmer_pack_verify)));
         }
         if self.ablate_mask != d.ablate_mask {
             out.push(("LILY_ABLATE", crate::ablate::format_mask(self.ablate_mask)));

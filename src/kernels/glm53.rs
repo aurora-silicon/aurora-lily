@@ -2004,6 +2004,18 @@ fn gemv_cmat_quant_sets(
     m: usize,
     l: GemvLayout,
 ) -> Result<()> {
+    check_cmat_quant_sets(ctx, ty, sets, x, m, l)?;
+    gemv_cmat_quant_group(ctx, pass, cmat_quant_kernel(ty)?, sets, x, m, l)
+}
+
+fn check_cmat_quant_sets(
+    ctx: &MetalContext,
+    ty: GgmlType,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+    l: GemvLayout,
+) -> Result<()> {
     ensure!(ctx.matrix_units(), "cmat_quant requires matrix units");
     ensure!(
         ctx.max_workgroup_invocations() >= 128,
@@ -2077,7 +2089,53 @@ fn gemv_cmat_quant_sets(
             .ok_or_else(|| anyhow::anyhow!("cmat_quant output size overflow"))?;
         ensure!(y.numel() >= min_y, "cmat_quant output of {}", y.numel());
     }
-    gemv_cmat_quant_group(ctx, pass, cmat_quant_kernel(ty)?, sets, x, m, l)
+    Ok(())
+}
+
+/// Pack the same BF16 matrix operand once for all output tiles of a wide
+/// Glimmer tree projection. Leave narrow rows, mixed layouts and non-Q4_K
+/// weights on their existing paths, including the exact F32 scalar reduction.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_packed_q4_k_verify(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    scratch: &Tensor,
+    m: usize,
+) -> Result<bool> {
+    let Some(&(first, _)) = sets.first() else { return Ok(false) };
+    let k = first.cols;
+    if !(GEMV_MAX_ROWS_WIDE + 1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+        || k > 64 * u16::MAX as usize
+        || scratch.dtype() != DType::BF16
+        || !aligned_offset(scratch, 16)
+        || scratch.numel() < 16 * k
+        || !sets.iter().all(|(w, _)| {
+            w.cols == k
+                && cmat_quant_path(ctx, w, x, m) == Some(CmatQuantPath::Q4KLegacy)
+        })
+    {
+        return Ok(false);
+    }
+    let layout = GemvLayout {
+        x_group: sets.iter().map(|(w, _)| w.rows).max().unwrap_or(1),
+        x_row_stride: k,
+        y_row_stride: 0,
+    };
+    check_cmat_quant_sets(ctx, GgmlType::Q4K, sets, x, m, layout)?;
+    let pack = ctx.pipeline("glm53_cmat_pack_a", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pack,
+        &[x.binding(), scratch.binding()],
+        &[&u32_bytes(k), &u32_bytes(m)],
+        Grid::Threadgroups { groups: (k / 64, 1, 1), threadgroup: (128, 1, 1) },
+    )?;
+    pass.level_barrier(&[scratch])?;
+    let kernel =
+        CmatKernel { name: "glm53_cmat_q4_k_bx_n16_sk4", rows_per_wg: 16, tg: 128 };
+    gemv_cmat_quant_group(ctx, pass, kernel, sets, scratch, m, layout)?;
+    Ok(true)
 }
 
 /// Direct-load cooperative-matrix `Q4_K` GEMV/small-batch GEMM for `m` in

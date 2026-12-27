@@ -26,7 +26,7 @@
 
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer CmatU16RO { uint16_t v[]; };
 
-#if defined(KERNEL_glm53_cmat_q4_k_n16_sk4)
+#if defined(KERNEL_glm53_cmat_q4_k_n16_sk4) || defined(KERNEL_glm53_cmat_q4_k_bx_n16_sk4)
 #define CMATQ_Q4K
 #define CMATQ_NB 1
 #define CMATQ_SK 4
@@ -58,6 +58,14 @@ shared float cmatq_red[CMATQ_SK][16][CMATQ_ROWS];
 
 float cmatq_h2f(uint bits) { return unpackHalf2x16(bits).x; }
 
+#endif // CMATQ_NB
+
+// The packed variant reads the same eight BF16 elements directly. k4 is
+// the start of a 16-element tile in units of four K values.
+#ifdef KERNEL_glm53_cmat_q4_k_bx_n16_sk4
+#define CMATQ_LOAD_A_16(ma, xa, a0, a1, k4, r0, r1, a_odd) \
+    MAT_OF_WORDS(ma, RO_U32x4(X_addr).v[(k4) * 8u + gl_SubgroupInvocationID])
+#else
 // Load a single contiguous 16-element K slice (one MatA 16x16 tile) starting at
 // vec4 offset `k4` (K element offset `4 * k4`) from F32 X into BF16 registers
 // via native hardware conversion.
@@ -81,6 +89,33 @@ float cmatq_h2f(uint bits) { return unpackHalf2x16(bits).x; }
         }                                                                                   \
     }
 
+#endif
+
+#ifdef KERNEL_glm53_cmat_pack_a
+// One subgroup per 16x16 tile, four subgroups per workgroup. Reuse the
+// direct-load conversion and edge clamping so even a partial last row
+// leaves exactly the same register values for the MMA.
+void main() {
+    const uint tile = gl_WorkGroupID.x * 4u + gl_SubgroupID;
+    const uint stride = arg_u32(2) >> 2u;
+    const uint last = arg_u32(3) - 1u;
+    const uint r0 = min(mat_lane_row(), last);
+    const uint r1 = min(mat_lane_row() + 1u, last);
+    const uint a0 = r0 * stride + 2u * mat_a_half();
+    const uint a1 = r1 * stride + 2u * mat_a_half();
+    F32x4 xa = F32x4(arg(0));
+    MatA ma;
+    CMATQ_LOAD_A_16(ma, xa, a0, a1, tile * 4u, r0, r1, mat_a_odd())
+    uvec4 words;
+    [[unroll]] for (uint i = 0u; i < 4u; ++i) {
+        words[i] = pack32(u16vec2(bfloat16BitsToUintEXT(ma[2u * i]),
+                                 bfloat16BitsToUintEXT(ma[2u * i + 1u])));
+    }
+    U32x4(arg(1)).v[tile * 32u + gl_SubgroupInvocationID] = words;
+}
+#endif
+
+#ifdef CMATQ_NB
 #ifdef CMATQ_Q4K
 vec2 cmatq_qk_factors(uvec4 hdr, float d, float dmin, uint j) {
     const uint shift = 8u * (j & 3u);

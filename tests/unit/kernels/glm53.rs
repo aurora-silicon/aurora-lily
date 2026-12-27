@@ -5760,6 +5760,72 @@ fn check_cmat_quant_gemv(ty: GgmlType, min_rows: usize, seed: u64) {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn packed_q4_k_verify_matches_cpu_and_direct_load_bits() {
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !cmat_q4_k_dispatch_enabled()
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(20261227);
+    let k = 1024;
+    let n = 1037;
+    let raw = random_blocks(&mut rng, GgmlType::Q4K, n * k);
+    let w = QWeight::from_bytes(&ctx, &raw, GgmlType::Q4K, k, n).unwrap();
+    let cpu = bf16_mat(GgmlType::Q4K, &raw, n, k);
+    let input = f32s(&mut rng, 16 * k, -1.0, 1.0);
+    let x = tensor(&ctx, &input);
+    let xb = Tensor::zeros(&ctx, &[16 * k], DType::BF16).unwrap();
+    let short = xb.view(0, &[16 * k - 1]).unwrap();
+    let y = zeros(&ctx, 16 * n);
+    let y2 = zeros(&ctx, 16 * n);
+    let direct = zeros(&ctx, 16 * n);
+    let y3 = zeros(&ctx, 16 * n);
+    let y4 = zeros(&ctx, 16 * n);
+    let sets = [(&w, &y), (&w, &y2), (&w, &y3), (&w, &y4)];
+    run(&ctx, |p| {
+        for m in [8, 17] {
+            assert!(!try_packed_q4_k_verify(&ctx, p, &sets, &x, &xb, m).unwrap());
+        }
+        assert!(!try_packed_q4_k_verify(&ctx, p, &sets, &x, &short, 9).unwrap());
+    });
+    for (m, count) in [(9, 1), (12, 2), (16, 4)] {
+        let sets = &sets[..count];
+        run(&ctx, |p| {
+            gemv_cmat_q4_k_sets(&ctx, p, &[(&w, &direct)], &x, m).unwrap();
+            assert!(try_packed_q4_k_verify(&ctx, p, sets, &x, &xb, m).unwrap());
+        });
+        // The pack kernel clamps the final pair of rows to the last live row.
+        for (i, bytes) in xb.raw_bytes().chunks_exact(2).enumerate() {
+            let lane = i / 8 % 32;
+            let row = (lane & 6) | ((lane >> 1) & 8) | ((i >> 2) & 1);
+            let col =
+                16 * (i / 256) + ((lane & 1) << 3) + ((lane >> 3) & 1) + 2 * (i & 3);
+            let v = input[row.min(m - 1) * k + col];
+            assert_eq!(
+                u16::from_le_bytes([bytes[0], bytes[1]]),
+                half::bf16::from_f32(v).to_bits()
+            );
+        }
+        let bits = |t: &Tensor| t.raw_bytes()[..4 * m * n].to_vec();
+        for (_, output) in sets {
+            assert_eq!(bits(output), bits(&direct));
+        }
+        let want: Vec<f32> = input[..m * k]
+            .chunks_exact(k)
+            .flat_map(|row| {
+                let rounded: Vec<_> =
+                    row.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+                cpu.mv(&rounded)
+            })
+            .collect();
+        assert_close(&y.to_f32().unwrap()[..m * n], &want, 1e-3, 1e-3);
+    }
+}
+
 /// Direct-load NAX cooperative-matrix Q4_K GEMV (`glm53_cmat_q4_k_n16_sk4` and
 /// `_n32_sg4`): covers `N = 512, 1037, 16397`, `K = 256, 1024`, mixed-tier
 /// grouped-vs-separate bit-exactness, strided X/Y, BF16 CPU parity, and

@@ -105,6 +105,10 @@ turn and end of text stop generation. Raw completions keep the wire format.
   Setting `LILY_GLIMMER_GQA16=0` or `LILY_G16_KERNELS=0` falls both linear
   and tree global attention back to the split-K kernel.
 
+* Glimmer packs each activation once for Q4_K cooperative-matrix projections
+  with 9 to 16 tree rows. It reuses prefill scratch and preserves the BF16
+  rounding of direct loads. Set `LILY_GLIMMER_PACK_VERIFY=0` for direct loads.
+
 ## Check the port
 
 Run the kernel comparisons on a Vulkan device. The first checkpoint test

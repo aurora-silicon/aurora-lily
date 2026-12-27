@@ -3453,6 +3453,14 @@ impl GlimmerGraphExec {
             "Glimmer tree step exceeds cache capacity"
         );
         let mode = GemvMode::WideVerify;
+        let pack = crate::env_tuning::knobs().glimmer_pack_verify;
+        let project = |x: &Tensor, sets: &[(&QWeight, &Tensor)]| -> Result<()> {
+            if pack && glm53::try_packed_q4_k_verify(ctx, p, sets, x, &sc.xb, m)? {
+                crate::lora::apply_lora_qweight_sets(ctx, p, sets, x, m)?;
+                return p.memory_barrier();
+            }
+            Self::project(ctx, p, &sc.xb, x, sets, m, mode)
+        };
         gemma4::embed(ctx, p, &self.embed, &sc.tree.tokens, &sc.y, m, 1.0)?;
         p.memory_barrier()?;
         inkling2::rms_norm(ctx, p, &sc.y, None, &sc.x, m, self.h, EMBED_NORM_EPS)?;
@@ -3473,14 +3481,9 @@ impl GlimmerGraphExec {
         let res_pipe = ctx.pipeline("glimmer_residual", "", MslVersion::V3_1)?;
 
         for (i, l) in self.layers.iter().enumerate() {
-            Self::project(
-                ctx,
-                p,
-                &sc.xb,
+            project(
                 &sc.h,
                 &[(&l.q, &sc.q), (&l.k, &sc.k), (&l.v, &sc.v), (&l.gate, &sc.gate)],
-                m,
-                mode,
             )?;
             let (k, v) = s.core.row_major_kv(i)?;
             p.dispatch_at(
@@ -3522,7 +3525,7 @@ impl GlimmerGraphExec {
             )?;
             p.memory_barrier()?;
 
-            Self::project(ctx, p, &sc.xb, &sc.heads, &[(&l.o, &sc.y)], m, mode)?;
+            project(&sc.heads, &[(&l.o, &sc.y)])?;
             p.dispatch_at(
                 &res_pipe,
                 &[
@@ -3537,19 +3540,11 @@ impl GlimmerGraphExec {
             )?;
             p.memory_barrier()?;
 
-            Self::project(
-                ctx,
-                p,
-                &sc.xb,
-                &sc.h,
-                &[(&l.ff_gate, &sc.ff_gate), (&l.up, &sc.up)],
-                m,
-                mode,
-            )?;
+            project(&sc.h, &[(&l.ff_gate, &sc.ff_gate), (&l.up, &sc.up)])?;
             inkling2::silu_mul(ctx, p, &sc.ff_gate, &sc.up, &sc.up, m * self.ff)?;
             p.memory_barrier()?;
 
-            Self::project(ctx, p, &sc.xb, &sc.up, &[(&l.down, &sc.y)], m, mode)?;
+            project(&sc.up, &[(&l.down, &sc.y)])?;
             let next_norm = self.layers.get(i + 1).map_or(&self.norm, |n| &n.pre_attn);
             p.dispatch_at(
                 &res_pipe,

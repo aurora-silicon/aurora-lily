@@ -14,6 +14,17 @@ fn knobs_from(pairs: &[(&str, &str)]) -> RuntimeKnobs {
 }
 
 #[test]
+fn glimmer_verify_pack_is_opt_out() {
+    assert!(knobs_from(&[]).glimmer_pack_verify);
+    let disabled = knobs_from(&[("LILY_GLIMMER_PACK_VERIFY", "off")]);
+    assert!(!disabled.glimmer_pack_verify);
+    assert_eq!(
+        disabled.active_overrides(),
+        vec![("LILY_GLIMMER_PACK_VERIFY", "0".to_owned())]
+    );
+}
+
+#[test]
 fn registry_constants_match_subsystem_defaults() {
     assert_eq!(QSA_SPLIT_DEFAULT, KERNEL_QSA_SPLIT_SMALL);
     assert_eq!(QSA_SPLIT_MIN, KERNEL_QSA_SPLIT_MIN);
