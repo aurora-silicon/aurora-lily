@@ -1394,9 +1394,15 @@ pub(crate) fn draft_bf16_sets(
     {
         return Ok(false);
     }
-    // Smaller sets and split-K use a different serial reduction.
+    // Serial gguf_project_sets checks each projection before grouping. A
+    // large Q must not hide split-K in K or V. Once grouped, the total
+    // height selects G16 for short requests and determines the lane count.
     let n = sets.iter().map(|(w, _)| w.rows).sum::<usize>();
-    if n < 32 || !qg::gemv_supports_wide(ctx, w0.ty, k, n, qg::GEMV_MAX_ROWS_WIDE) {
+    if n < 32
+        || !sets
+            .iter()
+            .all(|(w, _)| qg::gemv_supports_part(ctx, w, x, qg::GEMV_MAX_ROWS_WIDE))
+    {
         return Ok(false);
     }
     let kernel = if k >= 512 && n <= 640 {

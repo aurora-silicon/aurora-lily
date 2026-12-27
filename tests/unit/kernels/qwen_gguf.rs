@@ -196,6 +196,115 @@ fn dflash2_bf16_batch_matches_serial_bits_and_cpu() {
     }
 }
 
+/// The 32-row cutoff applies to grouped height. Each part is smaller,
+/// and the K=512 boundary changes the serial reduction from 8 to 32 lanes.
+#[test]
+fn dflash2_bf16_grouped_boundaries_match_serial_bits_and_cpu() {
+    let ctx = ctx();
+    if !use_g16_kernels(&ctx) || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(1702);
+    for k in [480, 512] {
+        let (x, tx) = bf16_input(&ctx, &mut rng, 17 * k);
+        for n in [31, 32] {
+            let [(wa, ca), (wb, cb)] = [15, n - 15].map(|rows| {
+                let ty = GgmlType::Bf16;
+                let raw = random_blocks(&mut rng, ty, rows * k);
+                (
+                    QWeight::from_bytes(&ctx, &raw, ty, k, rows).unwrap(),
+                    decode(ty, &raw),
+                )
+            });
+            for m in [8, 9, 16, 17] {
+                let outputs = || {
+                    [
+                        Tensor::zeros(&ctx, &[m, wa.rows], DType::BF16).unwrap(),
+                        Tensor::zeros(&ctx, &[m, wb.rows], DType::F32).unwrap(),
+                    ]
+                };
+                let [ya, yb] = outputs();
+                let [sa, sb] = outputs();
+                let eligible = n == 32 && (9..=16).contains(&m);
+                run(&ctx, |p| {
+                    let ran = crate::kernels::dflash2::draft_bf16_sets(
+                        &ctx,
+                        p,
+                        &tx,
+                        &[(&wa, &ya), (&wb, &yb)],
+                        m,
+                    )
+                    .unwrap();
+                    assert_eq!(ran, eligible, "k={k} n={n} m={m}");
+                    if ran {
+                        for (start, rows) in [(0, 8), (8, m - 8)] {
+                            let xi = tx.view(start * k, &[rows, k]).unwrap();
+                            let a = sa.view(start * wa.rows, &[rows, wa.rows]).unwrap();
+                            let b = sb.view(start * wb.rows, &[rows, wb.rows]).unwrap();
+                            gemv_sets(
+                                &ctx,
+                                p,
+                                &xi,
+                                &[(&wa, &a), (&wb, &b)],
+                                rows,
+                                k,
+                                None,
+                            )
+                            .unwrap();
+                        }
+                    }
+                });
+                if eligible {
+                    for (y, serial, weights, atol, rtol) in
+                        [(&ya, &sa, &ca, 1e-3, 8e-3), (&yb, &sb, &cb, 1e-4, 1e-4)]
+                    {
+                        assert_eq!(
+                            y.contents(),
+                            serial.contents(),
+                            "k={k} n={n} m={m}"
+                        );
+                        let expect: Vec<f32> = x
+                            .chunks_exact(k)
+                            .take(m)
+                            .flat_map(|xi| {
+                                weights.chunks_exact(k).map(move |wi| dot(wi, xi))
+                            })
+                            .collect();
+                        assert_close(&y.to_f32().unwrap(), &expect, atol, rtol);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dflash2_bf16_grouped_rejects_split_k_siblings() {
+    let ctx = ctx();
+    if !use_g16_kernels(&ctx) || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let k = 4096;
+    let x = Tensor::zeros(&ctx, &[16, k], DType::BF16).unwrap();
+    let storage = Tensor::zeros(&ctx, &[4096, k * 2], DType::I8).unwrap();
+    let [q, key, value] = [4096, 512, 512]
+        .map(|n| QWeight::new(storage.clone(), GgmlType::Bf16, k, n).unwrap());
+    let [yq, yk, yv] = [&q, &key, &value]
+        .map(|w| Tensor::zeros(&ctx, &[16, w.rows], DType::BF16).unwrap());
+    assert!(gemv_supports_wide(&ctx, q.ty, k, q.rows + key.rows + value.rows, 8));
+    assert!(gemv_supports_part(&ctx, &q, &x, 8));
+    assert!(!gemv_supports_part(&ctx, &key, &x, 8));
+    let sets = [(&q, &yq), (&key, &yk), (&value, &yv)];
+    run(&ctx, |p| {
+        for m in [9, 16] {
+            assert!(
+                !crate::kernels::dflash2::draft_bf16_sets(&ctx, p, &x, &sets, m)
+                    .unwrap()
+            );
+        }
+    });
+}
+
 /// A view of every row's second half (eh_proj's `fc_hidden` columns): rows
 /// `row_bytes` of the full width apart.
 #[test]
