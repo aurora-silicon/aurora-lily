@@ -88,14 +88,29 @@ fn checkpoint<Expected: LanguageModel>(
 
 #[test]
 fn conformance_distinguishes_families_using_the_same_engine() {
-    for alias in ["qwen4_exp", "qwen4_moe"] {
-        check_family("LILY_MODEL_DIR_FLASH", alias).unwrap();
-        assert!(check_family("LILY_QWEN36_GGUF", alias).is_err());
+    let families = [
+        ("LILY_MODEL_DIR_FLASH", &["qwen4_exp", "qwen4_moe"][..]),
+        ("LILY_QWEN36_GGUF", &["qwen35", "qwen3_5_text"]),
+        ("LILY_GRAPH_IR_DIR", &["graph_ir"]),
+        ("LILY_GEMMA4_GGUF", &["gemma4"]),
+        ("LILY_GLM53_GGUF", &["glm5_next"]),
+        ("LILY_DS4_GGUF", &["deepseek_v4"]),
+        ("LILY_INKLING2_GGUF", &["inkling2", "inkling2_loop"]),
+        ("LILY_GLIMMER_GGUF", &["muse-glimmer"]),
+        #[cfg(target_os = "linux")]
+        ("LILY_MISTRAL5_DIR", &["mistral5_nano"]),
+    ];
+    for (expected, aliases) in families {
+        for alias in aliases {
+            for (var, _) in families {
+                assert_eq!(
+                    check_family(var, alias).is_ok(),
+                    var == expected,
+                    "{var} with {alias}"
+                );
+            }
+        }
     }
-    check_family("LILY_QWEN36_GGUF", "qwen35").unwrap();
-    check_family("LILY_GRAPH_IR_DIR", "graph_ir").unwrap();
-    assert!(check_family("LILY_MODEL_DIR_FLASH", "graph_ir").is_err());
-    assert!(check_family("LILY_GRAPH_IR_DIR", "gemma4").is_err());
 }
 
 // The machine-wide lock is per process. Also serialize test threads if a
