@@ -5424,12 +5424,10 @@ fn wide_gemv_quantized_rows_match_one_row() {
             run(&ctx, |p| gemv(&ctx, p, &w, &tx, &ym, m).unwrap());
             let got = ym.to_f32().unwrap();
             for i in 0..m {
-                assert!(
-                    got[i * rows..(i + 1) * rows]
-                        .iter()
-                        .zip(&single[i])
-                        .all(|(a, b)| a.to_bits() == b.to_bits()),
-                    "{ty:?} m={m} row={i}"
+                crate::cpu_ref::assert_same_bits::<4>(
+                    bytemuck::cast_slice(&got[i * rows..(i + 1) * rows]),
+                    bytemuck::cast_slice(&single[i]),
+                    format_args!("{ty:?} m={m} row={i}"),
                 );
             }
         }

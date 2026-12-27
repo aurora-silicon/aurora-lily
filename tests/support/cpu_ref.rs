@@ -590,6 +590,32 @@ pub fn ane_unpack_add_f16_to_f32(
     }
 }
 
+/// Keep bitwise checks exact while reporting the first mismatched element
+/// and the extent of drift instead of dumping two entire output buffers.
+#[track_caller]
+pub fn assert_same_bits<const WIDTH: usize>(
+    actual: &[u8],
+    expected: &[u8],
+    case: std::fmt::Arguments<'_>,
+) {
+    assert_eq!(actual.len(), expected.len(), "{case}: byte length mismatch");
+    assert!(actual.len().is_multiple_of(WIDTH));
+    if actual == expected {
+        return;
+    }
+    let mut differences = actual
+        .chunks_exact(WIDTH)
+        .zip(expected.chunks_exact(WIDTH))
+        .enumerate()
+        .filter(|(_, (a, b))| a != b);
+    let (i, (a, b)) = differences.next().expect("unequal buffers");
+    panic!(
+        "{case}: {} of {} differ, first at {i}: {a:02x?} vs {b:02x?}",
+        1 + differences.count(),
+        actual.len() / WIDTH
+    );
+}
+
 /// Asserts element-wise `|a - e| <= atol + rtol * |e|`, reporting the first
 /// offending index.
 pub fn assert_close(actual: &[f32], expected: &[f32], atol: f32, rtol: f32) {

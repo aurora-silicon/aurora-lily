@@ -3221,10 +3221,12 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
                 )
                 .unwrap();
             });
-            assert_eq!(
+            crate::cpu_ref::assert_same_bits::<2>(
                 out_grp.raw_bytes(),
                 ref_bytes.as_slice(),
-                "verify grouped {gu_ty:?}/{down_ty:?} m={m} differs from m=1 ungrouped"
+                format_args!(
+                    "verify grouped {gu_ty:?}/{down_ty:?} m={m} vs m=1 ungrouped"
+                ),
             );
             // Also verify ungrouped multi-row `moe_gate_up` + `moe_down` at m=2..=8
             // (covering `qg_g16_moe_down2_{q4_k,q5_k,iq4_xs}`) matches m=1 bit-for-bit.
@@ -3251,10 +3253,12 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
                     )
                     .unwrap();
                 });
-                assert_eq!(
+                crate::cpu_ref::assert_same_bits::<2>(
                     out_m.raw_bytes(),
                     ref_bytes.as_slice(),
-                    "ungrouped {gu_ty:?}/{down_ty:?} m={m} differs from m=1 ungrouped"
+                    format_args!(
+                        "ungrouped {gu_ty:?}/{down_ty:?} m={m} vs m=1 ungrouped"
+                    ),
                 );
             }
         }

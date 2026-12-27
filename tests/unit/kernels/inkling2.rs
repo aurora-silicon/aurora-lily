@@ -5766,7 +5766,11 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
     let ids = ids.to_u32()?;
     assert_eq!(ids, grouped_ids.to_u32()?);
     assert_eq!(probs.to_f32()?, grouped_probs.to_f32()?);
-    assert!(serial.raw_bytes() == packed.raw_bytes(), "{ty:?}");
+    crate::cpu_ref::assert_same_bits::<4>(
+        packed.raw_bytes(),
+        serial.raw_bytes(),
+        format_args!("{ty:?} packed vs serial"),
+    );
 
     // Check the activation independently of the serial GPU path. Decode
     // only the selected experts so the test needs one matrix of scratch.
