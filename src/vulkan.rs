@@ -826,7 +826,7 @@ struct Dev {
     /// Whether the GPU is an Apple G13 (M1): its smaller register file prefers
     /// `sgemm_*_m8_small` (32x64, 128 threads, 8 MatC8 accumulators/subgroup)
     /// over the 64x128 16-accumulator tile (+33% prefill on M1 Air, 2026-12-06).
-    prefer_small_m8: bool,
+    g13: bool,
     /// Whether the GPU is an Apple M5 Ultra (G17D dual-die, 80 cores): selects
     /// wider workgroup packing where it boosts M5 Ultra DRAM bandwidth without
     /// regressing 40-core M5 Max.
@@ -1352,7 +1352,7 @@ impl Dev {
                 .windows(4)
                 .any(|w| matches!(w, b"(G13" | b"(G14" | b"(G15" | b"(G16"))
                 && std::env::var_os("LILY_G16_KERNELS").is_none_or(|v| v != "0");
-            let prefer_small_m8 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
+            let g13 = dev_name_bytes.windows(4).any(|w| w == b"(G13");
             let is_m5_ultra = dev_name_bytes.windows(5).any(|w| w == b"(G17D")
                 || dev_name_bytes.windows(8).any(|w| w == b"M5 Ultra");
             let calibrated = calibrate.then(|| {
@@ -1470,7 +1470,7 @@ impl Dev {
                 shader_integer_dot_product,
                 cooperative_matrix_register_ops,
                 g16,
-                prefer_small_m8,
+                g13,
                 is_m5_ultra,
                 subgroup32,
                 calibrated,
@@ -3987,7 +3987,12 @@ impl MetalContext {
     /// Whether the GPU prefers the smaller 32x64 cooperative-matrix prefill tile
     /// (`sgemm_*_m8_small`, 128 threads): true on Apple G13 (M1).
     pub fn prefer_small_m8(&self) -> bool {
-        self.dev.prefer_small_m8
+        self.g13()
+    }
+
+    /// G13 detection is independent of the G16 kernel override.
+    pub(crate) fn g13(&self) -> bool {
+        self.dev.g13
     }
 
     /// Whether the GPU is an Apple M5 Ultra (dual-die G17D).

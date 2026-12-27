@@ -278,7 +278,7 @@ fn warm_passes_end_at_their_release() {
     drop(warmer);
 }
 
-/// A warm pass nobody releases ends at `Warmer::CAP` polls; prints how long
+/// A warm pass nobody releases ends at the device poll cap; prints how long
 /// that takes on the GPU.
 #[test]
 fn a_warm_pass_nobody_releases_ends_at_its_cap() {
@@ -289,13 +289,14 @@ fn a_warm_pass_nobody_releases_ends_at_its_cap() {
         .pipeline("expert_cache_warm", super::WARM_SRC, MslVersion::V3_1)
         .expect("kernel");
     let flag = Tensor::zeros(&ctx, &[1], DType::U32).expect("flag");
+    let cap = Warmer::poll_cap(&ctx);
     let mut times = Vec::new();
     for _ in 0..10 {
         let pass = ctx.begin().expect("pass");
         pass.dispatch_at(
             &kernel,
             &[flag.binding()],
-            &[&1u32.to_ne_bytes(), &Warmer::CAP.to_ne_bytes()],
+            &[&1u32.to_ne_bytes(), &cap.to_ne_bytes()],
             Grid::Threads { grid: (32, 1, 1), threadgroup: (32, 1, 1) },
         )
         .expect("dispatch");
@@ -306,7 +307,7 @@ fn a_warm_pass_nobody_releases_ends_at_its_cap() {
     times.sort_by(f64::total_cmp);
     println!(
         "a warm pass of {} polls: {:.3} to {:.3} ms on the GPU (median {:.3})",
-        Warmer::CAP,
+        cap,
         times[0],
         times[times.len() - 1],
         times[times.len() / 2]

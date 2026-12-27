@@ -1985,10 +1985,16 @@ const WARM_ON: u8 = 1;
 const WARM_OFF: u8 = 2;
 
 impl Warmer {
-    /// Polls per warm pass at most, so a lost release never holds a GPU
-    /// core for long: a pass nobody releases ends after about 7 ms on the
-    /// GPU (6.5 to 16 ms, `a_warm_pass_nobody_releases_ends_at_its_cap`).
-    const CAP: u32 = 1 << 16;
+    /// A lost release must not occupy a GPU core indefinitely. On G13
+    /// Vulkan, 65,536 acquire polls took 36 ms on the M1 Air, well over
+    /// the 20 ms budget. Keep the same release check on every iteration.
+    fn poll_cap(_ctx: &MetalContext) -> u32 {
+        #[cfg(target_os = "linux")]
+        if _ctx.g13() {
+            return 24 * 1024;
+        }
+        1 << 16
+    }
 
     /// Starts the warm thread without waiting for it.
     fn spawn() -> Result<Self> {
@@ -2069,6 +2075,7 @@ impl Warmer {
             WARM_SRC,
             crate::metal::MslVersion::V3_1,
         )?;
+        let cap = Self::poll_cap(ctx).to_ne_bytes();
         shared.state.store(WARM_ON, Ordering::Release);
         let mut done = 0u64;
         let mut stats = WarmStats::default();
@@ -2086,7 +2093,7 @@ impl Warmer {
             pass.dispatch_at(
                 &kernel,
                 &[flag.binding()],
-                &[&(generation as u32).to_ne_bytes(), &Self::CAP.to_ne_bytes()],
+                &[&(generation as u32).to_ne_bytes(), &cap],
                 crate::metal::Grid::Threads {
                     grid: (32, 1, 1),
                     threadgroup: (32, 1, 1),
