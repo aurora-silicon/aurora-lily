@@ -10132,3 +10132,58 @@ fn projection_large_with_scratch_mixed_m31_m32() -> Result<()> {
     }
     Ok(())
 }
+
+/// DeepSeek's F16 compressor can consume BF16 activations even though the
+/// narrower GLM fallback excludes F16. A Q8 sibling may reuse their scratch.
+#[test]
+fn projection_f16_fallback_after_q8() -> Result<()> {
+    use crate::kernels::projection::{
+        Bf16FallbackPolicy, ProjectionRows, projection_i8_available,
+    };
+
+    let ctx = ctx();
+    let (m, cols, rows) = (32, 256, 64);
+    let mut rng = StdRng::seed_from_u64(192);
+    let q8 = random_blocks(&mut rng, GgmlType::Q8_0, rows * cols);
+    let half = random_blocks(&mut rng, GgmlType::F16, rows * cols);
+    let wq = QWeight::from_bytes(&ctx, &q8, GgmlType::Q8_0, cols, rows)?;
+    let wh = QWeight::from_bytes(&ctx, &half, GgmlType::F16, cols, rows)?;
+    assert!(gemm_bx_with_takes(&wh) && !gemm_bx_takes(&wh));
+    let x = f32s(&mut rng, m * cols, -1.0, 1.0);
+    let tx = tensor(&ctx, &x);
+    let scratch = Tensor::zeros(&ctx, &[m * cols], DType::BF16)?;
+    let yq = zeros(&ctx, m * rows);
+    let yh = zeros(&ctx, m * rows);
+    let pass = ctx.begin_concurrent()?;
+    ProjectionRows { len: m, gemv_limit: 8 }.project_large_with_scratch(
+        &ctx,
+        &pass,
+        &scratch,
+        &tx,
+        &[(&wq, &yq), (&wh, &yh)],
+        Bf16FallbackPolicy::AlwaysGemmBxWith,
+        |rest, xb| {
+            let xb = xb.expect("F16 must request the conversion");
+            assert_eq!(rest.len(), if projection_i8_available(&ctx) { 1 } else { 2 });
+            assert_eq!(rest.last().unwrap().0.ty, GgmlType::F16);
+            if ctx.matrix_units() {
+                for &(w, y) in rest {
+                    gemm_bx(&ctx, &pass, w, xb, y, m)?;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    pass.commit_wait()?;
+    let bf = |v| half::bf16::from_f32(v).to_f32();
+    let expected: Vec<_> = x.into_iter().map(bf).collect();
+    assert_eq!(scratch.to_f32()?, expected);
+    if ctx.matrix_units() {
+        let mut cpu = mat(GgmlType::F16, &half, rows, cols);
+        cpu.w.iter_mut().for_each(|v| *v = bf(*v));
+        let want: Vec<_> =
+            expected.chunks_exact(cols).flat_map(|x| cpu.mv(x)).collect();
+        assert_close(&yh.to_f32()?, &want, 1e-3, 1e-3);
+    }
+    Ok(())
+}
