@@ -1983,6 +1983,25 @@ fn gemm_q4_grouped_tiles_bit_identical_across_heights() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn grouped_int8_tile_requires_fused_q8_and_enough_rows() {
+    use MoeTile::{T32Sg4, T64Sg4};
+    let policy = moe_tile_mroute_table();
+    for (m, expected) in
+        [(512, T32Sg4), (1023, T32Sg4), (1024, T64Sg4), (3071, T64Sg4), (3072, T64Sg4)]
+    {
+        let MoeRoute::Grouped(tile) = policy.route_for(m) else {
+            panic!("expected grouped route for {m} rows");
+        };
+        assert_eq!(tile.for_grouped_int8(m, true, [8; 3]), expected);
+        assert_eq!(tile.for_grouped_int8(m, false, [8; 3]), tile);
+        for bits in [[4, 8, 8], [8, 4, 8], [8, 8, 4], [4; 3]] {
+            assert_eq!(tile.for_grouped_int8(m, true, bits), tile);
+        }
+    }
+}
+
 /// Checks all three MoE routes at their row-count boundaries.
 #[test]
 fn shipped_table_routes_by_chunk_m() {

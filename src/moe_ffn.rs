@@ -1838,16 +1838,16 @@ pub(crate) fn prefill_moe(
     // expert's successive 32-row tiles can share one weight load. On short
     // chunks too few rows land on each expert to amortize a wider tile.
     #[cfg(target_os = "linux")]
-    let tile = if use_i8_grouped
-        && tile == quant::MoeTile::T32Sg4
-        && m >= 1024
-        && ctx.matrix16_int8()
-        && quant::grouped_i8_gu_fused_enabled()
-        && moe_w.expert_gate.affine()?.bits == 8
-        && moe_w.expert_up.affine()?.bits == 8
-        && moe_w.expert_down.affine()?.bits == 8
-    {
-        quant::MoeTile::T64Sg4
+    let tile = if use_i8_grouped {
+        tile.for_grouped_int8(
+            m,
+            ctx.matrix16_int8() && quant::grouped_i8_gu_fused_enabled(),
+            [
+                moe_w.expert_gate.affine()?.bits,
+                moe_w.expert_up.affine()?.bits,
+                moe_w.expert_down.affine()?.bits,
+            ],
+        )
     } else {
         tile
     };

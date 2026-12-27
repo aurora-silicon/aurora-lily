@@ -2699,9 +2699,8 @@ fn gemm_skinny_q8_lane_store_route() {
     assert_eq!(q8_lane_store_kernel(single, 5, Some(4)), single);
 }
 
-/// Dispatch both shaders explicitly so the test also covers the opt-in
-/// variant when its environment switch is unset. An odd N leaves the
-/// second store of the last pair inactive in all four HC groups.
+/// Dispatch both shaders explicitly to compare the two store patterns.
+/// An odd N leaves the last pair’s second store inactive in all four HC groups.
 #[cfg(target_os = "linux")]
 #[test]
 fn gemm_skinny_q8_lane_store_bits() -> Result<()> {

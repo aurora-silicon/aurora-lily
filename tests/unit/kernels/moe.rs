@@ -3771,7 +3771,7 @@ fn moe_q8_down_combine_hc_inject_matches_unfused_bits() {
                 .expect("q8 fused inject variant");
             };
             dispatch("moe_smallm_q8_down_combine_hc_inject_large", &hyper_lg);
-            // Dispatch the candidate directly even with the tuning flag off.
+            // Compare the specialized dispatch directly with the general kernel.
             let trial = (ctx.shader_int8()
                 && inter == 512
                 && h == 256

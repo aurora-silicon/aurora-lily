@@ -73,6 +73,22 @@ pub enum MoeTile {
 }
 
 impl MoeTile {
+    /// Refine the grouped tile only after selecting the activation format.
+    /// Q8 switches to BF16 by default on the ordinary 64-row route.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn for_grouped_int8(
+        self,
+        rows: usize,
+        fused: bool,
+        bits: [usize; 3],
+    ) -> Self {
+        if self == Self::T32Sg4 && rows >= 1024 && fused && bits == [8; 3] {
+            Self::T64Sg4
+        } else {
+            self
+        }
+    }
+
     /// Row-tile height T — the block map's granularity.
     pub fn rows(self) -> usize {
         match self {
