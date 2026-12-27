@@ -884,7 +884,7 @@ fn auto_gguf_memory_limit_fits_small_machines_and_leaves_128gb_unconstrained() {
         auto_gguf_memory_limit(
             10_810_000_000,
             Some(16 * GIB),
-            Some(1 * GB),
+            Some(GB),
             12 * GB,
             None,
             false,
@@ -1218,7 +1218,7 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
         let act_cch = Tensor::zeros(&ctx, &[pairs * ff], DType::BF16).unwrap();
         let slots_buf = Tensor::zeros(&ctx, &[pairs], DType::U32).unwrap();
 
-        for layer in 0..layers {
+        for (layer, (rg, ru, rd)) in resident.iter().enumerate() {
             // Route every expert on m=8 (full prefill sweep), subsets on m=1,3.
             let sel: Vec<u32> =
                 (0..pairs).map(|i| ((layer * 3 + i) % experts) as u32).collect();
@@ -1230,7 +1230,6 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
             )
             .unwrap();
             let (cg, cu, cd, table) = cache.gguf_layer_weights(layer).unwrap();
-            let (rg, ru, rd) = &resident[layer];
             let out_res = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
             let out_cch = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
 

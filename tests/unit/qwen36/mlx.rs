@@ -231,7 +231,7 @@ fn v_head_permutation_matches_llama_cpp_tiled_order() {
     assert_eq!(got, vec![0, 3, 1, 4, 2, 5]);
 
     // Check bijection for hk=16, hv=32 (r=2).
-    let mut seen = vec![false; 32];
+    let mut seen = [false; 32];
     for t in 0..32 {
         let g = v_head_src(t, 16, 32);
         // Key head of grouped `g` must equal `t % hk`.
@@ -292,12 +292,10 @@ impl SafetensorsWriter {
     fn insert_affine(
         &mut self,
         base: impl AsRef<str>,
-        out: usize,
-        inp: usize,
+        [out, inp]: [usize; 2],
         bits: usize,
         gs: usize,
-        scale: f32,
-        bias: f32,
+        (scale, bias): (f32, f32),
         seed: u32,
     ) {
         let base = base.as_ref();
@@ -367,7 +365,7 @@ impl SafetensorsWriter {
             );
         }
         let mut header_bytes = serde_json::to_vec(&header).unwrap();
-        while header_bytes.len() % 8 != 0 {
+        while !header_bytes.len().is_multiple_of(8) {
             header_bytes.push(b' ');
         }
         let mut file_bytes = Vec::with_capacity(8 + header_bytes.len() + blob.len());
@@ -436,8 +434,8 @@ fn write_synthetic_2layer_dense(dir: &Path) {
 
     let mut w = SafetensorsWriter::new();
     let p = "language_model.model.";
-    w.insert_affine(format!("{p}embed_tokens"), vocab, h, 4, 64, 0.01, -0.05, 1);
-    w.insert_affine("language_model.lm_head", vocab, h, 8, 64, 0.002, -0.1, 2);
+    w.insert_affine(format!("{p}embed_tokens"), [vocab, h], 4, 64, (0.01, -0.05), 1);
+    w.insert_affine("language_model.lm_head", [vocab, h], 8, 64, (0.002, -0.1), 2);
     // Final norm: zero-centered (0.25 -> 1.25 after +1.0).
     w.insert_bf16(format!("{p}norm.weight"), vec![h], &vec![0.25; h]);
 
@@ -450,11 +448,11 @@ fn write_synthetic_2layer_dense(dir: &Path) {
         &vec![-0.125; h],
     );
     let la = format!("{l0}linear_attn.");
-    w.insert_affine(format!("{la}in_proj_qkv"), qkv, h, 4, 64, 0.005, -0.02, 3);
-    w.insert_affine(format!("{la}in_proj_z"), vd, h, 5, 64, 0.002, -0.02, 4);
-    w.insert_affine(format!("{la}in_proj_a"), hv, h, 6, 64, 0.001, -0.02, 5);
-    w.insert_affine(format!("{la}in_proj_b"), hv, h, 8, 64, 0.0005, -0.02, 6);
-    w.insert_affine(format!("{la}out_proj"), h, vd, 4, 64, 0.004, -0.02, 7);
+    w.insert_affine(format!("{la}in_proj_qkv"), [qkv, h], 4, 64, (0.005, -0.02), 3);
+    w.insert_affine(format!("{la}in_proj_z"), [vd, h], 5, 64, (0.002, -0.02), 4);
+    w.insert_affine(format!("{la}in_proj_a"), [hv, h], 6, 64, (0.001, -0.02), 5);
+    w.insert_affine(format!("{la}in_proj_b"), [hv, h], 8, 64, (0.0005, -0.02), 6);
+    w.insert_affine(format!("{la}out_proj"), [h, vd], 4, 64, (0.004, -0.02), 7);
     // MLX Conv1d layout [C, K, 1] with distinct values per channel.
     let conv_vals: Vec<f32> =
         (0..qkv * 4).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
@@ -464,8 +462,8 @@ fn write_synthetic_2layer_dense(dir: &Path) {
     w.insert_bf16(format!("{la}dt_bias"), vec![hv], &[0.1, 0.2, 0.3, 0.4]);
     // Gated RMSNorm is NOT zero-centered (stays 0.75).
     w.insert_bf16(format!("{la}norm.weight"), vec![gdn_dim], &vec![0.75; gdn_dim]);
-    w.insert_affine(format!("{l0}mlp.gate_proj"), ff, h, 2, 32, 0.02, -0.02, 8);
-    w.insert_affine(format!("{l0}mlp.up_proj"), ff, h, 3, 128, 0.01, -0.02, 9);
+    w.insert_affine(format!("{l0}mlp.gate_proj"), [ff, h], 2, 32, (0.02, -0.02), 8);
+    w.insert_affine(format!("{l0}mlp.up_proj"), [ff, h], 3, 128, (0.01, -0.02), 9);
     w.insert_mxfp8(format!("{l0}mlp.down_proj"), h, ff);
 
     // Layer 1: Full attention + 4/5/6-bit dense MLP.
@@ -479,49 +477,41 @@ fn write_synthetic_2layer_dense(dir: &Path) {
     let sa = format!("{l1}self_attn.");
     w.insert_affine(
         format!("{sa}q_proj"),
-        2 * n_head * head_dim,
-        h,
+        [2 * n_head * head_dim, h],
         6,
         64,
-        0.001,
-        -0.02,
+        (0.001, -0.02),
         10,
     );
     w.insert_affine(
         format!("{sa}k_proj"),
-        n_head_kv * head_dim,
-        h,
+        [n_head_kv * head_dim, h],
         8,
         64,
-        0.0005,
-        -0.02,
+        (0.0005, -0.02),
         11,
     );
     w.insert_affine(
         format!("{sa}v_proj"),
-        n_head_kv * head_dim,
-        h,
+        [n_head_kv * head_dim, h],
         8,
         64,
-        0.0005,
-        -0.02,
+        (0.0005, -0.02),
         12,
     );
     w.insert_affine(
         format!("{sa}o_proj"),
-        h,
-        n_head * head_dim,
+        [h, n_head * head_dim],
         4,
         64,
-        0.004,
-        -0.02,
+        (0.004, -0.02),
         13,
     );
     w.insert_bf16(format!("{sa}q_norm.weight"), vec![head_dim], &vec![0.5; head_dim]);
     w.insert_bf16(format!("{sa}k_norm.weight"), vec![head_dim], &vec![-0.25; head_dim]);
-    w.insert_affine(format!("{l1}mlp.gate_proj"), ff, h, 4, 64, 0.004, -0.02, 14);
-    w.insert_affine(format!("{l1}mlp.up_proj"), ff, h, 5, 64, 0.002, -0.02, 15);
-    w.insert_affine(format!("{l1}mlp.down_proj"), h, ff, 6, 64, 0.001, -0.02, 16);
+    w.insert_affine(format!("{l1}mlp.gate_proj"), [ff, h], 4, 64, (0.004, -0.02), 14);
+    w.insert_affine(format!("{l1}mlp.up_proj"), [ff, h], 5, 64, (0.002, -0.02), 15);
+    w.insert_affine(format!("{l1}mlp.down_proj"), [h, ff], 6, 64, (0.001, -0.02), 16);
 
     // Optional MTP tensor: must be skipped cleanly by loader.finish().
     w.insert_f32("language_model.mtp.fc.weight", vec![h, 2 * h], &vec![0.0; h * 2 * h]);

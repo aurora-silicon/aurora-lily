@@ -371,7 +371,7 @@ fn malformed_metadata_is_an_error() {
     );
     assert!(e.contains("past the end"), "{e}");
     let mut arr = 4u32.to_le_bytes().to_vec();
-    arr.extend(((1u64 << 40) as u64).to_le_bytes());
+    arr.extend((1u64 << 40).to_le_bytes());
     let e = open_err("huge-array", &gguf_bytes(0, 1, &kv("k", 9, &arr), 64));
     assert!(e.contains("does not fit"), "{e}");
     // Nested arrays, however small.

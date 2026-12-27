@@ -1,18 +1,20 @@
 use super::*;
 
+type TensorEntry = (String, Vec<u64>, GgmlType);
+
 /// The type a test file gives a role: the published file's.
 fn first_type(s: &Spec) -> GgmlType {
     if s.name.ends_with("ffn_down_exps.weight") { GgmlType::Q2K } else { s.types[0] }
 }
 
-fn table(c: &Config) -> Vec<(String, Vec<u64>, GgmlType)> {
+fn table(c: &Config) -> Vec<TensorEntry> {
     expected(c)
         .iter()
         .map(|s| (s.name.clone(), s.dims.clone(), first_type(s)))
         .collect()
 }
 
-fn check(name: &str, t: &[(String, Vec<u64>, GgmlType)]) -> Result<()> {
+fn check(name: &str, t: &[TensorEntry]) -> Result<()> {
     let g = crate::fixtures::gguf_table(name, t)?;
     validate(&g, &Config::glm53_flash())
 }
@@ -29,13 +31,13 @@ fn the_published_layout_validates() {
 fn shortened_or_retyped_tensors_are_refused() {
     let c = Config::glm53_flash();
     let base = table(&c);
-    let with = |name: &str, f: &dyn Fn(&mut (String, Vec<u64>, GgmlType))| {
+    let with = |name: &str, f: &dyn Fn(&mut TensorEntry)| {
         let mut t = base.clone();
         let e = t.iter_mut().find(|e| e.0 == name).unwrap_or_else(|| panic!("{name}"));
         f(e);
         t
     };
-    let cases: Vec<(&str, Vec<(String, Vec<u64>, GgmlType)>, &str)> = vec![
+    let cases = [
         // One HC scale where the kernel reads three.
         (
             "hc-scale",

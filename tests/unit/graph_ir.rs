@@ -37,6 +37,14 @@ impl Drop for TempDir {
     }
 }
 
+#[expect(
+    clippy::arc_with_non_send_sync,
+    reason = "GraphRunner requires an Arc, but the context stays on the test thread."
+)]
+fn runner_context() -> std::sync::Arc<crate::metal::MetalContext> {
+    std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"))
+}
+
 struct TensorEntry {
     name: String,
     dtype: &'static str,
@@ -98,14 +106,13 @@ fn push_affine(
     entries: &mut Vec<TensorEntry>,
     rng: &mut StdRng,
     base: &str,
-    out_f: usize,
-    in_f: usize,
+    [out_f, in_f]: [usize; 2],
     bits: usize,
     group_size: usize,
     scale_mag: f32,
 ) -> Vec<f32> {
     assert!(matches!(bits, 4 | 8));
-    assert!(in_f % group_size == 0);
+    assert!(in_f.is_multiple_of(group_size));
     let per_word = 32 / bits;
     let words = in_f / per_word;
     let groups = in_f / group_size;
@@ -237,7 +244,8 @@ fn build_synthetic_llama_dir(
         (0..h).map(|_| bf16::from_f32(rng.gen_range(0.8f32..1.2)).to_f32()).collect();
     push_bf16(&mut entries, "model.norm.weight", vec![h], &final_norm_raw);
 
-    let lm_head = push_affine(&mut entries, &mut rng, "lm_head", vocab, h, 8, gs, 0.02);
+    let lm_head =
+        push_affine(&mut entries, &mut rng, "lm_head", [vocab, h], 8, gs, 0.02);
 
     let mut layers = Vec::with_capacity(spec.dims.num_layers);
     for l in 0..spec.dims.num_layers {
@@ -254,8 +262,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.self_attn.q_proj", l),
-            nq * hd,
-            h,
+            [nq * hd, h],
             q_bits,
             gs,
             0.03,
@@ -264,8 +271,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.self_attn.k_proj", l),
-            nkv * hd,
-            h,
+            [nkv * hd, h],
             k_bits,
             gs,
             0.03,
@@ -274,8 +280,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.self_attn.v_proj", l),
-            nkv * hd,
-            h,
+            [nkv * hd, h],
             v_bits,
             gs,
             0.03,
@@ -284,8 +289,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.self_attn.o_proj", l),
-            h,
-            nq * hd,
+            [h, nq * hd],
             4,
             gs,
             0.03,
@@ -306,8 +310,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.mlp.gate_proj", l),
-            inter,
-            h,
+            [inter, h],
             gate_bits,
             gs,
             0.03,
@@ -316,8 +319,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.mlp.up_proj", l),
-            inter,
-            h,
+            [inter, h],
             up_bits,
             gs,
             0.03,
@@ -326,8 +328,7 @@ fn build_synthetic_llama_dir(
             &mut entries,
             &mut rng,
             &expand_layer_template("model.layers.{layer}.mlp.down_proj", l),
-            h,
-            inter,
+            [h, inter],
             4,
             gs,
             0.03,
@@ -990,7 +991,7 @@ fn graph_runner_matches_cpu_reference() {
     assert_eq!(outcome.rounds_used, 1);
     assert_eq!(outcome.optimization.fused_groups, 2);
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner = GraphRunner::load(ctx, dir.path(), &outcome.optimized_spec)
         .expect("load runner");
     let mut cpu = CpuRefModel::new(&spec, &weights);
@@ -2408,7 +2409,7 @@ fn qkv_f16_bias_single_pass_decode_matches_multi_token_prefill() {
     });
     let opt = optimize_spec(&spec, &ckpt);
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner = GraphRunner::load_from_checkpoint(ctx, ckpt, &opt, 64)
         .expect("load biased runner");
 
@@ -2763,7 +2764,7 @@ fn gated_attn_split_q_gate_and_sigmoid_mul_match_cpu_reference() {
         "SigmoidMul must survive optimization"
     );
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner = GraphRunner::load(ctx, dir.path(), &opt).expect("load runner");
     let mut cpu = CpuRefModel::new(&spec, &weights);
 
@@ -3805,7 +3806,7 @@ fn sliding_window_and_logit_softcap_runner_matches_cpu_reference() {
         .unwrap_or_else(|r| panic!("swa validation failed:\n{}", r.to_repair_prompt()));
     let opt = optimize_spec(&spec, &ckpt);
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner = GraphRunner::load(ctx, dir.path(), &opt).expect("load runner");
 
     // 1. 2-token prefill (within window=3 and window=4), then 4 decode steps
@@ -4122,7 +4123,7 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
             cpu_matmul_nt(&normed, &lm_head, 1, vocab, h)
         };
 
-    let ctx = std::sync::Arc::new(crate::metal::MetalContext::new().expect("gpu ctx"));
+    let ctx = runner_context();
     let mut runner =
         GraphRunner::load_gguf(ctx, &gguf, &spec, 64).expect("load tiled GDN runner");
 
@@ -5234,7 +5235,7 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
             &model,
             &ctx,
             &mut state,
-            &mut scratch,
+            &scratch,
             slot,
             tok,
             Draw { params: &greedy, step },
@@ -5265,7 +5266,7 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
             &model,
             &ctx,
             &mut base_state,
-            &mut scratch,
+            &scratch,
             slot_in,
             cur,
             Draw { params: &greedy, step },

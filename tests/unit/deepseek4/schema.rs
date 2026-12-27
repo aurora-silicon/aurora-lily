@@ -1,5 +1,7 @@
 use super::*;
 
+type TensorEntry = (String, Vec<u64>, GgmlType);
+
 /// The type a test file gives a role: the published file's.
 fn first_type(s: &Spec) -> GgmlType {
     if s.name.ends_with("ffn_down_exps.weight") { GgmlType::Q2K } else { s.types[0] }
@@ -7,10 +9,7 @@ fn first_type(s: &Spec) -> GgmlType {
 
 /// Writes a GGUF holding only a tensor table at 32-byte-aligned offsets; the
 /// data is a hole of the file (sparse), so the ~87 GB table costs nothing.
-fn write_table(
-    name: &str,
-    tensors: &[(String, Vec<u64>, GgmlType)],
-) -> std::path::PathBuf {
+fn write_table(name: &str, tensors: &[TensorEntry]) -> std::path::PathBuf {
     write_patched(name, tensors, &[])
 }
 
@@ -18,7 +17,7 @@ fn write_table(
 /// index, value); every other element reads 0.
 fn write_patched(
     name: &str,
-    tensors: &[(String, Vec<u64>, GgmlType)],
+    tensors: &[TensorEntry],
     patches: &[(&str, usize, i32)],
 ) -> std::path::PathBuf {
     let mut f = Vec::from(&b"GGUF"[..]);
@@ -57,20 +56,20 @@ fn write_patched(
     path
 }
 
-fn table(c: &Config) -> Vec<(String, Vec<u64>, GgmlType)> {
+fn table(c: &Config) -> Vec<TensorEntry> {
     expected(c)
         .iter()
         .map(|s| (s.name.clone(), s.dims.clone(), first_type(s)))
         .collect()
 }
 
-fn check(name: &str, t: &[(String, Vec<u64>, GgmlType)]) -> Result<()> {
+fn check(name: &str, t: &[TensorEntry]) -> Result<()> {
     check_patched(name, t, &[])
 }
 
 fn check_patched(
     name: &str,
-    t: &[(String, Vec<u64>, GgmlType)],
+    t: &[TensorEntry],
     patches: &[(&str, usize, i32)],
 ) -> Result<()> {
     let path = write_patched(name, t, patches);
@@ -100,7 +99,7 @@ fn the_published_layout_validates() {
 #[test]
 fn tables_with_four_dimensions_validate() {
     let c = Config::deepseek4_flash();
-    let pad = |mut t: Vec<(String, Vec<u64>, GgmlType)>| {
+    let pad = |mut t: Vec<TensorEntry>| {
         t.iter_mut().for_each(|e| e.1.resize(4, 1));
         t
     };
@@ -112,7 +111,7 @@ fn tables_with_four_dimensions_validate() {
 fn wrong_tables_are_refused() {
     let c = Config::deepseek4_flash();
     let t = table(&c);
-    let edit = |name: &str, f: &dyn Fn(&mut (String, Vec<u64>, GgmlType))| {
+    let edit = |name: &str, f: &dyn Fn(&mut TensorEntry)| {
         let mut t = t.clone();
         f(t.iter_mut().find(|e| e.0 == name).unwrap());
         t
@@ -180,7 +179,7 @@ fn dspark_meta() -> DsparkMeta {
     }
 }
 
-fn dspark_table(c: &Config, m: &DsparkMeta) -> Vec<(String, Vec<u64>, GgmlType)> {
+fn dspark_table(c: &Config, m: &DsparkMeta) -> Vec<TensorEntry> {
     dspark_expected(c, m)
         .unwrap()
         .iter()
@@ -188,7 +187,7 @@ fn dspark_table(c: &Config, m: &DsparkMeta) -> Vec<(String, Vec<u64>, GgmlType)>
         .collect()
 }
 
-fn check_dspark(name: &str, t: &[(String, Vec<u64>, GgmlType)]) -> Result<()> {
+fn check_dspark(name: &str, t: &[TensorEntry]) -> Result<()> {
     let path = write_table(name, t);
     let r = Gguf::open(&path)
         .and_then(|g| validate_dspark(&g, &Config::deepseek4_flash(), &dspark_meta()));
@@ -223,7 +222,7 @@ fn the_published_dspark_layout_validates() {
 fn wrong_dspark_tables_are_refused() {
     let c = Config::deepseek4_flash();
     let t = dspark_table(&c, &dspark_meta());
-    let edit = |name: &str, f: &dyn Fn(&mut (String, Vec<u64>, GgmlType))| {
+    let edit = |name: &str, f: &dyn Fn(&mut TensorEntry)| {
         let mut t = t.clone();
         f(t.iter_mut().find(|e| e.0 == name).expect(name));
         t
