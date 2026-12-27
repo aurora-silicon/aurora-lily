@@ -574,8 +574,9 @@ pub struct LoadOptions {
     pub loop_sidecar: Option<crate::engine::sidecar::LoopSidecarOptions>,
     /// Snapshots one server session may hold: its prompt checkpoints, plus
     /// its decode checkpoints when those are on. Qwen4 GGUF and Gemma 4
-    /// fit the context around them. Without an explicit count, GGUF keeps
-    /// the supplied reservation count or estimates a default session.
+    /// fit the context around them. When omitted, the final GGUF context
+    /// fit uses the server defaults. A supplied session reservation still
+    /// sets the snapshot count for the preliminary GGUF expert estimate.
     pub session_checkpoints: Option<usize>,
     /// Repack `Q8_0` projection weights into 16x32 NAX tile layout at load
     /// time (`--repack-q8`; `LILY_REPACK_Q8=1`). Adds ~1-2s to load time for

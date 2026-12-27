@@ -331,9 +331,10 @@ impl super::LoadOptions {
         (kv_format, session)
     }
 
-    /// GGUF keeps decode snapshots when streaming experts. Plan the slab and
-    /// ANE headroom for the same count used in the final context fit. Native
-    /// affine checkpoints have a separate, fixed prompt-only reservation.
+    /// GGUF keeps decode snapshots when streaming experts. Size the slab
+    /// and ANE headroom for the server's configured count. Callers without
+    /// one retain their own preliminary estimate. Native affine checkpoints
+    /// have a separate, fixed prompt-only reservation.
     pub(crate) fn resolve_gguf_session(
         &self,
         override_format: Option<KvFormat>,
