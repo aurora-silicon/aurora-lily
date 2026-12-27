@@ -226,13 +226,26 @@ each backend's [checkpoint variable](../CONTRIBUTING.md#engine-conformance):
 .venv/bin/python tools/bench/engine_matrix.py \
   --backend qwen36 --backend gemma4 --speculation \
   --conformance ./test_engine_conformance --bench ./lily-bench \
-  --baseline ./previous-lily-bench --repeats 4 --max-regression 5 \
-  --output matrix.json
+  --baseline ./previous-lily-bench --prompt-text prompt.txt \
+  --repeats 4 --max-regression 5 --output matrix.json
 ```
 
 `--before-run` accepts a local hook (for example, maxing fans on `ewb-m5`)
-before every test or benchmark. Baseline and candidate alternate order across
-an even repeat count. Host tests:
+before every test or benchmark. `--prompt-text` forwards a real text file to
+`lily-bench` instead of the synthetic sequence. Baseline and candidate
+alternate order across an even repeat count.
+
+Each run writes `--tokens-out` inside a temporary directory and checks exact
+`.u32` byte length (`(prompt_len + 1 + decode_steps) * 4`), trace metadata,
+`model_id`, `decode_mode`, `decode_steps`, `token_digest`, throughput, and
+(when speculating) `results.decode.tokens`, `drafted`, and `accepted`
+(`accepted <= drafted`), matching `first_token_id` against the trace whenever
+present. Full `.u32` bytes (prompt, prefill draw, and decoded tokens),
+`token_digest`, `model_id`, `decode_mode`, and speculative counts must agree
+across repeats and binaries. Both binaries must support `--tokens-out`.
+Reports include aggregate `counts`, `range_tok_s`, `paired` wins/ties/losses
+and change ranges, and `prompt_kind`, while
+keeping token IDs, digests, traces, and prompt path/text private. Host tests:
 `.venv/bin/python tools/bench/test_engine_matrix.py`.
 
 ## bench/timeline.sh, bench/summarize.py, and bench/http_bench.py
