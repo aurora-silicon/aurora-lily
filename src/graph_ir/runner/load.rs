@@ -2538,26 +2538,18 @@ impl LoadedGraph {
         Ok(graph)
     }
 
-    /// Validates, optimizes, and loads a bare `.gguf` file with optional ANE
-    /// prefill and DFlash2 speculative drafter configuration.
-    pub(crate) fn load_gguf_with_options(
+    /// Optimizes and loads an already-validated [`ValidatedGraph`] from an open
+    /// [`Gguf`] with optional ANE prefill and DFlash2 speculative drafter
+    /// configuration, without reopening or revalidating the checkpoint.
+    pub(crate) fn load_validated_gguf_with_options(
         ctx: &MetalContext,
-        gguf_path: &Path,
-        spec: ModelGraphSpec,
+        gguf: &Gguf,
+        validated: &crate::graph_ir::validate::ValidatedGraph,
         options: &GraphLoadOptions,
     ) -> Result<Self> {
-        let gguf = Gguf::open(gguf_path)?;
-        let validated = crate::graph_ir::validate::validate_spec_gguf(&spec, &gguf)
-            .map_err(|report| {
-                anyhow::anyhow!(
-                    "invalid spec for {}: {}",
-                    gguf_path.display(),
-                    report.to_repair_prompt()
-                )
-            })?;
         let (opt, _report) =
-            crate::graph_ir::optimize::optimize_spec_gguf(&validated.spec, &gguf);
-        Self::load_gguf_inner(ctx, &gguf, &opt, options)
+            crate::graph_ir::optimize::optimize_spec_gguf(&validated.spec, gguf);
+        Self::load_gguf_inner(ctx, gguf, &opt, options)
     }
 
     /// Returns `true` iff every op in `self` executes entirely on the GPU

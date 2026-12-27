@@ -5505,3 +5505,151 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
         "1-token final prefill left MTP pending_h stale (max_diff={max_diff})"
     );
 }
+
+#[test]
+fn graph_model_gguf_dispatch_validation_sidecar_and_mmproj_errors() {
+    use crate::engine::LoadOptions;
+
+    let h = 16usize;
+    let vocab = 16usize;
+    let f32_id = crate::gguf::GgmlType::F32 as u32;
+    let bf16_id = crate::gguf::GgmlType::Bf16 as u32;
+    let embed_bytes = vec![0u8; h * vocab * 2];
+    let norm_bytes = vec![0u8; h * 4];
+    let tensors = vec![
+        ("token_embd.weight", vec![h as u64, vocab as u64], bf16_id, embed_bytes),
+        ("output_norm.weight", vec![h as u64], f32_id, norm_bytes.clone()),
+        ("blk.0.attn_norm.weight", vec![h as u64], f32_id, norm_bytes),
+    ];
+
+    let valid_spec = ModelGraphSpec {
+        schema_version: crate::graph_ir::SCHEMA_VERSION,
+        name: "synthetic-generic".into(),
+        arch_family: "synthetic_generic".into(),
+        dims: ModelDims {
+            vocab_size: vocab,
+            hidden_size: h,
+            num_layers: 1,
+            num_attention_heads: 1,
+            num_key_value_heads: 1,
+            head_dim: h,
+            intermediate_size: h,
+            rms_norm_eps: 1e-5,
+            max_position_embeddings: 32,
+            eos_token_ids: vec![2],
+            tie_word_embeddings: true,
+        },
+        rope: crate::graph_ir::RopeSpec {
+            theta: 10_000.0,
+            partial_rotary_factor: 1.0,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "token_embd.weight".into(),
+            final_norm: "output_norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: None,
+            logit_scale: None,
+            logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
+        },
+        stream_topology: crate::graph_ir::StreamTopology::SingleStream,
+        skip_prefixes: Vec::new(),
+        layer_templates: BTreeMap::from([(
+            "norm_only".into(),
+            vec![GraphOp::RmsNorm {
+                input: "x".into(),
+                output: "x".into(),
+                weight: "blk.{layer}.attn_norm.weight".into(),
+                eps: 1e-5,
+                zero_centered: false,
+            }],
+        )]),
+        layer_schedule: vec!["norm_only".into()],
+    };
+
+    let tmp = TempDir::new("gguf-dispatch");
+    let gguf_path = write_synthetic_gguf_with_meta(
+        tmp.path(),
+        "model.gguf",
+        &[("general.architecture", SyntheticGgufMeta::Str("synthetic_generic"))],
+        &tensors,
+    );
+    let gguf = crate::gguf::Gguf::open(&gguf_path).expect("open gguf");
+    validate_spec_gguf(&valid_spec, &gguf).unwrap_or_else(|r| {
+        panic!("synthetic generic spec must validate:\n{}", r.to_repair_prompt())
+    });
+
+    let ctx = crate::metal::MetalContext::new().expect("gpu ctx");
+
+    // 1. Direct bare GGUF with unsupported architecture fails with preset error.
+    let err =
+        match GraphModel::load_locked(&ctx, &gguf_path, &LoadOptions::default(), || {
+            Ok(())
+        }) {
+            Ok(_) => panic!("expected unsupported preset error"),
+            Err(err) => err,
+        };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("no built-in graph_ir preset for GGUF"),
+        "unexpected unsupported-arch error: {msg}"
+    );
+
+    // 2. Explicit lily-graph.json validation runs BEFORE --loop-sidecar rejection.
+    let mut invalid_spec = valid_spec.clone();
+    invalid_spec.dims.num_layers = 2;
+    fs::write(
+        tmp.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&invalid_spec).expect("invalid spec json"),
+    )
+    .expect("write invalid lily-graph.json");
+    let sidecar_opts = LoadOptions {
+        loop_sidecar: Some(tmp.path().join("unused.sidecar")),
+        ..LoadOptions::default()
+    };
+    let err = match GraphModel::load_locked(&ctx, tmp.path(), &sidecar_opts, || Ok(()))
+    {
+        Ok(_) => panic!("expected explicit validation error before sidecar check"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(
+        msg.contains("lily-graph.json") && !msg.contains("--loop-sidecar"),
+        "expected explicit validation error before sidecar check, got: {msg}"
+    );
+
+    // 3. Valid explicit non-Qwen4 lily-graph.json + GGUF rejects --loop-sidecar.
+    fs::write(
+        tmp.path().join("lily-graph.json"),
+        serde_json::to_vec_pretty(&valid_spec).expect("valid spec json"),
+    )
+    .expect("write valid lily-graph.json");
+    let err = match GraphModel::load_locked(&ctx, tmp.path(), &sidecar_opts, || Ok(()))
+    {
+        Ok(_) => panic!("expected --loop-sidecar error"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("--loop-sidecar is only supported for Qwen4 checkpoints"),
+        "unexpected sidecar error: {err}"
+    );
+
+    // 4. Valid explicit generic lily-graph.json + GGUF rejects --mmproj with dir path.
+    let mmproj_opts = LoadOptions {
+        mmproj: Some(tmp.path().join("mmproj.gguf")),
+        ..LoadOptions::default()
+    };
+    let err = match GraphModel::load_locked(&ctx, tmp.path(), &mmproj_opts, || Ok(())) {
+        Ok(_) => panic!("expected --mmproj rejection"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    let expected = format!(
+        "--mmproj is not supported for lily-graph.json checkpoints ({})",
+        tmp.path().display()
+    );
+    assert!(msg.contains(&expected), "unexpected mmproj error: {msg}");
+}

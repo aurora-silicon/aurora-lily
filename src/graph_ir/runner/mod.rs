@@ -166,7 +166,7 @@ pub(crate) fn plan_draft_limits(
     (draft_depth, verify_max_drafts)
 }
 
-/// Optional loader flags for [`LoadedGraph::load_gguf_with_options`].
+/// Optional loader flags for [`LoadedGraph::load_validated_gguf_with_options`].
 #[derive(Clone, Debug)]
 pub(crate) struct GraphLoadOptions {
     /// Path to a DFlash / DFlash2 draft checkpoint directory, if requested.

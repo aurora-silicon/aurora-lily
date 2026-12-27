@@ -18,7 +18,7 @@ use crate::graph_ir::presets;
 use crate::graph_ir::qwen4exp_exec::Qwen4ExpGraphExec;
 use crate::graph_ir::runner::{GraphLoadOptions, LoadedGraph, MAX_BATCH_ROWS};
 use crate::graph_ir::spec::ModelGraphSpec;
-use crate::graph_ir::validate::{validate_spec, validate_spec_gguf};
+use crate::graph_ir::validate::{ValidatedGraph, validate_spec, validate_spec_gguf};
 use crate::metal::MetalContext;
 use crate::safetensors::Checkpoint;
 
@@ -194,84 +194,143 @@ impl GraphModel {
         }
     }
 
+    fn load_gguf_dispatch(
+        ctx: &MetalContext,
+        gguf_path: &Path,
+        gguf: &Gguf,
+        manifest: GgufManifest<'_>,
+        options: &LoadOptions,
+    ) -> Result<Self> {
+        let max_seq = spec_max_seq(manifest.spec());
+        match manifest.spec().arch_family.as_str() {
+            crate::gemma4::config::ARCH => {
+                let exec = Gemma4GraphExec::load_gguf_with_options(
+                    ctx,
+                    gguf,
+                    manifest.spec(),
+                    max_seq,
+                    options,
+                )?;
+                Ok(Self::from_exact(
+                    GraphBackend::Gemma4(Box::new(exec)),
+                    manifest.into_spec(),
+                ))
+            }
+            crate::glimmer::ARCH => {
+                let exec = GlimmerGraphExec::load_gguf_with_options(
+                    ctx,
+                    gguf,
+                    manifest.spec(),
+                    max_seq,
+                    options,
+                )?;
+                Ok(Self::from_exact(
+                    GraphBackend::Glimmer(Box::new(exec)),
+                    manifest.into_spec(),
+                ))
+            }
+            crate::glm53::config::ARCH | "glm5_next" => {
+                let exec = Glm53GraphExec::load_gguf_with_options(
+                    ctx,
+                    gguf,
+                    manifest.spec(),
+                    max_seq,
+                    options,
+                )?;
+                Ok(Self::from_exact(
+                    GraphBackend::Glm53(Box::new(exec)),
+                    manifest.into_spec(),
+                ))
+            }
+            crate::deepseek4::config::ARCH | "deepseek_v4" => {
+                let exec = Ds4GraphExec::load_gguf_with_options(
+                    ctx,
+                    gguf,
+                    manifest.spec(),
+                    max_seq,
+                    options,
+                )?;
+                Ok(Self::from_exact(
+                    GraphBackend::Ds4(Box::new(exec)),
+                    manifest.into_spec(),
+                ))
+            }
+            crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe" => {
+                let exec = Qwen4ExpGraphExec::load_gguf_for_options(
+                    ctx,
+                    gguf,
+                    manifest.spec(),
+                    max_seq,
+                    options,
+                )?;
+                Ok(Self::from_exact(
+                    GraphBackend::Qwen4Exp(Box::new(exec)),
+                    manifest.into_spec(),
+                ))
+            }
+            crate::inkling2::config::ARCH_LOOP
+            | crate::inkling2::config::ARCH_PLAIN => {
+                let exec = Inkling2GraphExec::load_gguf_with_options(
+                    ctx,
+                    gguf,
+                    manifest.spec(),
+                    max_seq,
+                    options,
+                )?;
+                Ok(Self::from_exact(
+                    GraphBackend::Inkling2(Box::new(exec)),
+                    manifest.into_spec(),
+                ))
+            }
+            _ => {
+                let load_opts = graph_load_options(Some(gguf_path), options);
+                match manifest {
+                    GgufManifest::Explicit { dir, validated } => {
+                        ensure!(
+                            options.mmproj.is_none(),
+                            "--mmproj is not supported for lily-graph.json checkpoints ({})",
+                            dir.display()
+                        );
+                        let graph = LoadedGraph::load_validated_gguf_with_options(
+                            ctx, gguf, &validated, &load_opts,
+                        )?;
+                        Ok(Self::from_graph(ctx, graph, max_seq))
+                    }
+                    GgufManifest::Direct { spec } => {
+                        let validated =
+                            validate_spec_gguf(&spec, gguf).map_err(|report| {
+                                anyhow::anyhow!(
+                                    "invalid spec for {}: {}",
+                                    gguf_path.display(),
+                                    report.to_repair_prompt()
+                                )
+                            })?;
+                        let graph = LoadedGraph::load_validated_gguf_with_options(
+                            ctx, gguf, &validated, &load_opts,
+                        )?;
+                        let max_seq = graph.context_cap().clamp(1, STD_KERNEL_CONTEXT);
+                        Ok(Self::from_graph(ctx, graph, max_seq))
+                    }
+                }
+            }
+        }
+    }
+
     fn from_gguf_with_spec(
         ctx: &MetalContext,
         gguf_path: &Path,
         spec: ModelGraphSpec,
         options: &LoadOptions,
     ) -> Result<Self> {
-        let is_qwen4 = matches!(
-            spec.arch_family.as_str(),
-            crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe"
-        );
-        if !is_qwen4 {
-            ensure!(
-                options.loop_sidecar.is_none(),
-                "--loop-sidecar is only supported for Qwen4 checkpoints"
-            );
-        }
-        let max_seq = if spec.arch_family == crate::glimmer::ARCH {
-            spec.dims
-                .max_position_embeddings
-                .clamp(1, crate::graph_ir::glimmer_exec::CONTEXT)
-        } else {
-            spec.dims.max_position_embeddings.clamp(1, STD_KERNEL_CONTEXT)
-        };
-        match spec.arch_family.as_str() {
-            crate::gemma4::config::ARCH => {
-                let gguf = Gguf::open(gguf_path)?;
-                let exec = Gemma4GraphExec::load_gguf_with_options(
-                    ctx, &gguf, &spec, max_seq, options,
-                )?;
-                Ok(Self::from_exact(GraphBackend::Gemma4(Box::new(exec)), spec))
-            }
-            crate::glimmer::ARCH => {
-                let gguf = Gguf::open(gguf_path)?;
-                let exec = GlimmerGraphExec::load_gguf_with_options(
-                    ctx, &gguf, &spec, max_seq, options,
-                )?;
-                Ok(Self::from_exact(GraphBackend::Glimmer(Box::new(exec)), spec))
-            }
-            crate::glm53::config::ARCH | "glm5_next" => {
-                let gguf = Gguf::open(gguf_path)?;
-                let exec = Glm53GraphExec::load_gguf_with_options(
-                    ctx, &gguf, &spec, max_seq, options,
-                )?;
-                Ok(Self::from_exact(GraphBackend::Glm53(Box::new(exec)), spec))
-            }
-            crate::deepseek4::config::ARCH | "deepseek_v4" => {
-                let gguf = Gguf::open(gguf_path)?;
-                let exec = Ds4GraphExec::load_gguf_with_options(
-                    ctx, &gguf, &spec, max_seq, options,
-                )?;
-                Ok(Self::from_exact(GraphBackend::Ds4(Box::new(exec)), spec))
-            }
-            crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe" => {
-                let gguf = Gguf::open(gguf_path)?;
-                let exec = Qwen4ExpGraphExec::load_gguf_for_options(
-                    ctx, &gguf, &spec, max_seq, options,
-                )?;
-                Ok(Self::from_exact(GraphBackend::Qwen4Exp(Box::new(exec)), spec))
-            }
-            crate::inkling2::config::ARCH_LOOP
-            | crate::inkling2::config::ARCH_PLAIN => {
-                let gguf = Gguf::open(gguf_path)?;
-                let exec = Inkling2GraphExec::load_gguf_with_options(
-                    ctx, &gguf, &spec, max_seq, options,
-                )?;
-                Ok(Self::from_exact(GraphBackend::Inkling2(Box::new(exec)), spec))
-            }
-            _ => {
-                let graph = LoadedGraph::load_gguf_with_options(
-                    ctx,
-                    gguf_path,
-                    spec,
-                    &graph_load_options(Some(gguf_path), options),
-                )?;
-                let max_seq = graph.context_cap().clamp(1, STD_KERNEL_CONTEXT);
-                Ok(Self::from_graph(ctx, graph, max_seq))
-            }
-        }
+        ensure_loop_sidecar_supported(&spec, options)?;
+        let gguf = Gguf::open(gguf_path)?;
+        Self::load_gguf_dispatch(
+            ctx,
+            gguf_path,
+            &gguf,
+            GgufManifest::Direct { spec },
+            options,
+        )
     }
 
     fn load_gguf_preset_unlocked(
@@ -279,16 +338,22 @@ impl GraphModel {
         gguf_path: &Path,
         options: &LoadOptions,
     ) -> Result<Self> {
-        let g = Gguf::open(gguf_path)?;
-        let arch = g.metadata.get("general.architecture").and_then(|v| v.as_str());
-        let spec = Self::gguf_preset_spec(&g)?.with_context(|| {
+        let gguf = Gguf::open(gguf_path)?;
+        let arch = gguf.metadata.get("general.architecture").and_then(|v| v.as_str());
+        let spec = Self::gguf_preset_spec(&gguf)?.with_context(|| {
             format!(
                 "no built-in graph_ir preset for GGUF {} (architecture {arch:?})",
                 gguf_path.display()
             )
         })?;
-        drop(g);
-        Self::from_gguf_with_spec(ctx, gguf_path, spec, options)
+        ensure_loop_sidecar_supported(&spec, options)?;
+        Self::load_gguf_dispatch(
+            ctx,
+            gguf_path,
+            &gguf,
+            GgufManifest::Direct { spec },
+            options,
+        )
     }
 
     /// Loads a direct GGUF checkpoint (via its built-in preset), a supported
@@ -482,120 +547,14 @@ impl GraphModel {
                     report.to_repair_prompt()
                 )
             })?;
-            let is_qwen4 = matches!(
-                validated.spec.arch_family.as_str(),
-                crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe"
+            ensure_loop_sidecar_supported(&validated.spec, options)?;
+            return Self::load_gguf_dispatch(
+                ctx,
+                &gguf_path,
+                &gguf,
+                GgufManifest::Explicit { dir, validated },
+                options,
             );
-            if !is_qwen4 {
-                ensure!(
-                    options.loop_sidecar.is_none(),
-                    "--loop-sidecar is only supported for Qwen4 checkpoints"
-                );
-            }
-            let max_seq = if validated.spec.arch_family == crate::glimmer::ARCH {
-                validated
-                    .spec
-                    .dims
-                    .max_position_embeddings
-                    .clamp(1, crate::graph_ir::glimmer_exec::CONTEXT)
-            } else {
-                validated.spec.dims.max_position_embeddings.clamp(1, STD_KERNEL_CONTEXT)
-            };
-            return match validated.spec.arch_family.as_str() {
-                crate::gemma4::config::ARCH => {
-                    let exec = Gemma4GraphExec::load_gguf_with_options(
-                        ctx,
-                        &gguf,
-                        &validated.spec,
-                        max_seq,
-                        options,
-                    )?;
-                    Ok(Self::from_exact(
-                        GraphBackend::Gemma4(Box::new(exec)),
-                        validated.spec,
-                    ))
-                }
-                crate::glimmer::ARCH => {
-                    let exec = GlimmerGraphExec::load_gguf_with_options(
-                        ctx,
-                        &gguf,
-                        &validated.spec,
-                        max_seq,
-                        options,
-                    )?;
-                    Ok(Self::from_exact(
-                        GraphBackend::Glimmer(Box::new(exec)),
-                        validated.spec,
-                    ))
-                }
-                crate::glm53::config::ARCH | "glm5_next" => {
-                    let exec = Glm53GraphExec::load_gguf_with_options(
-                        ctx,
-                        &gguf,
-                        &validated.spec,
-                        max_seq,
-                        options,
-                    )?;
-                    Ok(Self::from_exact(
-                        GraphBackend::Glm53(Box::new(exec)),
-                        validated.spec,
-                    ))
-                }
-                crate::deepseek4::config::ARCH | "deepseek_v4" => {
-                    let exec = Ds4GraphExec::load_gguf_with_options(
-                        ctx,
-                        &gguf,
-                        &validated.spec,
-                        max_seq,
-                        options,
-                    )?;
-                    Ok(Self::from_exact(
-                        GraphBackend::Ds4(Box::new(exec)),
-                        validated.spec,
-                    ))
-                }
-                crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe" => {
-                    let exec = Qwen4ExpGraphExec::load_gguf_for_options(
-                        ctx,
-                        &gguf,
-                        &validated.spec,
-                        max_seq,
-                        options,
-                    )?;
-                    Ok(Self::from_exact(
-                        GraphBackend::Qwen4Exp(Box::new(exec)),
-                        validated.spec,
-                    ))
-                }
-                crate::inkling2::config::ARCH_LOOP
-                | crate::inkling2::config::ARCH_PLAIN => {
-                    let exec = Inkling2GraphExec::load_gguf_with_options(
-                        ctx,
-                        &gguf,
-                        &validated.spec,
-                        max_seq,
-                        options,
-                    )?;
-                    Ok(Self::from_exact(
-                        GraphBackend::Inkling2(Box::new(exec)),
-                        validated.spec,
-                    ))
-                }
-                _ => {
-                    ensure!(
-                        options.mmproj.is_none(),
-                        "--mmproj is not supported for lily-graph.json checkpoints ({})",
-                        dir.display()
-                    );
-                    let graph = LoadedGraph::load_gguf_with_options(
-                        ctx,
-                        &gguf_path,
-                        validated.spec,
-                        &graph_load_options(Some(&gguf_path), options),
-                    )?;
-                    Ok(Self::from_graph(ctx, graph, max_seq))
-                }
-            };
         }
         ensure!(
             options.mmproj.is_none(),
@@ -624,6 +583,53 @@ impl GraphModel {
         )?;
         Ok(Self::from_graph(ctx, graph, max_seq))
     }
+}
+
+enum GgufManifest<'a> {
+    Direct { spec: ModelGraphSpec },
+    Explicit { dir: &'a Path, validated: ValidatedGraph },
+}
+
+impl GgufManifest<'_> {
+    fn spec(&self) -> &ModelGraphSpec {
+        match self {
+            Self::Direct { spec } => spec,
+            Self::Explicit { validated, .. } => &validated.spec,
+        }
+    }
+
+    fn into_spec(self) -> ModelGraphSpec {
+        match self {
+            Self::Direct { spec } => spec,
+            Self::Explicit { validated, .. } => validated.spec,
+        }
+    }
+}
+
+fn ensure_loop_sidecar_supported(
+    spec: &ModelGraphSpec,
+    options: &LoadOptions,
+) -> Result<()> {
+    let is_qwen4 = matches!(
+        spec.arch_family.as_str(),
+        crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe"
+    );
+    if !is_qwen4 {
+        ensure!(
+            options.loop_sidecar.is_none(),
+            "--loop-sidecar is only supported for Qwen4 checkpoints"
+        );
+    }
+    Ok(())
+}
+
+fn spec_max_seq(spec: &ModelGraphSpec) -> usize {
+    let cap = if spec.arch_family == crate::glimmer::ARCH {
+        crate::graph_ir::glimmer_exec::CONTEXT
+    } else {
+        STD_KERNEL_CONTEXT
+    };
+    spec.dims.max_position_embeddings.clamp(1, cap)
 }
 
 fn graph_load_options(path: Option<&Path>, options: &LoadOptions) -> GraphLoadOptions {
