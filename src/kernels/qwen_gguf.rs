@@ -1110,8 +1110,8 @@ fn repacked_q8_0_gemv_eligible(
     if !ctx.matrix_units()
         || ctx.max_workgroup_invocations() < 128
         || !(1..=GEMV_MAX_ROWS_WIDE).contains(&m)
-        || x.binding().1 % 4 != 0
-        || x_row_stride % 4 != 0
+        || !x.binding().1.is_multiple_of(4)
+        || !x_row_stride.is_multiple_of(4)
         || x_row_stride < sets[0].0.cols
         || u32::try_from(x_row_stride).is_err()
         || u32::try_from(m).is_err()
@@ -5077,6 +5077,7 @@ pub fn quantize_affine_q4_g64(
 ///    (64t/WG = 32 lanes/row, zero shared memory, zero `barrier()`)
 /// 3. Fused Q8_0 `up` + sigmoid stream mix over `out_act` (`vec4` shared cache)
 ///    and `out_hn` (128t/WG = 4 lanes/col, 32 cols/WG).
+///
 /// Avoids recomputing `RMSNorm` 260× per HC and eliminates separate `hc_inject`
 /// and `silu_scaled` dispatches.
 #[cfg(target_os = "linux")]

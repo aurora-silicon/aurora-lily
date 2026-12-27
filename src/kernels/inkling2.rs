@@ -6703,6 +6703,10 @@ pub fn spec_accept_dyn(
 }
 
 /// Parallel GPU short-conv history rollback across all `n_entries` (48 slots x 4) tensors.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the public dispatch signature aligned with the rollback shader."
+)]
 pub fn sconv_rollback(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,

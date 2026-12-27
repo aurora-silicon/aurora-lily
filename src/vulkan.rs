@@ -1057,11 +1057,13 @@ impl Dev {
             }
             let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
             let mut v12 = vk::PhysicalDeviceVulkan12Features::default();
-            let mut v11 = vk::PhysicalDeviceVulkan11Features::default();
             // Keep v13 -> v12 -> v11 at the head of the p_next chain and attach
             // all optional feature structs after v11 so pruning any optional
             // struct never drops v13/v12/v11.
-            v11.p_next = tail;
+            let mut v11 = vk::PhysicalDeviceVulkan11Features {
+                p_next: tail,
+                ..Default::default()
+            };
             let mut features = vk::PhysicalDeviceFeatures2::default()
                 .push_next(&mut v11)
                 .push_next(&mut v12)
@@ -1731,7 +1733,7 @@ impl Dev {
             .ok_or_else(|| anyhow!("the Vulkan device cannot import host memory"))?;
         ensure!(len > 0, "a buffer over zero bytes of host memory");
         ensure!(
-            ptr.as_ptr() as usize % host.alignment == 0,
+            (ptr.as_ptr() as usize).is_multiple_of(host.alignment),
             "host memory at {:p} is not aligned to {} bytes",
             ptr.as_ptr(),
             host.alignment

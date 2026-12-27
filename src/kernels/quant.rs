@@ -304,7 +304,7 @@ pub fn gemv_quant(
     #[cfg(target_os = "linux")]
     {
         if w.bits == 4 {
-            return gemv_q4_rows(ctx, pass, w, x, y, n, k, None);
+            return gemv_q4_rows(ctx, pass, w, x, y, None);
         }
         if q8_r4_i8_ok(ctx, w) {
             let fn_name = match (k == 512, y.dtype()) {
@@ -407,10 +407,9 @@ fn gemv_q4_rows(
     w: &QuantWeights,
     x: &Tensor,
     y: &Tensor,
-    n: usize,
-    k: usize,
     indirect: Option<&Tensor>,
 ) -> Result<()> {
+    let (n, k) = (w.out_features(), w.in_features());
     let (lanes_log2, rows) = rows_layout(w);
     let i8 = q4_i8_enabled(ctx);
     let fn_name = match (i8, y.dtype(), rows) {
@@ -483,7 +482,7 @@ pub fn gemv_quant_indirect(
     ensure!(x.numel() == k, "x numel {} != K {k}", x.numel());
     ensure!(y.numel() == n, "y numel {} != N {n}", y.numel());
     if w.bits == 4 {
-        return gemv_q4_rows(ctx, pass, w, x, y, n, k, Some(indirect));
+        return gemv_q4_rows(ctx, pass, w, x, y, Some(indirect));
     }
     let use_r1_i8 = q8_r1_i8_ok(ctx, w);
     let fn_name = match (use_r1_i8, y.dtype()) {
@@ -715,7 +714,7 @@ fn q8_r1_sg() -> usize {
 fn q8_r1_sg_for(ctx: &MetalContext, rows: usize) -> usize {
     static SMALL: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     static LMHEAD: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let max_sg = (ctx.max_workgroup_invocations() as usize / 32).max(1);
+    let max_sg = (ctx.max_workgroup_invocations() / 32).max(1);
     let sg = if rows >= 65_536
         && let Some(sg) =
             *LMHEAD.get_or_init(|| parse_q8_r1_sg_env("LILY_Q8_R1_LMHEAD_SG"))

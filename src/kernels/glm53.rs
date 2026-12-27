@@ -953,12 +953,12 @@ pub fn repack_q4_k_nax_tile_cpu(
                             crate::gguf::q4_k_scale_min(j, &raw[b + 4..b + 16]);
                         de[c] = f16(raw, b) * f32::from(sc);
                         me[c] = f16(raw, b + 2) * f32::from(mn);
-                        for h in 0..2usize {
+                        for (h, packed) in word.iter_mut().enumerate() {
                             let l0 = lane_row + h * 16;
                             let n_lo = (raw[b + qoff + l0] >> shift) & 15;
                             let n_hi = (raw[b + qoff + l0 + 1] >> shift) & 15;
-                            word[h] |= u32::from(n_lo) << ((c >> 1) * 8 + (c & 1) * 4);
-                            word[h] |=
+                            *packed |= u32::from(n_lo) << ((c >> 1) * 8 + (c & 1) * 4);
+                            *packed |=
                                 u32::from(n_hi) << (16 + (c >> 1) * 8 + (c & 1) * 4);
                         }
                     }
@@ -2988,7 +2988,6 @@ pub(crate) fn cmat_quant_path(
 
 fn cmat_quant_partition<'a>(
     ctx: &MetalContext,
-    w0: &QWeight,
     sets: &[GemvSet<'a>],
     x: &Tensor,
     m: usize,
@@ -3011,6 +3010,7 @@ fn cmat_quant_partition<'a>(
     {
         return None;
     }
+    let w0 = sets.first()?.0;
     let (ty, block_vals, block_bytes, min_rows) = match w0.ty {
         GgmlType::Q4K if cmat_q4_k_dispatch_enabled() => {
             (GgmlType::Q4K, 256usize, 144usize, CMAT_Q4K_DISPATCH_MIN_ROWS)
@@ -3514,7 +3514,7 @@ fn gemv_dispatch(
     // Partitioning eligible vs ineligible weights ensures every weight runs
     // the exact same kernel and precision whether grouped or alone.
     if let Some(CmatQuantSplit { ty, eligible, rest }) =
-        cmat_quant_partition(ctx, w0, sets, x, m, l, max_rows, mode)
+        cmat_quant_partition(ctx, sets, x, m, l, max_rows, mode)
     {
         gemv_cmat_quant_sets(ctx, pass, ty, &eligible, x, m, l)?;
         if !rest.is_empty() {
@@ -4416,7 +4416,7 @@ fn gemm_any(
         w.cols
     );
     ensure!(
-        l.ldx % 4 == 0 && l.x_batch % 4 == 0,
+        l.ldx.is_multiple_of(4) && l.x_batch.is_multiple_of(4),
         "GEMM activations must be 16-byte aligned"
     );
     ensure!((l.batches - 1) * l.w_batch + n <= w.rows, "GEMM weight rows");
@@ -6133,7 +6133,8 @@ pub fn indexer_pool_update(
     // As ds4 does: a leading partial pool, which reads the tail buffers, is
     // its own dispatch before the rest, which may write them (the pass
     // orders its dispatches).
-    let lead = if pos0 % 4 == 0 { 0 } else { (4 - pos0 % 4).min(n_tokens) };
+    let lead = (4 - pos0 % 4) % 4;
+    let lead = lead.min(n_tokens);
     let mut done = 0;
     for chunk in [lead, n_tokens - lead] {
         if chunk == 0 {

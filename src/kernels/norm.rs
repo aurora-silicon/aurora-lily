@@ -14,7 +14,7 @@ const SOURCE: &str = "";
 
 #[cfg(target_os = "linux")]
 fn norm_max_tg(ctx: &MetalContext) -> usize {
-    let cap = (ctx.max_workgroup_invocations() as usize).min(512);
+    let cap = ctx.max_workgroup_invocations().min(512);
     // Largest power of two <= cap (at least 32 for one subgroup).
     if cap >= 512 {
         512

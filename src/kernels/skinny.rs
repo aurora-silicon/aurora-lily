@@ -769,7 +769,7 @@ fn skinny_q8_sg(ctx: &MetalContext, m: usize, n: usize, rows_per_sg: usize) -> u
         return 1;
     }
     let sg = forced.unwrap_or(if ctx.is_m5_ultra() && n >= 256 { 4 } else { 1 });
-    let max_sg = (ctx.max_workgroup_invocations() as usize / 32).max(1);
+    let max_sg = (ctx.max_workgroup_invocations() / 32).max(1);
     sg.min(max_sg).min(n.div_ceil(rows_per_sg).max(1))
 }
 

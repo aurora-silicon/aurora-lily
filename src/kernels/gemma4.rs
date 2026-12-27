@@ -317,9 +317,9 @@ pub fn attn_chunks_kmax(
         // Non-causal row at pos0 can attend up to min(hi, pos0 + window),
         // and back to pos0 + 1 - window -> at most 2 * window - 1 keys.
         if k_max > 0 {
-            let max_span = hi.min(pos0 + m - 1 + a.window).saturating_sub(
-                if pos0 + 1 > a.window { pos0 + 1 - a.window } else { 0 },
-            );
+            let max_span = hi
+                .min(pos0 + m - 1 + a.window)
+                .saturating_sub((pos0 + 1).saturating_sub(a.window));
             max_span.max(1)
         } else {
             hi.min(a.window)
