@@ -4,7 +4,7 @@
 
 ```sh
 cargo build --release --locked
-cargo fmt
+cargo fmt --all -- --check
 cargo clippy --release --locked --all-targets --all-features -- -D warnings
 ```
 
@@ -29,6 +29,7 @@ supports. Run one test at a time to keep GPU work from overlapping.
 
 ```sh
 cargo test --profile release-test --locked -p lily --lib -- --test-threads=1
+cargo test --profile release-test --locked -p lily-serve --lib -- --test-threads=1
 ```
 
 The checkpoint-backed tokenizer and model tests read `LILY_MODEL_DIR_FLASH`
@@ -69,8 +70,11 @@ This listing needs neither a GPU nor weights. For example, on Linux set
 `LILY_GLIMMER_GGUF` to the Glimmer target file and `LILY_DFLASH2` to its
 assistant directory for `glimmer::speculation`.
 
-See the [model port guide](docs/adding-a-model.md) for choosing kernels and
-testing a new backend.
+The [model port guide](docs/adding-a-model.md) walks through a generic
+preset and an exact executor. Check registration with the checkpoint's
+original architecture, then exercise the capabilities of each loaded
+configuration. A successful load alone cannot verify session restore,
+rollback or parked batches.
 
 ## Adding a kernel
 

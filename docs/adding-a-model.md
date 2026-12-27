@@ -4,6 +4,40 @@ The [engine contracts](architecture.md#adding-a-generation-model) separate
 the model graph from serving. [Glimmer](glimmer.md) is a dense Vulkan
 example with a sliding cache, full attention and an optional assistant.
 
+## Choose the smallest integration
+
+For a dense decoder, start with [`example_llama_spec`](../src/graph_ir/spec.rs)
+and the [preset builders](../src/graph_ir/presets.rs). If the existing
+operations, state layout and execution order fit, validate the spec and run
+it with `LoadedGraph`. Qwen3.5 uses this route even with recurrent layers.
+A new preset can reuse the existing generic backend and its session tests.
+
+For a different schedule, follow [Glimmer](../src/graph_ir/glimmer_exec.rs)
+through the [adapter](../src/graph_ir/engine.rs).
+
+1. Declare the executor, state, batch scratch and snapshot together in
+   `define_graph_backends!`. Keep the platform condition on the row, as
+   Mistral does. Use the typed matches for shared operations. A mismatched
+   state and snapshot must fail before copying any bytes.
+2. Connect checkpoint construction in [loading.rs](../src/graph_ir/engine/loading.rs).
+   Check both a direct checkpoint and a directory with an explicit graph.
+   Keep the loaded context cap, maximum prefill chunk and eligibility for
+   pipelined decode tied to the executor. Glimmer requires its canonical
+   layout for pipelining. Qwen4 and Mistral can require host work per step.
+3. Account for persistent and transient buffers separately. Glimmer's
+   `session_cost` charges global KV by capacity, local KV by allocated ring
+   slots and assistant KV only for assisted loads. Test the fitted and
+   resident cases before advertising batch widths.
+4. Trace one real request through [prefill](../src/graph_ir/engine/prefill.rs),
+   [decode](../src/graph_ir/engine/decode.rs) and
+   [speculation](../src/graph_ir/engine/speculation.rs). Check where inputs
+   become ready and where the GPU signals completion. Qwen4 signals its
+   scratch fence after sampling. Keep that ordering local to its path.
+5. Exercise [session restore](../src/graph_ir/engine/session.rs) and
+   [scheduling](../src/graph_ir/engine/scheduling.rs) before enabling
+   persistence or parked batches. The server and benchmark both use the
+   resulting `GraphModel` capabilities.
+
 ## Establish the checkpoint contract
 
 Record the exact checkpoint revision, quantization, reference runtime and
@@ -26,7 +60,22 @@ Exercise escaped user text, stops, streaming and tool results separately.
 | Long prompt projections | `ProjectionRows::prepare` | Matrix unit availability, conversion scratch and fallback |
 | Gated grouped-query attention | `kernels::inkling2::glimmer_attention` | Head width, grouping, attention sink, relative bias and cache layout |
 | Expert routing | `kernels::grouped_moe` and `experts::expert_cache` | Routed rows, expert residency and memory limits |
-| Prefix persistence | `engine::PrefixVisitor` and `glimmer::cache` | Segment order, ring wrap, restore into a shorter prefix |
+| Prefix persistence | `engine::PrefixVisitor` and `GlimmerGraphState` | Segment order, ring wrap, restore into a shorter prefix |
+
+For mixed prompt projections, follow the calls to
+[`ProjectionRows::project_large_with_scratch`](../src/kernels/projection.rs)
+in GLM and DeepSeek. Handle small rows with the executor's exact reduction
+first. Pass the remaining weights, input and conversion scratch together.
+The planner checks quantization, layout, device support and scratch space.
+It can convert the input once for a compatible group, then reuse the same
+buffer across Q8, K-quant and BF16 groups in order.
+
+Choose the fallback according to the kernels the executor actually calls.
+GLM uses `MatrixUnitsGemmBx` because its BF16 path needs matrix units.
+DeepSeek uses `AlwaysGemmBxWith` for its wider set of weights, including
+F16. Keep adapter additions and output barriers in the executor. Run
+`projection_large_with_scratch_mixed_m31_m32` across the Q8 cutoff and
+compare against both single-weight calls and the CPU reference.
 
 For Glimmer a six-row verification (one input and five drafts) fits one
 eight-row Q4_K projection dispatch. Nine rows need a second dispatch.
@@ -204,8 +253,8 @@ per-request throughput separately.
    using `kernels::spec::spec_accept`, encode it behind the verifier and
    use `engine::proposals::queue_draft`. Keep the verifier draws readable
    until the host consumes them. Check that all possible accepted lengths
-   use the same reduction order. See `glimmer::spec` for a host fallback
-   across attention split boundaries.
+   use the same reduction order. See `GlimmerGraphExec::verify` for the
+   fallback when a block crosses an attention split boundary.
 4. After completion, use `engine::proposals::Proposals::new` when the first token is a
    proposal, or `after_anchor` when slot zero is the input. Confidence always
    starts at zero. Pass `None` for an ungated run. Otherwise set
@@ -224,13 +273,15 @@ store `engine::draft_vocab::DraftVocab` with each session and checkpoint.
 
 ## Register and exercise the backend
 
-Add one row to `generation_backends!` in [the registry](../src/registry.rs).
-Include any platform condition, a module identifier, the Rust type, the
+For a new family, add one row to `generation_backends!` in [the registry](../src/registry.rs).
+Include any platform condition, a module identifier, the shared `GraphModel` type, the
 checkpoint environment variable, whether the base checkpoint must support
 disk restore, and a pattern covering all architecture aliases. The row
 generates both conformance cases. Capabilities of a loaded model still come
-from `Capabilities::of`. For a standard GGUF, implement
-`LanguageModel::gguf_stop_ids` using the checkpoint tokenizer. The server
+from `Capabilities::of`. For a standard GGUF, extend
+`gguf_preset_spec` and `gguf_stop_ids` in the adapter using the checkpoint
+configuration and tokenizer. Check `checkpoint_model_type` for direct files
+and `has_builtin_graph_dir` for directories that bypass auto-wiring. The server
 reads the context limit from the architecture key. Qwen4 converts its
 different GGUF schema before registry dispatch.
 

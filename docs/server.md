@@ -157,7 +157,7 @@ the per-session figures cover the last 1 024 requests. The design is
 ### Machine power, GPU and temperatures
 
 `--machine-stats on|off` (default `on`, restart-only, listed read-only in the
-Settings view) controls the machine-sensor sampler thread (`src/serve/machine.rs`).
+Settings view) controls the machine-sensor sampler thread (`crates/lily-serve/src/machine.rs`).
 On Aurora Linux there is currently no hardware sensor source exposing per-rail
 CPU/GPU/ANE power and GPU activity/frequency together (`LinuxSensors`): with
 `--machine-stats on`, the sampler logs that once at startup, sets

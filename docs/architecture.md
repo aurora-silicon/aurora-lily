@@ -12,9 +12,10 @@ Aurora Linux; `src/lib.rs` mounts `src/vulkan.rs` under the legacy module name
 ## Adding a generation model
 
 See the [model port guide](adding-a-model.md) for kernel choices, assistant
-integration, and a worked test sequence. Start with `ModelState` for the
-concrete session and scratch types, then implement the contracts in
-`src/engine.rs`:
+integration, and a worked test sequence. For a new checkpoint, check whether
+a preset can express it using the generic runner. An exact schedule plugs
+into the same `GraphModel`. The adapter implements the contracts in
+[the engine](../src/engine.rs).
 
 | Contract | What the backend supplies |
 |---|---|
@@ -25,8 +26,7 @@ concrete session and scratch types, then implement the contracts in
 | `Scheduling` | GPU batches, parking, or isolated samplers for session rotation |
 | `Speculation` | Proposals, verification, rollback, and sampled copy support |
 
-Optional groups require an explicit implementation (an empty impl uses
-defaults). `Capabilities::of` queries the loaded configuration so a base
+`Capabilities::of` queries the loaded configuration so a base
 checkpoint and an assisted or memory-limited load advertise their exact
 runtime capabilities.
 
@@ -43,9 +43,22 @@ conformance tests, and the benchmark matrix via static dispatch selected at
 startup.
 
 Embedding models (`EmbeddingGemma 2`, `Mistral-Multimodal-Embed-1B`) register
-with `EmbeddingBackend` (`src/registry.rs`) and share `serve::embedding` for
+with `EmbeddingBackend` (`src/registry.rs`) and share [the embedding worker](../crates/lily-serve/src/embedding.rs) for
 the bounded worker queue, GPU thread, connection admission, output encoding,
 and usage accounting.
+
+The [adapter](../src/graph_ir/engine.rs) declares each executor with its
+state, batch scratch and snapshot. The generated matches keep those four
+types paired. The modules in [engine/](../src/graph_ir/engine/) follow the
+lifetime of a request.
+
+| When | Responsibility |
+|---|---|
+| Open a checkpoint | `loading.rs` selects a preset or validates an explicit graph and constructs the executor. |
+| Admit a request | `memory.rs` exposes costs and reserves. `session.rs` creates the state and scratch and handles prefix copies, snapshots and disk reads. |
+| Process a prompt | `prefill.rs` handles cancellation, chunk limits, media and ANE tuning. |
+| Generate tokens | `decode.rs` encodes GPU steps or advances an adaptive step. `speculation.rs` handles proposals, verification and rollback. |
+| Share the GPU | `scheduling.rs` packs independent runs, parks submissions and keeps samplers attached to their slots. |
 
 Key shared subsystems for model executors:
 
@@ -198,9 +211,9 @@ The Vulkan transport keeps an explicit, low-overhead pass contract:
 ### Zero-copy `accel/ane` interop (`src/ane/`)
 
 On Apple Silicon Linux machines exposing ABI v3 `/dev/accel/accel*` (such as
-M4 H16 and M5 H17), `src/ane/hwx.rs` compiles dense `conv1x1` projections and
+M4 H16 and M5 H17), `crates/lily-ane/src/hwx.rs` compiles dense `conv1x1` projections and
 fused SwiGLU FFN subgraphs in pure Rust directly into HWX microcode.
-`src/ane/runtime.rs` and `src/ane/ffn.rs` export ANE I/O surfaces (including
+`crates/lily-ane/src/runtime.rs` and `src/ane/ffn.rs` export ANE I/O surfaces (including
 shared external surface pairs) as Linux `dma-buf`s imported once into Borealis
 Vulkan, chaining GPU `<->` ANE work in-kernel through `SYNC_FILE` external
 semaphores tracked in `PendingRing` with zero CPU copies (or CPU `mmap`
@@ -363,8 +376,8 @@ disjoint RNG domains.
 - **Idle MTP weight skip:** `spec::control::decide_mtp_load` skips loading
   unused MTP head weights when `--mtp-drafts 0` or when `--dflash2` supersedes
   MTP without hybrid fallback.
-- **`join-preserves-drafts`:** in continuous batching (`src/serve/batch.rs`,
-  `src/serve/batch/verify.rs`), `PendingDraft` is keyed to
+- **`join-preserves-drafts`:** in continuous batching (`crates/lily-serve/src/batch.rs`,
+  `crates/lily-serve/src/batch/verify.rs`), `PendingDraft` is keyed to
   `(anchor_pos, anchor_token)`, preserving valid in-flight per-request drafts
   across solo-to-batch preemption, new request admissions, and trimmed greedy
   prefixes.
@@ -414,7 +427,7 @@ tower passes.
 
 ## The session cache
 
-A session (`src/serve/session.rs`) holds one token lineage, its growable
+A session (`crates/lily-serve/src/session.rs`) holds one token lineage, its growable
 attention/indexer caches (growing in 8 192-token steps on Qwen4), and
 recurrent-state checkpoints:
 
@@ -427,7 +440,7 @@ recurrent-state checkpoints:
   checkpoints alongside 64-token prefix-block boundaries and assistant-turn
   boundary analysis so follow-up turns whose client re-tokenized a prior reply
   or tool call cut back only to the nearest matching 64-token boundary.
-- **Disk tier (`src/serve/disk.rs`):** evicted sessions spill asynchronously
+- **Disk tier (`crates/lily-serve/src/disk.rs`):** evicted sessions spill asynchronously
   (write-ahead between requests on full-memory loads; synchronously under
   `ExpertCache`) to `--disk-cache-dir` (default
   `$XDG_CACHE_HOME/lily/sessions`, `0700` dirs / `0600` files), bounded by
@@ -445,8 +458,8 @@ re-prefilling it.
 
 ## The server
 
-`src/serve.rs` and `src/serve/` run a single engine thread owning the GPU and
-model alongside worker threads handling HTTP/1.1 (`src/serve/http.rs`):
+`crates/lily-serve/src/lib.rs` runs a single engine thread owning the GPU and
+model alongside worker threads handling HTTP/1.1 (`crates/lily-serve/src/http.rs`):
 
 - **Per-account instance lock (`src/instance.rs`):** every weight-loading
   binary takes a non-blocking `flock(LOCK_EX | LOCK_NB)` on
@@ -454,7 +467,7 @@ model alongside worker threads handling HTTP/1.1 (`src/serve/http.rs`):
   `/dev/shm/lily-<uid>/instance.lock` for accounts without a home) and exits
   with status `75` (`EX_TEMPFAIL`) if another instance of the same account is
   running. The kernel releases the lock automatically on any exit.
-- **Weight residency priority (`src/serve/pin.rs`):** `--pin-weights
+- **Weight residency priority (`crates/lily-serve/src/pin.rs`):** `--pin-weights
   auto|always|off` and `--pin-hold` (default `1m`) use
   `VK_EXT_pageable_device_local_memory` on Linux to raise weight-buffer device
   memory priority to `1.0` while requests are active and lower it back to
@@ -468,8 +481,8 @@ model alongside worker threads handling HTTP/1.1 (`src/serve/http.rs`):
   `drm/aurora` job limit, the engine marks the current request failed, tears
   down and rebuilds the Vulkan context and model state cleanly, and resumes
   serving subsequent requests.
-- **Embedded dashboard and recorder (`src/serve/dashboard.rs`,
-  `src/serve/recorder.rs`):** serves the embedded Vue app at `/` and loopback
+- **Embedded dashboard and recorder (`crates/lily-serve/src/dashboard.rs`,
+  `crates/lily-serve/src/recorder.rs`):** serves the embedded Vue app at `/` and loopback
   `/v1/lily/*` endpoints with a non-blocking SQLite recorder (`--stats-db`,
   default `$XDG_STATE_HOME/lily/lily.sqlite`); see [dashboard.md](dashboard.md).
 
@@ -494,7 +507,7 @@ multi-turn session caching continues seamlessly through them.
 
 ### Continuous batching
 
-`src/serve/batch.rs` and `src/serve/batch/` admit up to four concurrent active
+`crates/lily-serve/src/batch.rs` and `crates/lily-serve/src/batch/` admit up to four concurrent active
 requests (`--max-batch`, default 4, capped by cache budget; serial under
 memory limits or `ExpertCache`):
 
