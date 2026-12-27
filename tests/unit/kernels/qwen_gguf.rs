@@ -7214,6 +7214,74 @@ fn gemv_sets_mixed_q8_bf16_matches_separate() {
     }
 }
 
+/// Blocks 0 and 32 cancel in one lane before it meets lane 16. A single
+/// running sum over blocks 0, 16, 32 would lose the term in block 16.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemv_sets_mixed_q8_preserves_32_lane_cancellation() {
+    let ctx = ctx();
+    if !ctx.shader_int8()
+        || !g16_kernels_enabled()
+        || (ctx.matrix_units() && cmat_q8_0_auto_allowed(1))
+    {
+        return;
+    }
+    for (n, blocks) in [(15, 33), (16, 33), (33, 33), (33, 49)] {
+        // Mixed dispatch needs at least 32 total rows for m <= 4.
+        let other_rows = if n < 32 { 17 } else { 1 };
+        let k = blocks * 32;
+        let mut raw = vec![1u8; n * blocks * 34];
+        for (i, block) in raw.chunks_exact_mut(34).enumerate() {
+            put_f16(block, 0, 1.0 + (i / blocks % 2) as f32);
+        }
+        let q8 = QWeight::from_bytes(&ctx, &raw, GgmlType::Q8_0, k, n).unwrap();
+        let w = decode(GgmlType::Q8_0, &raw);
+        let mut x = vec![0.0; k];
+        x[0] = 1.0;
+        x[16 * 32] = f32::from_bits(0x3380_0000); // 2^-24
+        x[32 * 32] = -1.0;
+        if blocks == 49 {
+            x[48 * 32] = x[16 * 32];
+        }
+        if n < 16 {
+            // Narrow sets keep the original 16-lane accumulation. Cancel
+            // blocks 0 and 16 first so an unconditional rotation loses 2^-24.
+            x.swap(16 * 32, 32 * 32);
+        }
+        let expected: Vec<_> = w.chunks_exact(k).map(|row| dot(row, &x)).collect();
+        let tx = Tensor::from_f32_as_bf16(&ctx, &x.repeat(8), &[8, k]).unwrap();
+        for ty in [GgmlType::Bf16, GgmlType::F32] {
+            let zeros = vec![0u8; other_rows * k * ty.block_bytes()];
+            let other = QWeight::from_bytes(&ctx, &zeros, ty, k, other_rows).unwrap();
+            for m in 1..=GEMV_MAX_ROWS_WIDE {
+                let single = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+                let mixed = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+                let extra = Tensor::zeros(&ctx, &[m, other_rows], DType::F32).unwrap();
+                run(&ctx, |p| {
+                    if n >= 16 {
+                        gemv(&ctx, p, &q8, &tx, &single, m).unwrap();
+                    }
+                    gemv_sets(
+                        &ctx,
+                        p,
+                        &tx,
+                        &[(&other, &extra), (&q8, &mixed)],
+                        m,
+                        k,
+                        None,
+                    )
+                    .unwrap();
+                });
+                let case = format!("{ty:?} m={m} k={k} n={n}");
+                assert_eq!(mixed.to_f32().unwrap(), expected.repeat(m), "{case}");
+                if n >= 16 {
+                    assert_eq!(mixed.contents(), single.contents(), "{case}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn g16_gemv_q8_cancellation_and_overflow_match_base_order() {
