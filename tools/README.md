@@ -216,6 +216,52 @@ Extract into an empty directory on the test host keeping `lily-test-data`
 beside `lily-unit`. Disk-tier tests verify an 8 GiB free-space margin; point
 `TMPDIR` at a volume with enough room when `/tmp` is small.
 
+## bench/regressions.py
+
+Select checks for **committed** revisions. The default head is HEAD.
+For a branch with a moving base, pass the merge base. No lease, weights
+or build is needed for selection.
+
+```sh
+.venv/bin/python tools/bench/regressions.py --base "$(git merge-base origin/main HEAD)"
+```
+
+The JSON lists matched rules per file, session test filters by board,
+and [performance profiles](../docs/performance.md#regression-profiles).
+Renames include both paths. New runtime paths and shared infrastructure
+select the whole matrix. Narrow rules cover exact executors and shared
+gated attention. These are minimums. Check indirect consumers and add
+unrepresented paths (e.g. embeddings, HTTP, vision and ANE). The full
+matrix includes generation models only. Run each listed session with
+the checkpoint environment in [CONTRIBUTING](../CONTRIBUTING.md#engine-conformance).
+Run speculation only with a capable drafter. For packed Qwen4 replay use
+`qwen4_packed_draft_replay` with `LILY_BATCH_DFLASH2=1`,
+`LILY_DFLASH2_HYBRID=0` and both values of `LILY_DRAFT_GATE`.
+
+To generate fresh-process plans install Aurora Bench and supply a private
+JSON object mapping each selected profile's checkpoint and assistant keys
+to absolute paths on the target. For example, a J313 with only the Inkling
+case selected needs `{"inkling-iq2":"/models/Inkling-2-Mini-UD-IQ2_XXS.gguf"}`.
+Use a new private output directory outside the checkout.
+
+```sh
+.venv/bin/python tools/bench/regressions.py --base "$BASE" --head "$HEAD" \
+  --board j313 --machine "$MACHINE" --models "$MODELS_JSON" \
+  --prepare "$LOCAL_STAGE" --remote "$REMOTE_STAGE"
+```
+
+Build each printed revision with `kb run -p lily-m5 --ref REV -- --bin lily-bench`.
+Stage the resulting `lily-control` and `lily-candidate` beside the generated
+manifest and inputs at the remote path. Verify their hashes before running.
+Under a quiet benchmark lease run each case serially with
+`hwlock run "$TOKEN" -- aurora-bench mac lily "$REMOTE_STAGE/$CASE/plan.json" --workdir "$REMOTE_STAGE/$CASE"`.
+The selector never acquires hardware or declares a pass. Preserve the manifest,
+binary hashes, results and thermal observations privately. Compare against
+the [performance gates](../docs/performance.md#regression-profiles).
+
+Test selection and profile generation with
+`.venv/bin/python -m unittest discover -s tools/bench -p 'test_*.py'`.
+
 ## bench/engine_matrix.py
 
 Runs prebuilt release conformance and interleaved A/B benchmark binaries on a

@@ -100,6 +100,9 @@ GPU runs.
 
 ## The gates
 
+Use the [change selector](tools/README.md#benchregressionspy) to plan the
+minimum hardware matrix and generate interleaved GPU comparisons.
+
 A change is ready when all of these hold.
 
 1. `cargo fmt` leaves no diff.
