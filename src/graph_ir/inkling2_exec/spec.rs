@@ -277,10 +277,9 @@ impl Inkling2GraphExec {
         } else {
             return false;
         };
-        if !(rows >= 2
-            && rows <= ATTN_SPLIT_MAX_ROWS
-            && self.cfg.head_dim == 128
-            && self.cfg.rel_len == 16)
+        if !(2..=ATTN_SPLIT_MAX_ROWS).contains(&rows)
+            || self.cfg.head_dim != 128
+            || self.cfg.rel_len != 16
         {
             return false;
         }

@@ -1133,6 +1133,7 @@ fn mmproj_precision_rank(path: &Path, g: &Gguf) -> u8 {
 /// 3. auto-discovered `mmproj*.gguf` in `model_path`'s parent directory
 ///    (matching Unsloth's repo layout where `mmproj-BF16.gguf` sits beside the
 ///    per-quant folders such as `UD-Q6_K_XL/`).
+///
 /// When several precisions exist in the same directory, prefers BF16 > F16 > F32.
 pub fn resolve_mmproj(
     model_path: &Path,

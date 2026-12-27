@@ -393,18 +393,18 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         self.glimmer_header = true;
                         continue;
                     }
-                    if self.tool_grammar == ToolGrammar::Inkling2 && !self.raw {
-                        if let Some(end_idx) = self.buf.find("<|end_message|>")
-                            && tool_idx.is_none_or(|t| end_idx < t)
-                            && stop_idx.is_none_or(|s| end_idx < s)
-                        {
-                            let before = self.buf[..end_idx].to_string();
-                            let rest = self.buf[end_idx + "<|end_message|>".len()..]
-                                .to_string();
-                            self.emit_text(&mut events, &before, Phase::Content);
-                            self.buf = rest;
-                            continue;
-                        }
+                    if self.tool_grammar == ToolGrammar::Inkling2
+                        && !self.raw
+                        && let Some(end_idx) = self.buf.find("<|end_message|>")
+                        && tool_idx.is_none_or(|t| end_idx < t)
+                        && stop_idx.is_none_or(|s| end_idx < s)
+                    {
+                        let before = self.buf[..end_idx].to_string();
+                        let rest =
+                            self.buf[end_idx + "<|end_message|>".len()..].to_string();
+                        self.emit_text(&mut events, &before, Phase::Content);
+                        self.buf = rest;
+                        continue;
                     }
                     if let Some(stop) = stop_idx
                         && tool_idx.is_none_or(|t| stop <= t)

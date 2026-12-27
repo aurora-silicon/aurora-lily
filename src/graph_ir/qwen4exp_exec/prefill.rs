@@ -11,9 +11,9 @@ use super::*;
 impl Qwen4ExpGraphExec {
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
-    fn run_prefill_ane<'a>(
+    fn run_prefill_ane(
         &self,
-        ctx: &'a MetalContext,
+        ctx: &MetalContext,
         state: &Qwen4ExpGraphState,
         s: &Qwen4ExpGraphScratch,
         core: &UnifiedScratch,

@@ -527,11 +527,15 @@ struct DsaW {
     indexer: Option<IndexerW>,
 }
 
+// Keep attention descriptors inline in LayerW for each decode traversal.
+#[allow(clippy::large_enum_variant)]
 enum AttnW {
     Kda(KdaW),
     Dsa(DsaW),
 }
 
+// Boxing MoE would add an indirection for every layer after the dense prefix.
+#[allow(clippy::large_enum_variant)]
 enum FfnW {
     Dense {
         gate: QWeight,
@@ -1798,7 +1802,7 @@ impl Glm53GraphExec {
         let runs: Vec<ExecRun<'_>> = states
             .iter()
             .enumerate()
-            .map(|(i, st)| ExecRun { state: &**st, offset: i, len: 1 })
+            .map(|(i, st)| ExecRun { state: st, offset: i, len: 1 })
             .collect();
         let exec_layout = ExecLayout { runs, total_len: n, sessions: true };
         let pass = self.begin(ctx)?;

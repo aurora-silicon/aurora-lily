@@ -23,7 +23,7 @@ pub(crate) use crate::spec::control::narrow_head_env;
 
 pub(crate) fn in_narrow_head(token: u32) -> bool {
     let t = token as usize;
-    t < DRAFT_LOW_ROWS || t >= DRAFT_SPECIAL_FROM
+    !(DRAFT_LOW_ROWS..DRAFT_SPECIAL_FROM).contains(&t)
 }
 
 /// Which LM head the draft head takes, from the position of the last fed

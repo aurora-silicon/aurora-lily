@@ -254,7 +254,7 @@ impl Compressor {
         let row = if self.lanes == 2 { r + pm } else { pm };
         self.kv[row * w..(row + 1) * w].copy_from_slice(kv_cur);
         self.score[row * w..(row + 1) * w].copy_from_slice(sc_cur);
-        if (pos + 1) % r != 0 {
+        if !(pos + 1).is_multiple_of(r) {
             return None;
         }
         let out = self.pool();

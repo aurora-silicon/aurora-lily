@@ -33,8 +33,7 @@ impl WeightStorage {
             Self::Mxfp8 => Some(8),
             Self::Affine { bits, .. } => Some(bits),
             Self::Gguf { type_id } => GgmlType::from_id(type_id).map(|ty| {
-                let bv = ty.block_values();
-                if bv == 0 { 0 } else { (ty.block_bytes() * 8) / bv }
+                (ty.block_bytes() * 8).checked_div(ty.block_values()).unwrap_or(0)
             }),
         }
     }

@@ -2408,7 +2408,7 @@ impl GlimmerGraphExec {
                         &*sub.packed(&sc.gate, self.q_dim)?,
                         &*sub.packed(&sc.heads, self.q_dim)?,
                         &*sub.packed(&sc.partial, CANONICAL_PARTIAL_ROW)?,
-                        &*q_pack,
+                        &q_pack,
                         sub.len,
                         sub.state.pos() + within,
                         window,

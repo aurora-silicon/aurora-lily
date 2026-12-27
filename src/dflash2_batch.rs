@@ -563,9 +563,7 @@ fn project_lm_head_chunked(
     pred_hs: &Tensor,
     w: &LinearWeights,
     out: &Tensor,
-    total_pred: usize,
-    h: usize,
-    out_cols: usize,
+    (total_pred, h, out_cols): (usize, usize, usize),
     dequant: &Tensor,
 ) -> Result<()> {
     let chunk_max = GEMV_MAX_ROWS_CMAT.min(DENSE_SMALLM_THRESHOLD);
@@ -768,9 +766,7 @@ where
                 &pred_hs_all,
                 &low_w,
                 &low_out,
-                total_pred,
-                h,
-                low_rows,
+                (total_pred, h, low_rows),
                 dequant,
             )?;
             pass.level_barrier(&[dequant])?;
@@ -780,9 +776,7 @@ where
                 &pred_hs_all,
                 &spec_w,
                 &spec_out,
-                total_pred,
-                h,
-                spec_rows,
+                (total_pred, h, spec_rows),
                 dequant,
             )?;
             pass.level_barrier(&[&sc.batch_pred_logits])?;
@@ -795,9 +789,7 @@ where
                 &pred_hs_all,
                 target_lm_head,
                 &all_logits,
-                total_pred,
-                h,
-                vocab,
+                (total_pred, h, vocab),
                 dequant,
             )?;
             BatchLogitsMode::Full
@@ -810,9 +802,7 @@ where
             &pred_hs_all,
             target_lm_head,
             &all_logits,
-            total_pred,
-            h,
-            vocab,
+            (total_pred, h, vocab),
             dequant,
         )?;
         BatchLogitsMode::Full

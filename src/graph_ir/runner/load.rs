@@ -2392,34 +2392,35 @@ impl LoadedGraph {
         };
         let model_path = options.source_path.as_deref().unwrap_or(gguf.path.as_path());
         let arch = gguf.architecture().unwrap_or(&spec.arch_family).to_string();
-        if crate::qwen36::config::is_arch(&arch) && requested_drafts > 0 {
-            if let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(gguf) {
-                if graph.dflash2.is_some() {
-                    let load_hybrid_mtp = graph.memory_limit.is_none()
-                        && crate::spec::control::dflash2_hybrid_env();
-                    if load_hybrid_mtp
-                        && let Some(p) = graph.find_mtp(gguf, model_path, &qcfg)?
-                    {
+        if crate::qwen36::config::is_arch(&arch)
+            && requested_drafts > 0
+            && let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(gguf)
+        {
+            if graph.dflash2.is_some() {
+                let load_hybrid_mtp = graph.memory_limit.is_none()
+                    && crate::spec::control::dflash2_hybrid_env();
+                if load_hybrid_mtp
+                    && let Some(p) = graph.find_mtp(gguf, model_path, &qcfg)?
+                {
+                    graph.load_mtp(ctx, &p, &qcfg)?;
+                    if let Some(df) = graph.dflash2.as_deref_mut() {
+                        df.hybrid_path = Some(p.clone());
+                    }
+                    eprintln!(
+                        "{arch}: MTP head from {} (hybrid fallback)",
+                        p.display()
+                    );
+                }
+            } else {
+                match graph.find_mtp(gguf, model_path, &qcfg)? {
+                    Some(p) => {
                         graph.load_mtp(ctx, &p, &qcfg)?;
-                        if let Some(df) = graph.dflash2.as_deref_mut() {
-                            df.hybrid_path = Some(p.clone());
-                        }
-                        eprintln!(
-                            "{arch}: MTP head from {} (hybrid fallback)",
-                            p.display()
-                        );
+                        eprintln!("{arch}: MTP head from {}", p.display());
                     }
-                } else {
-                    match graph.find_mtp(gguf, model_path, &qcfg)? {
-                        Some(p) => {
-                            graph.load_mtp(ctx, &p, &qcfg)?;
-                            eprintln!("{arch}: MTP head from {}", p.display());
-                        }
-                        None => eprintln!(
-                            "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
-                            model_path.display()
-                        ),
-                    }
+                    None => eprintln!(
+                        "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+                        model_path.display()
+                    ),
                 }
             }
         }

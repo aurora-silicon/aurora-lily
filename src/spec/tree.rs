@@ -1105,8 +1105,8 @@ pub(crate) fn select_tree_or_linear_slices(
     let mut branch_nodes = 0usize;
     let mut best_tree_m = 0usize;
     let mut best_tree_r = lin_threshold;
-    for i in 1..n {
-        let bit = 1u32 << parents[i];
+    for (i, &parent) in parents.iter().enumerate().skip(1) {
+        let bit = 1u32 << parent;
         if (seen_parents & bit) != 0 {
             branching = true;
         }

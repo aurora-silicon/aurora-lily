@@ -306,12 +306,15 @@ pub fn dsa_attend(
     v_b.mv_grouped(&lat, cfg.value_dim)
 }
 
+/// HC projection, scale and base for one attention or FFN sublayer.
+type HcWeights = (Mat, Vec<f32>, Vec<f32>);
+
 /// The dense (non-expert) weights of one layer, decoded.
 pub struct RefLayer {
     pub il: usize,
     pub attn_norm: Vec<f32>,
     pub ffn_norm: Vec<f32>,
-    pub hc: Option<[(Mat, Vec<f32>, Vec<f32>); 2]>,
+    pub hc: Option<[HcWeights; 2]>,
     pub mats: std::collections::BTreeMap<&'static str, Mat>,
     pub vecs: std::collections::BTreeMap<&'static str, Vec<f32>>,
 }
@@ -321,7 +324,7 @@ impl RefLayer {
         let name = |s: &str| format!("blk.{il}.{s}");
         let vec = |s: &str| -> Result<Vec<f32>> { Ok(Mat::load(src, &name(s))?.w) };
         let hc = if il < cfg.n_trunk {
-            let side = |p: &str| -> Result<(Mat, Vec<f32>, Vec<f32>)> {
+            let side = |p: &str| -> Result<HcWeights> {
                 Ok((
                     Mat::load(src, &name(&format!("hc_{p}_fn.weight")))?,
                     vec(&format!("hc_{p}_scale.weight"))?,
@@ -590,7 +593,8 @@ pub fn ffn(
         }
     }
     for (o, m) in out.iter_mut().zip(&moe) {
-        *o = m + *o;
+        let shared = *o;
+        *o = m + shared;
     }
     trace.selected = sel;
     trace.expert_weights = w;

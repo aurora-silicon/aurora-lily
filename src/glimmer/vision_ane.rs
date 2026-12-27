@@ -199,7 +199,7 @@ impl AneGlimmerVision {
         // into the kernel's ANE program window. Keep the final ViT block before `post_ln`
         // in FP32 on GPU because its FFN activations/biases exceed FP16 dynamic range.
         let n_ane_layers = cfg.n_layer.saturating_sub(1);
-        let compiled: Vec<(Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)> = (0..n_ane_layers)
+        let compiled: Vec<_> = (0..n_ane_layers)
             .into_par_iter()
             .map(|il| {
                 let n = |s: &str| format!("v.blk.{il}.{s}");

@@ -1033,7 +1033,7 @@ struct ExecRun<'a> {
 }
 
 impl<'a> ExecRun<'a> {
-    fn to_rows_run(&self) -> rows::Run<'a, Ds4GraphState> {
+    fn to_rows_run(self) -> rows::Run<'a, Ds4GraphState> {
         rows::Run { state: self.state, offset: self.offset, len: self.len }
     }
 }

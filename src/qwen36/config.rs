@@ -324,7 +324,7 @@ impl Config {
         let n_head = u_req("num_attention_heads", 1024)?;
         let n_head_kv = u_req("num_key_value_heads", 1024)?;
         let head_dim = u_opt("head_dim", 1 << 12)?
-            .unwrap_or_else(|| if n_head > 0 { hidden / n_head } else { 0 });
+            .unwrap_or_else(|| hidden.checked_div(n_head).unwrap_or(0));
         let context_length =
             u_opt("max_position_embeddings", 1 << 30)?.unwrap_or(262144);
 

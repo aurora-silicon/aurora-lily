@@ -403,7 +403,7 @@ impl Inkling2GraphExec {
         let runs: Vec<ExecRun<'_>> = states
             .iter()
             .enumerate()
-            .map(|(i, st)| ExecRun { state: &**st, offset: i, len: 1 })
+            .map(|(i, st)| ExecRun { state: st, offset: i, len: 1 })
             .collect();
         let exec_layout = ExecLayout { runs, total_len: n, sessions: true };
         let pass =
