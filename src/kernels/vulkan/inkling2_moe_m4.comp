@@ -186,7 +186,7 @@ void main() {
 // ---------------------------------------------------------------------------
 // 20. Reuse an expert's gate and up weights across up to eight assignments
 // per tile. In batched decode each session contributes at most one.
-// Grid: (ceil(ff / channels), max_tiles, 1). NVFP4 produces 32 channels
+// Grid: (ceil(ff / channels), max_tiles, 1). NVFP4 produces 16 channels
 // with 64 threads. Q8_0 session tiles produce eight with 64 threads. With
 // 256 threads, the IQ2 grids produce 64 channels and the remaining ones 32.
 // Buffers: 0 x, 1 W, 2 sorted_rk, 3 tiles, 4 n_tiles, 5 exp_scale, 6 situ_out.
@@ -298,7 +298,7 @@ float gum4_dot_single(uint64_t row, uint t, in vec4 xv[8]) {
 
 shared uint gum4_rks[8];
 shared uint gum4_xoff[8];
-#if defined(KERNEL_inkling2_moe_gu_m4_nvfp4) || defined(KERNEL_inkling2_moe_gu_m4_q8_0)
+#ifdef KERNEL_inkling2_moe_gu_m4_q8_0
 shared float gum4_gtmp[256];
 #endif
 
@@ -309,6 +309,62 @@ void gum4_store(uint rk, uint ff, uint j, float ag, float au, float sc, float be
     const float lin = lb > 0.0 ? lb * tanh(up / lb) : up;
     F32(arg(6)).v[rk * ff + j] = act * lin;
 }
+
+#ifdef KERNEL_inkling2_moe_gu_m4_nvfp4
+// A packed tile reuses the decoded weights across tokens. Specialize the
+// inner loop by count so the accumulators stay in registers. The block
+// partition, FMA chain and shuffle tree must match i2_nvfp4_dot64_pair.
+void gum4_nvfp4(uint64_t gate, uint64_t up, uint64_t x, uint blocks,
+                uint first, uint count, uint j, uint ff, float sc, float beta, float lb) {
+    const uint lane = gl_SubgroupInvocationID & 3u;
+    float gates[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float ups[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    for (uint b = lane; b < blocks; b += 4u) {
+        const uint64_t off = uint64_t(b) * 36u;
+        const uint sg = I2ROU32(gate + off).v[0];
+        const uint su = I2ROU32(up + off).v[0];
+        // Keep one half-block live at a time. On M5 Max this cut a
+        // four-row tile over ten experts from 140 to 101 us (2026-12-27).
+        // The sub-block and token loops still specialize at compile time.
+        [[dont_unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
+            const uvec4 qg = I2ROU32x4(gate + off + 4u + 16u * half_i).v[0];
+            const uvec4 qu = I2ROU32x4(up + off + 4u + 16u * half_i).v[0];
+            [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
+                const uint sb = 2u * half_i + sub;
+                const float dg = i2_aos_ue4m3_x16k(sg >> (8u * sb));
+                const float du = i2_aos_ue4m3_x16k(su >> (8u * sb));
+                vec4 g0, g1, g2, g3, u0, u1, u2, u3;
+                i2_nvfp4_decode_u2(sub == 0u ? qg.xy : qg.zw, g0, g1, g2, g3);
+                i2_nvfp4_decode_u2(sub == 0u ? qu.xy : qu.zw, u0, u1, u2, u3);
+                [[unroll]] for (uint m = 0u; m < count; m++) {
+                    const uint64_t xb = x + uint64_t(gum4_xoff[first + m]) * 4u
+                        + uint64_t(b) * 256u + sb * 64u;
+                    const vec4 x0 = I2ROF32x4(xb).v[0];
+                    const vec4 x1 = I2ROF32x4(xb + 16u).v[0];
+                    const vec4 x2 = I2ROF32x4(xb + 32u).v[0];
+                    const vec4 x3 = I2ROF32x4(xb + 48u).v[0];
+                    vec4 gv = fma(g2, x2, g0 * x0);
+                    gv = fma(g1, x1, gv);
+                    gv = fma(g3, x3, gv);
+                    vec4 uv = fma(u2, x2, u0 * x0);
+                    uv = fma(u1, x1, uv);
+                    uv = fma(u3, x3, uv);
+                    gates[m] = fma(dg, (gv.x + gv.y) + (gv.z + gv.w), gates[m]);
+                    ups[m] = fma(du, (uv.x + uv.y) + (uv.z + uv.w), ups[m]);
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint m = 0u; m < count; m++) {
+        float g = gates[m], u = ups[m];
+        g += subgroupShuffleXor(g, 2u);
+        g += subgroupShuffleXor(g, 1u);
+        u += subgroupShuffleXor(u, 2u);
+        u += subgroupShuffleXor(u, 1u);
+        if (lane == 0u) gum4_store(gum4_rks[first + m], ff, j, g, u, sc, beta, lb);
+    }
+}
+#endif
 
 void main() {
     const uint tile_id = gl_WorkGroupID.y;
@@ -380,215 +436,37 @@ void main() {
     }
     return;
 #elif defined(KERNEL_inkling2_moe_gu_m4_nvfp4)
-    // Pure-ALU SWAR E2M1 + UE4M3 over full 64-element NVFP4 blocks: 16 pairs/sg (2 lanes/pair)
-    // x 2 subgroups (64 threads/WG) = 32 pairs/WG -> 36/2 = 18 exact waves, 1x sw load, 1 shuffle!
-    const uint pair_in_sg = gl_SubgroupInvocationID >> 1u;
-    const uint lane_t = gl_SubgroupInvocationID & 1u;
-    const uint pair_idx = gl_SubgroupID * 16u + pair_in_sg;
-    const uint j = gl_WorkGroupID.x * 32u + pair_idx;
+    // Decode partitions the 64-value blocks over four lanes per channel.
+    // Keep the same block and shuffle order even for a one-token tile.
+    const uint lane = gl_SubgroupInvocationID & 3u;
+    const uint j = gl_WorkGroupID.x * 16u + gl_SubgroupID * 8u + (gl_SubgroupInvocationID >> 2u);
     if (j >= ff) return;
-    const uint64_t w_gate = w_exp + uint64_t(j) * uint64_t(row_bytes);
-    const uint64_t w_up = w_exp + uint64_t(ff + j) * uint64_t(row_bytes);
-    const uint n_blks64 = KK >> 6u;
-
-    if (cnt == 1u) {
-        const uint64_t xr0 = x_base + uint64_t(gum4_xoff[0]) * 4u;
-        float g0 = 0.0;
-        for (uint b = lane_t; b < n_blks64; b += 2u) {
-            i2_nvfp4_dot64_single(w_gate + uint64_t(b) * 36u, xr0 + uint64_t(b) * 256u, g0);
+    const uint64_t gate = w_exp + uint64_t(j) * row_bytes;
+    const uint64_t up = gate + uint64_t(ff) * row_bytes;
+    for (uint m = 0u; m < cnt; m += 4u) {
+        if (cnt - m >= 4u) {
+            gum4_nvfp4(gate, up, x_base, KK >> 6u, m, 4u, j, ff, sc, beta, lb);
+            continue;
         }
-        g0 += subgroupShuffleXor(g0, 1u);
-        float u0 = 0.0;
-        for (uint b = lane_t; b < n_blks64; b += 2u) {
-            i2_nvfp4_dot64_single(w_up + uint64_t(b) * 36u, xr0 + uint64_t(b) * 256u, u0);
+        if (cnt - m == 3u) {
+            gum4_nvfp4(gate, up, x_base, KK >> 6u, m, 3u, j, ff, sc, beta, lb);
+            continue;
         }
-        u0 += subgroupShuffleXor(u0, 1u);
-        if (lane_t == 0u) gum4_store(gum4_rks[0], ff, j, g0, u0, sc, beta, lb);
-        return;
-    } else if (cnt == 2u) {
-        const uint64_t xr0 = x_base + uint64_t(gum4_xoff[0]) * 4u;
-        const uint64_t xr1 = x_base + uint64_t(gum4_xoff[1]) * 4u;
-        float g0 = 0.0, g1 = 0.0;
-        [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
-            const uint64_t w_row = pass == 0u ? w_gate : w_up;
-            float a0 = 0.0, a1 = 0.0;
-            for (uint b = lane_t; b < n_blks64; b += 2u) {
-                const uint64_t bo = uint64_t(b) * 36u;
-                const uint64_t xo = uint64_t(b) * 256u;
-                const uint sw = I2ROU32(w_row + bo).v[0];
-                [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
-                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
-                    [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                        const uint s = 2u * half_i + sb;
-                        const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
-                        const uint64_t p0 = xr0 + xo + 64u * s;
-                        const uint64_t p1 = xr1 + xo + 64u * s;
-                        vec4 wa, wb;
-                        i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
-                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
-                        i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
-                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
-                        a0 = fma(d, s0v, a0);
-                        a1 = fma(d, s1v, a1);
-                    }
-                }
-            }
-            a0 += subgroupShuffleXor(a0, 1u);
-            a1 += subgroupShuffleXor(a1, 1u);
-            if (pass == 0u) { g0 = a0; g1 = a1; }
-            else if (lane_t == 0u) {
-                gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
-                gum4_store(gum4_rks[1], ff, j, g1, a1, sc, beta, lb);
-            }
+        if (cnt - m == 2u) {
+            gum4_nvfp4(gate, up, x_base, KK >> 6u, m, 2u, j, ff, sc, beta, lb);
+            continue;
         }
-        return;
-    } else if (cnt == 3u) {
-        const uint64_t xr0 = x_base + uint64_t(gum4_xoff[0]) * 4u;
-        const uint64_t xr1 = x_base + uint64_t(gum4_xoff[1]) * 4u;
-        const uint64_t xr2 = x_base + uint64_t(gum4_xoff[2]) * 4u;
-        float g0 = 0.0, g1 = 0.0, g2 = 0.0;
-        [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
-            const uint64_t w_row = pass == 0u ? w_gate : w_up;
-            float a0 = 0.0, a1 = 0.0, a2 = 0.0;
-            for (uint b = lane_t; b < n_blks64; b += 2u) {
-                const uint64_t bo = uint64_t(b) * 36u;
-                const uint64_t xo = uint64_t(b) * 256u;
-                const uint sw = I2ROU32(w_row + bo).v[0];
-                [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
-                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
-                    [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                        const uint s = 2u * half_i + sb;
-                        const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
-                        const uint64_t p0 = xr0 + xo + 64u * s;
-                        const uint64_t p1 = xr1 + xo + 64u * s;
-                        const uint64_t p2 = xr2 + xo + 64u * s;
-                        vec4 wa, wb;
-                        i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
-                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
-                        float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
-                        i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
-                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
-                        s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
-                        a0 = fma(d, s0v, a0);
-                        a1 = fma(d, s1v, a1);
-                        a2 = fma(d, s2v, a2);
-                    }
-                }
-            }
-            a0 += subgroupShuffleXor(a0, 1u);
-            a1 += subgroupShuffleXor(a1, 1u);
-            a2 += subgroupShuffleXor(a2, 1u);
-            if (pass == 0u) { g0 = a0; g1 = a1; g2 = a2; }
-            else if (lane_t == 0u) {
-                gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
-                gum4_store(gum4_rks[1], ff, j, g1, a1, sc, beta, lb);
-                gum4_store(gum4_rks[2], ff, j, g2, a2, sc, beta, lb);
-            }
+        const uint64_t xr = x_base + uint64_t(gum4_xoff[m]) * 4u;
+        float ag = 0.0, au = 0.0;
+        for (uint b = lane; b < (KK >> 6u); b += 4u) {
+            const uint64_t off = uint64_t(b) * 36u;
+            i2_nvfp4_dot64_pair(gate + off, up + off, xr + uint64_t(b) * 256u, ag, au);
         }
-        return;
-    } else if (cnt == 4u) {
-        const uint64_t xr0 = x_base + uint64_t(gum4_xoff[0]) * 4u;
-        const uint64_t xr1 = x_base + uint64_t(gum4_xoff[1]) * 4u;
-        const uint64_t xr2 = x_base + uint64_t(gum4_xoff[2]) * 4u;
-        const uint64_t xr3 = x_base + uint64_t(gum4_xoff[3]) * 4u;
-        float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
-        [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
-            const uint64_t w_row = pass == 0u ? w_gate : w_up;
-            float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
-            for (uint b = lane_t; b < n_blks64; b += 2u) {
-                const uint64_t bo = uint64_t(b) * 36u;
-                const uint64_t xo = uint64_t(b) * 256u;
-                const uint sw = I2ROU32(w_row + bo).v[0];
-                [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
-                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
-                    [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                        const uint s = 2u * half_i + sb;
-                        const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
-                        const uint64_t p0 = xr0 + xo + 64u * s;
-                        const uint64_t p1 = xr1 + xo + 64u * s;
-                        const uint64_t p2 = xr2 + xo + 64u * s;
-                        const uint64_t p3 = xr3 + xo + 64u * s;
-                        vec4 wa, wb;
-                        i2_nvfp4_decode_u1(sb == 0u ? qv.x : qv.z, wa, wb);
-                        float s0v = dot(wa, I2ROF32x4(p0).v[0]) + dot(wb, I2ROF32x4(p0 + 32u).v[0]);
-                        float s1v = dot(wa, I2ROF32x4(p1).v[0]) + dot(wb, I2ROF32x4(p1 + 32u).v[0]);
-                        float s2v = dot(wa, I2ROF32x4(p2).v[0]) + dot(wb, I2ROF32x4(p2 + 32u).v[0]);
-                        float s3v = dot(wa, I2ROF32x4(p3).v[0]) + dot(wb, I2ROF32x4(p3 + 32u).v[0]);
-                        i2_nvfp4_decode_u1(sb == 0u ? qv.y : qv.w, wa, wb);
-                        s0v += dot(wa, I2ROF32x4(p0 + 16u).v[0]) + dot(wb, I2ROF32x4(p0 + 48u).v[0]);
-                        s1v += dot(wa, I2ROF32x4(p1 + 16u).v[0]) + dot(wb, I2ROF32x4(p1 + 48u).v[0]);
-                        s2v += dot(wa, I2ROF32x4(p2 + 16u).v[0]) + dot(wb, I2ROF32x4(p2 + 48u).v[0]);
-                        s3v += dot(wa, I2ROF32x4(p3 + 16u).v[0]) + dot(wb, I2ROF32x4(p3 + 48u).v[0]);
-                        a0 = fma(d, s0v, a0);
-                        a1 = fma(d, s1v, a1);
-                        a2 = fma(d, s2v, a2);
-                        a3 = fma(d, s3v, a3);
-                    }
-                }
-            }
-            a0 += subgroupShuffleXor(a0, 1u);
-            a1 += subgroupShuffleXor(a1, 1u);
-            a2 += subgroupShuffleXor(a2, 1u);
-            a3 += subgroupShuffleXor(a3, 1u);
-            if (pass == 0u) { g0 = a0; g1 = a1; g2 = a2; g3 = a3; }
-            else if (lane_t == 0u) {
-                gum4_store(gum4_rks[0], ff, j, g0, a0, sc, beta, lb);
-                gum4_store(gum4_rks[1], ff, j, g1, a1, sc, beta, lb);
-                gum4_store(gum4_rks[2], ff, j, g2, a2, sc, beta, lb);
-                gum4_store(gum4_rks[3], ff, j, g3, a3, sc, beta, lb);
-            }
-        }
-        return;
-    } else {
-        [[dont_unroll]] for (uint pass = 0u; pass < 2u; pass++) {
-            const uint64_t w_row = pass == 0u ? w_gate : w_up;
-            float a[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-            for (uint b = lane_t; b < n_blks64; b += 2u) {
-                const uint64_t bo = uint64_t(b) * 36u;
-                const uint64_t xo = uint64_t(b) * 256u;
-                const uint sw = I2ROU32(w_row + bo).v[0];
-                [[unroll]] for (uint half_i = 0u; half_i < 2u; half_i++) {
-                    const uvec4 qv = I2ROU32x4(w_row + bo + 4u + 16u * half_i).v[0];
-                    [[unroll]] for (uint sb = 0u; sb < 2u; sb++) {
-                        const uint s = 2u * half_i + sb;
-                        const float d = i2_aos_ue4m3_x16k(sw >> (8u * s));
-                        vec4 w0, w1, w2, w3;
-                        i2_nvfp4_decode_u2(sb == 0u ? qv.xy : qv.zw, w0, w1, w2, w3);
-                        [[unroll]] for (uint m = 0u; m < 8u; m++) {
-                            if (m >= cnt) break;
-                            const uint64_t p = x_base + uint64_t(gum4_xoff[m]) * 4u + xo + 64u * s;
-                            // Pair the two halves of each packed word before
-                            // adding the words, as in the narrow tiles.
-                            float piece = dot(w0, I2ROF32x4(p).v[0]) + dot(w2, I2ROF32x4(p + 32u).v[0]);
-                            piece += dot(w1, I2ROF32x4(p + 16u).v[0]) + dot(w3, I2ROF32x4(p + 48u).v[0]);
-                            a[m] = fma(d, piece, a[m]);
-                        }
-                    }
-                }
-            }
-            [[unroll]] for (uint m = 0u; m < 8u; m++) {
-                if (m >= cnt) break;
-                a[m] += subgroupShuffleXor(a[m], 1u);
-            }
-            if (lane_t == 0u) {
-                if (pass == 0u) {
-                    [[unroll]] for (uint m = 0u; m < 8u; m++) {
-                        if (m >= cnt) break;
-                        gum4_gtmp[pair_idx * 8u + m] = a[m];
-                    }
-                } else {
-                    [[unroll]] for (uint m = 0u; m < 8u; m++) {
-                        if (m >= cnt) break;
-                        gum4_store(gum4_rks[m], ff, j, gum4_gtmp[pair_idx * 8u + m], a[m], sc, beta, lb);
-                    }
-                }
-            }
-        }
-        return;
+        ag += subgroupShuffleXor(ag, 2u);
+        ag += subgroupShuffleXor(ag, 1u);
+        au += subgroupShuffleXor(au, 2u);
+        au += subgroupShuffleXor(au, 1u);
+        if (lane == 0u) gum4_store(gum4_rks[m], ff, j, ag, au, sc, beta, lb);
     }
 #else
     // 4 (gate, up) pairs per subgroup (8 lanes/pair): 72/8 = 9.0 exact waves, 100% SIMD util!

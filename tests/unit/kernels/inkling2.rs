@@ -1289,8 +1289,8 @@ fn iq1_m_q2_0_expert_prefix_is_bit_exact_across_tile_counts() {
 }
 
 /// A verify row must round as decode does. A token's gate/up in an expert
-/// tile of 1, 4, 5 or 8 tokens (`moe_gu_m4`) has the same bits as that token
-/// alone through the decode kernel (`moe_gate_up_situ`) for the IQ2 and IQ1
+/// tile of 1 through 8 tokens (`moe_gu_m4`) has the same bits as that token
+/// alone through the decode kernel (`moe_gate_up_situ`) for the IQ2, IQ1 and NVFP4
 /// formats, whose tile kernels run decode's one-token order.
 #[test]
 fn iq_gate_up_tiles_match_decode_bitwise() {
@@ -1308,6 +1308,7 @@ fn iq_gate_up_tiles_match_decode_bitwise() {
         GgmlType::Iq1M,
         GgmlType::Iq2Xs,
         GgmlType::Iq2S,
+        GgmlType::Nvfp4,
     ];
     // 72 leaves the last workgroup of either kernel partly filled.
     for (ty, ff) in types.into_iter().flat_map(|ty| [(ty, 1152usize), (ty, 72)]) {
@@ -1326,7 +1327,7 @@ fn iq_gate_up_tiles_match_decode_bitwise() {
         let decode = decode.to_f32().unwrap();
         let sorted = uints(&[0, 1, 2, 3, 4, 5, 6, 7]);
         let num = uints(&[1]);
-        for count in [1usize, 4, 5, 8] {
+        for count in 1usize..=8 {
             let tile = uints(&[0, 0, count as u32, 0]);
             let out = Tensor::zeros(&ctx, &[count, ff], DType::F32).unwrap();
             run(&ctx, |p| {
@@ -7136,7 +7137,14 @@ fn moe_iq2_gate_up_and_q2_0_down_timing() {
             .unwrap();
     let out1 = Tensor::zeros(&ctx, &[1, h], DType::F32).unwrap();
 
-    let gu_types = [GgmlType::Iq2Xs, GgmlType::Iq2S, GgmlType::Iq2Xxs, GgmlType::Iq1S];
+    let gu_types = [
+        GgmlType::Iq2Xs,
+        GgmlType::Iq2S,
+        GgmlType::Iq2Xxs,
+        GgmlType::Iq1S,
+        GgmlType::Iq1M,
+        GgmlType::Nvfp4,
+    ];
     for ty in gu_types {
         let gu = tiled(&mut rng, ty, h, n_exp * 2 * ff);
         let call_bytes = (k_exp * 2 * ff * gu.row_bytes) as f64;

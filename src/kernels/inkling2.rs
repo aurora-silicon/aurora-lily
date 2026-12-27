@@ -6817,7 +6817,7 @@ impl GateGrid {
         // groups keep enough tiles in flight even when rows share experts.
         let (channels, threads) = match ty {
             GgmlType::Q8_0 if sessions => (8, 64),
-            GgmlType::Nvfp4 => (32, 64),
+            GgmlType::Nvfp4 => (16, 64),
             // GUM4_R of inkling2_moe_m4.comp: four weight rows a lane.
             GgmlType::Iq2Xxs | GgmlType::Iq2Xs | GgmlType::Iq2S => (64, 256),
             _ => (32, 256),
