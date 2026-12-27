@@ -455,9 +455,22 @@ mod gpu_tests {
     #[test]
     #[ignore = "requires LILY_DFLASH2 pointing at Qwen4-35B-A3B-Dflash2 on a G16 GPU"]
     fn qwen4_bf16_checkpoint_batched_body_matches_serial() -> Result<()> {
+        qwen4_bf16_checkpoint_body(false)
+    }
+
+    /// Compare this case in interleaved builds on the same device. The old
+    /// packed reduction fails the final parity check after printing all rows.
+    #[test]
+    #[ignore = "timing only, requires LILY_DFLASH2 on a G16 GPU"]
+    fn qwen4_bf16_checkpoint_batched_body_timing() -> Result<()> {
+        qwen4_bf16_checkpoint_body(true)
+    }
+
+    fn qwen4_bf16_checkpoint_body(measure: bool) -> Result<()> {
         use crate::dflash2::{DFlash2Pack, DFlash2TargetInfo, dflash2_dir_from_env};
         use crate::kernels::qwen_gguf::use_g16_kernels;
         use rand::{Rng, SeedableRng, rngs::StdRng};
+        use std::time::{Duration, Instant};
 
         let dir = dflash2_dir_from_env()
             .ok_or_else(|| anyhow::anyhow!("set LILY_DFLASH2"))?;
@@ -467,6 +480,7 @@ mod gpu_tests {
             use_g16_kernels(&ctx) && ctx.max_workgroup_invocations() >= 256,
             "requires G16 kernels and 256-thread workgroups"
         );
+        ensure!(!measure || !ctx.profiling(), "timing requires LILY_KERNEL_PROFILE=0");
         let target = DFlash2TargetInfo {
             hidden_size: 2048,
             vocab_size: 248320,
@@ -515,12 +529,17 @@ mod gpu_tests {
             let rows = 2 * block;
             let input = prefix_rows(&batch.x, rows)?;
             fill(&input)?;
-            let mut expected = Vec::new();
-            for (i, (state, pos, delta)) in sessions.into_iter().enumerate() {
+            // The residual adds mutate x. Restore each input before the timer,
+            // including padding. Never overlap writes with an in-flight pass.
+            let seed = input.raw_bytes().to_vec();
+            let serial = |i: usize| -> Result<(Tensor, Duration)> {
+                let (state, pos, delta) = sessions[i];
                 let n = drafts[i];
                 let len = cfg.attn_block_len(n);
-                let x = input.view(i * block * h, &[len, h])?;
-                prefix_rows(&solo.x, len)?.write_bytes(x.raw_bytes())?;
+                let start = 2 * i * block * h;
+                let end = start + 2 * len * h;
+                prefix_rows(&solo.x, len)?.write_bytes(&seed[start..end])?;
+                let t = Instant::now();
                 let pass = ctx.begin_concurrent()?;
                 let pred = weights.encode_draft_block_body(
                     &ctx,
@@ -533,6 +552,11 @@ mod gpu_tests {
                     &dequant,
                 )?;
                 pass.end()?.commit()?.wait_polled()?;
+                Ok((pred, t.elapsed()))
+            };
+            let mut expected = Vec::new();
+            for i in 0..sessions.len() {
+                let (pred, _) = serial(i)?;
                 let values = pred.to_f32()?;
                 assert!(values.iter().all(|v| v.is_finite()));
                 assert!(values.iter().any(|&v| v != 0.0));
@@ -545,13 +569,19 @@ mod gpu_tests {
                 let (state, pos, delta) = sessions[i];
                 (state, pos, delta, i * block, cfg.attn_block_len(drafts[i]))
             });
-            let pass = ctx.begin_concurrent()?;
-            pass.set_label("qwen4_bf16_checkpoint_batch");
-            pass.set_short();
-            let packed = encode_draft_block_body_batch_lanes(
-                &weights, &ctx, &pass, &lanes, &batch, block, &dequant,
-            )?;
-            pass.end()?.commit()?.wait_polled()?;
+            let run_batch = || -> Result<(Tensor, Duration)> {
+                input.write_bytes(&seed)?;
+                let t = Instant::now();
+                let pass = ctx.begin_concurrent()?;
+                pass.set_label("qwen4_bf16_checkpoint_batch");
+                pass.set_short();
+                let packed = encode_draft_block_body_batch_lanes(
+                    &weights, &ctx, &pass, &lanes, &batch, block, &dequant,
+                )?;
+                pass.end()?.commit()?.wait_polled()?;
+                Ok((packed, t.elapsed()))
+            };
+            let (packed, _) = run_batch()?;
 
             for (i, reference) in expected.iter().enumerate() {
                 let actual = packed.view((i * block + 1) * h, &[drafts[i], h])?;
@@ -573,6 +603,55 @@ mod gpu_tests {
                     actual.numel()
                 );
                 mismatches += different;
+            }
+
+            if measure {
+                // Check replay against each build's own first output. The
+                // serial-vs-packed assertion still runs on both builds.
+                let saved = packed.raw_bytes().to_vec();
+                let run_serial = || -> Result<Duration> {
+                    let mut elapsed = Duration::ZERO;
+                    for (i, reference) in expected.iter().enumerate() {
+                        let (pred, dt) = serial(i)?;
+                        elapsed += dt;
+                        ensure!(
+                            pred.raw_bytes() == reference.as_slice(),
+                            "serial replay drift at {rows} rows, lane {i}"
+                        );
+                    }
+                    Ok(elapsed)
+                };
+                let run_packed = || -> Result<Duration> {
+                    let (pred, dt) = run_batch()?;
+                    for (i, reference) in expected.iter().enumerate() {
+                        let start = 2 * (i * block + 1) * h;
+                        let end = start + reference.len();
+                        ensure!(
+                            pred.raw_bytes()[start..end] == saved[start..end],
+                            "packed replay drift at {rows} rows, lane {i}"
+                        );
+                    }
+                    Ok(dt)
+                };
+                const WARM: usize = 8;
+                const REPS: usize = 32;
+                let mut times = Vec::with_capacity(REPS);
+                for j in 0..WARM + REPS {
+                    let (solo, batch) = if j % 2 == 0 {
+                        (run_serial()?, run_packed()?)
+                    } else {
+                        let dt = run_packed()?;
+                        (run_serial()?, dt)
+                    };
+                    if j >= WARM {
+                        times.push((solo.as_nanos(), batch.as_nanos()));
+                    }
+                }
+                for (j, (serial_ns, packed_ns)) in times.into_iter().enumerate() {
+                    eprintln!(
+                        "dfbody rows={rows} sample={j} serial_ns={serial_ns} packed_ns={packed_ns}"
+                    );
+                }
             }
 
             if ctx.profiling() {
