@@ -287,6 +287,11 @@ impl Inkling2GraphState {
         self.pos
     }
 
+    /// Current allocated KV capacity in tokens.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Advances the position cursor after a committed GPU pass.
     pub(crate) fn advance(&mut self, n: usize) {
         self.pos += n;

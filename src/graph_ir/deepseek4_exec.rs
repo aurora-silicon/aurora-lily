@@ -4210,6 +4210,11 @@ impl Ds4GraphState {
         self.pos
     }
 
+    /// Current allocated KV capacity in tokens.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
     /// Advances the position cursor after a committed GPU pass (recording
     /// seeded DSpark support rows when active).
     pub(crate) fn advance(&mut self, n: usize) {

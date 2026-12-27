@@ -369,41 +369,13 @@ impl GraphState {
     /// window; restore from a [`GraphSnapshot`] or call
     /// [`DecodeStateApi::reset`].
     pub fn truncate(&mut self, pos: usize) {
-        match &mut self.inner {
-            GraphStateInner::Generic(s) => s.truncate(pos),
-            GraphStateInner::Gemma4(s) => s.truncate(pos),
-            GraphStateInner::Glimmer(s) => s.truncate(pos),
-            GraphStateInner::Glm53(s) => s.pos = s.pos.min(pos),
-            GraphStateInner::Ds4(s) => s.truncate(pos),
-            GraphStateInner::Qwen4Exp(s) => s.truncate(pos),
-            GraphStateInner::Inkling2(s) => s.truncate(pos),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.truncate(pos),
-        }
+        dispatch_inner!(GraphStateInner, &mut self.inner, |s| s.truncate(pos));
     }
 
     /// Rewinds the state cursor back to `pos`, failing if `pos` is past the
     /// current position.
     pub fn rollback(&mut self, pos: usize) -> Result<()> {
-        match &mut self.inner {
-            GraphStateInner::Generic(s) => s.rollback(pos),
-            GraphStateInner::Gemma4(s) => s.rollback(pos),
-            GraphStateInner::Glimmer(s) => {
-                ensure!(pos <= s.pos(), "cannot rollback from {} to {pos}", s.pos());
-                s.rollback(s.pos() - pos);
-                Ok(())
-            }
-            GraphStateInner::Glm53(s) => {
-                ensure!(pos <= s.pos, "cannot rollback from {} to {pos}", s.pos);
-                s.pos = pos;
-                Ok(())
-            }
-            GraphStateInner::Ds4(s) => s.rollback(pos),
-            GraphStateInner::Qwen4Exp(s) => s.rollback(pos),
-            GraphStateInner::Inkling2(s) => s.rollback(pos),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.rollback(pos),
-        }
+        dispatch_inner!(GraphStateInner, &mut self.inner, |s| s.rollback(pos))
     }
 }
 
@@ -411,17 +383,7 @@ impl DecodeStateApi for GraphState {
     type Snapshot = GraphSnapshot;
 
     fn pos(&self) -> usize {
-        match &self.inner {
-            GraphStateInner::Generic(s) => s.position(),
-            GraphStateInner::Gemma4(s) => s.position(),
-            GraphStateInner::Glimmer(s) => s.pos(),
-            GraphStateInner::Glm53(s) => s.position(),
-            GraphStateInner::Ds4(s) => s.position(),
-            GraphStateInner::Qwen4Exp(s) => s.position(),
-            GraphStateInner::Inkling2(s) => s.position(),
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.position(),
-        }
+        dispatch_inner!(GraphStateInner, &self.inner, |s| s.position())
     }
 
     fn advance(&mut self, n: usize) {
@@ -458,17 +420,7 @@ impl DecodeStateApi for GraphState {
     }
 
     fn capacity(&self) -> usize {
-        match &self.inner {
-            GraphStateInner::Generic(s) => s.capacity(),
-            GraphStateInner::Gemma4(s) => s.capacity(),
-            GraphStateInner::Glimmer(s) => s.capacity(),
-            GraphStateInner::Glm53(s) => s.capacity,
-            GraphStateInner::Ds4(s) => s.capacity,
-            GraphStateInner::Qwen4Exp(s) => s.capacity(),
-            GraphStateInner::Inkling2(s) => s.capacity,
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5(s) => s.capacity(),
-        }
+        dispatch_inner!(GraphStateInner, &self.inner, |s| s.capacity())
     }
 
     fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
@@ -795,3 +747,7 @@ pub(super) fn new_scratch_with_capacity(
     };
     Ok(GraphScratch { inner, qwen4_batch_draft })
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/session.rs"]
+mod tests;

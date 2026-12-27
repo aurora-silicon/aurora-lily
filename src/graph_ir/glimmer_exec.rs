@@ -297,8 +297,17 @@ pub(crate) struct GlimmerGraphState {
 }
 
 impl GlimmerGraphState {
+    #[cfg(test)]
+    pub(crate) fn from_core(core: UnifiedState) -> Self {
+        Self { core, draft: None, pending: None }
+    }
+
     pub(crate) fn pos(&self) -> usize {
         self.core.pos()
+    }
+
+    pub(crate) fn position(&self) -> usize {
+        self.pos()
     }
 
     pub(crate) fn advance(&mut self, n: usize) {
@@ -334,10 +343,13 @@ impl GlimmerGraphState {
         self.core.set_verified_end(self.core.pos() + VERIFY);
     }
 
-    pub(crate) fn rollback(&mut self, n: usize) {
-        let target = self.core.pos().saturating_sub(n);
-        self.core.truncate(target);
-        self.core.set_verified_end(self.core.pos() + VERIFY);
+    /// Rewinds the state cursor back to `pos`, failing if `pos` is past the
+    /// current position.
+    pub(crate) fn rollback(&mut self, pos: usize) -> Result<()> {
+        let cur = self.core.pos();
+        ensure!(pos <= cur, "cannot rollback from {cur} to {pos}");
+        self.truncate(pos);
+        Ok(())
     }
 
     pub(crate) fn bytes(&self) -> usize {

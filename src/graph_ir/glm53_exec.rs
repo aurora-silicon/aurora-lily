@@ -3801,9 +3801,46 @@ impl Glm53GraphState {
             .collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn empty_for_test(ctx: &MetalContext, capacity: usize) -> Result<Self> {
+        Ok(Self {
+            pos: 0,
+            capacity,
+            max_capacity: capacity,
+            layers: Vec::new(),
+            pool_scores: Tensor::zeros(ctx, &[1], DType::F32)?,
+            pool_cap: 1,
+            mtp_min: None,
+            mtp_next: None,
+            spec: None,
+            last_mtp_drafts: Vec::new(),
+            dflash2: None,
+            hybrid: None,
+            last_draft_dflash2: false,
+            last_verified_dflash2: false,
+        })
+    }
+
     /// Current sequence position.
     pub(crate) fn position(&self) -> usize {
         self.pos
+    }
+
+    /// Current allocated KV capacity in tokens.
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Clamps the position cursor back to `pos`.
+    pub(crate) fn truncate(&mut self, pos: usize) {
+        self.pos = self.pos.min(pos);
+    }
+
+    /// Rewinds the position cursor to `pos` (failing if `pos > self.pos`).
+    pub(crate) fn rollback(&mut self, pos: usize) -> Result<()> {
+        ensure!(pos <= self.pos, "cannot rollback from {} to {pos}", self.pos);
+        self.pos = pos;
+        Ok(())
     }
 
     /// Advances the position cursor after a committed GPU pass and invalidates
