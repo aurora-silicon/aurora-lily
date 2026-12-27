@@ -69,6 +69,14 @@ lifetime of a request.
 | Generate tokens | `decode.rs` encodes GPU steps or advances an adaptive step. `speculation.rs` handles proposals, verification and rollback. |
 | Share the GPU | `scheduling.rs` packs independent runs, parks submissions and keeps samplers attached to their slots. |
 
+Gemma 4 keeps the [execution schedule](../src/graph_ir/gemma4_exec.rs)
+separate from [checkpoint loading and fitting](../src/graph_ir/gemma4_exec/load.rs).
+The [GGUF mapper](../src/graph_ir/gemma4_exec/load/gguf.rs) and
+[MLX reader](../src/graph_ir/gemma4_exec/load/mlx.rs) resolve the same graph
+layer names. [Speculation](../src/graph_ir/gemma4_exec/speculation.rs) owns the
+assistant and proposal distributions. [ANE prefill](../src/graph_ir/gemma4_exec/ane.rs)
+keeps the GPU and accelerator synchronization together.
+
 Key shared subsystems for model executors:
 
 - **Projections, MoE, and ANE (`src/kernels/`, `src/ane/`):**
