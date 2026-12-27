@@ -180,30 +180,21 @@ void main() {
 #endif
 
 #ifdef KERNEL_nano_mx_fast
-// Shared-memory E2M1 -> BF16 pair lookup table (2 KB total). For exponents
-// 2 <= e <= 252, each byte expands to sh_base[b] + (e - 1) * sh_nz[b] with no
-// carry between the low and high 16-bit halves:
-//   - mag == 0: base = sign,             nz = 0x0000
-//   - mag == 1: base = sign,             nz = 0x0080
-//   - mag >= 2: base = sign | (mag<<6),  nz = 0x0080
-// At e = 252 the maximum half magnitude is 251 * 0x0080 + 0x01C0 = 0x7F40
-// (< 0x8000), so neither the sign bit nor bit 16 can overflow. Exponents 0, 1
-// and >= 253 fall back to exact unpack8_ref().
-shared uint sh_base[256];
-shared uint sh_nz[256];
+// One shared word per E2M1 pair. Each BF16 base has six free low bits.
+// Use bit zero of each half to mark nonzero magnitudes, including 0.5.
+// Adding (e-1)*128 - 1 per marked half cancels the marker and supplies
+// the exponent in one multiply-add. For e in 2..252, the largest half
+// is 0x8000 + (7<<6) + 251*128 = 0xff40, so neither half can carry.
+// Keep the original unpack for all exceptional exponents.
+shared uint sh_pair[256];
 
-uint mx_lut_base(uint b) {
-    uint lo = b & 15u, hi = b >> 4u;
-    uint mlo = lo & 7u, mhi = hi & 7u;
-    uint slo = (lo & 8u) << 12u, shi = (hi & 8u) << 12u;
-    uint blo = slo | (mlo >= 2u ? (mlo << 6u) : 0u);
-    uint bhi = shi | (mhi >= 2u ? (mhi << 6u) : 0u);
-    return blo | (bhi << 16u);
+uint mx_lut_half(uint code) {
+    uint mag = code & 7u;
+    uint base = ((code & 8u) << 12u) | (mag >= 2u ? mag << 6u : 0u);
+    return base | uint(mag != 0u);
 }
-uint mx_lut_nz(uint b) {
-    uint nlo = (b & 7u) != 0u ? 0x0080u : 0u;
-    uint nhi = ((b >> 4u) & 7u) != 0u ? 0x00800000u : 0u;
-    return nlo | nhi;
+uint mx_lut_pair(uint b) {
+    return mx_lut_half(b) | (mx_lut_half(b >> 4u) << 16u);
 }
 uvec4 unpack8_ref(uint w, uint e) {
     uvec4 v = uvec4(w) >> uvec4(0, 8, 16, 24);
@@ -217,15 +208,10 @@ uvec4 unpack8_ref(uint w, uint e) {
     return (e == 0 ? uvec4(0) : bits) | ((v & 0x80008u) << 12);
 }
 uvec4 unpack8_lut_fast(uint w, uint e) {
-    uint d = e - 1u;
-    uint i0 = w & 255u, i1 = (w >> 8u) & 255u, i2 = (w >> 16u) & 255u, i3 = w >> 24u;
-    // Issue all 8 shared loads before the first multiply-add so they stay
-    // in flight together (matmul.glsl: up to 9 loads before first use).
-    uint b0 = sh_base[i0], n0 = sh_nz[i0];
-    uint b1 = sh_base[i1], n1 = sh_nz[i1];
-    uint b2 = sh_base[i2], n2 = sh_nz[i2];
-    uint b3 = sh_base[i3], n3 = sh_nz[i3];
-    return uvec4(b0 + d * n0, b1 + d * n1, b2 + d * n2, b3 + d * n3);
+    uvec4 pair = uvec4(sh_pair[w & 255u], sh_pair[(w >> 8u) & 255u],
+                       sh_pair[(w >> 16u) & 255u], sh_pair[w >> 24u]);
+    uint delta = (e - 1u) * 128u - 1u;
+    return pair + (pair & 0x00010001u) * delta;
 }
 #define MXF_LOAD_COL(j, w0, w1, w2, w3, e0, e1, e2, e3) { \
     uint mx_p = offset + 16u * (j) * stride; \
@@ -268,7 +254,7 @@ uvec4 unpack8_lut_fast(uint w, uint e) {
     F32x4(arg(4)).v[(slots[i]*n + col + 16u*j)/4u] = v; \
 }
 // Multi-subgroup variant of nano_mx: 4 subgroups (128 threads/WG) cover
-// 4 x 64 = 256 N-columns per workgroup, sharing the 2 KB E2M1 BF16 LUT and
+// 4 x 64 = 256 N-columns per workgroup, sharing the 1 KB E2M1 BF16 LUT and
 // pipelining column j+1's raw loads behind column j's cooperative multiplies.
 void main() {
     uint tile = gl_WorkGroupID.y;
@@ -276,10 +262,8 @@ void main() {
     // before shared-memory initialization and barrier() is WG-uniform.
     if (tile >= U32(arg(2)).v[0]) return;
     uint tid = gl_LocalInvocationIndex;
-    sh_base[tid] = mx_lut_base(tid);
-    sh_nz[tid] = mx_lut_nz(tid);
-    sh_base[tid + 128u] = mx_lut_base(tid + 128u);
-    sh_nz[tid + 128u] = mx_lut_nz(tid + 128u);
+    sh_pair[tid] = mx_lut_pair(tid);
+    sh_pair[tid + 128u] = mx_lut_pair(tid + 128u);
     barrier();
     uint k = arg_u32_ro(5), n = k == 768u ? 4096u : 768u;
     uint expert = U32(arg(2)).v[4u + tile * 20u];

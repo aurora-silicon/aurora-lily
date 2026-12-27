@@ -3927,3 +3927,7 @@ impl Mistral5GraphExec {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/graph_ir/mistral5_mx.rs"]
+mod mx_tests;
