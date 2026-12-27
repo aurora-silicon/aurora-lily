@@ -207,239 +207,158 @@ fn generic_snapshot_bytes(
     Ok(total)
 }
 
-/// Dispatches an expression uniformly across every [`GraphBackend`] variant.
-///
-/// The first form runs the same expression on all 8 variants; the second
-/// splits `Generic` from the standalone executors. Both centralize the
-/// `#[cfg(target_os = "linux")]` gate for `Mistral5`.
-macro_rules! dispatch_backend {
-    ($self:expr, |$exec:ident| $body:expr) => {
-        match $self {
-            GraphBackend::Generic($exec) => $body,
-            GraphBackend::Gemma4($exec) => $body,
-            GraphBackend::Glimmer($exec) => $body,
-            GraphBackend::Glm53($exec) => $body,
-            GraphBackend::Ds4($exec) => $body,
-            GraphBackend::Qwen4Exp($exec) => $body,
-            GraphBackend::Inkling2($exec) => $body,
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5($exec) => $body,
-        }
-    };
-    ($self:expr, generic: |$g:ident| $gbody:expr, other: |$exec:ident| $obody:expr) => {
-        match $self {
-            GraphBackend::Generic($g) => $gbody,
-            GraphBackend::Gemma4($exec) => $obody,
-            GraphBackend::Glimmer($exec) => $obody,
-            GraphBackend::Glm53($exec) => $obody,
-            GraphBackend::Ds4($exec) => $obody,
-            GraphBackend::Qwen4Exp($exec) => $obody,
-            GraphBackend::Inkling2($exec) => $obody,
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5($exec) => $obody,
-        }
-    };
-}
-
-/// Dispatches over a [`GraphBackend`] and wraps each return value into the
-/// matching boxed variant of `$out`.
-macro_rules! map_backend_to {
-    ($self:expr, $out:ident, generic: |$g:ident| $gbody:expr, other: |$exec:ident| $obody:expr) => {
-        match $self {
-            GraphBackend::Generic($g) => $out::Generic(Box::new($gbody)),
-            GraphBackend::Gemma4($exec) => $out::Gemma4(Box::new($obody)),
-            GraphBackend::Glimmer($exec) => $out::Glimmer(Box::new($obody)),
-            GraphBackend::Glm53($exec) => $out::Glm53(Box::new($obody)),
-            GraphBackend::Ds4($exec) => $out::Ds4(Box::new($obody)),
-            GraphBackend::Qwen4Exp($exec) => $out::Qwen4Exp(Box::new($obody)),
-            GraphBackend::Inkling2($exec) => $out::Inkling2(Box::new($obody)),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5($exec) => $out::Mistral5(Box::new($obody)),
-        }
-    };
-}
-
-/// Dispatches a method uniformly across every [`GraphSnapshotInner`] variant.
-macro_rules! dispatch_snapshot {
-    ($self:expr, |$s:ident| $body:expr) => {
-        match $self {
-            GraphSnapshotInner::Generic($s) => $body,
-            GraphSnapshotInner::Gemma4($s) => $body,
-            GraphSnapshotInner::Glimmer($s) => $body,
-            GraphSnapshotInner::Glm53($s) => $body,
-            GraphSnapshotInner::Ds4($s) => $body,
-            GraphSnapshotInner::Qwen4Exp($s) => $body,
-            GraphSnapshotInner::Inkling2($s) => $body,
-            #[cfg(target_os = "linux")]
-            GraphSnapshotInner::Mistral5($s) => $body,
-        }
-    };
-}
-
-/// Dispatches an expression uniformly across every [`GraphStateInner`] variant.
-macro_rules! dispatch_state {
-    ($self:expr, |$s:ident| $body:expr) => {
-        match $self {
-            GraphStateInner::Generic($s) => $body,
-            GraphStateInner::Gemma4($s) => $body,
-            GraphStateInner::Glimmer($s) => $body,
-            GraphStateInner::Glm53($s) => $body,
-            GraphStateInner::Ds4($s) => $body,
-            GraphStateInner::Qwen4Exp($s) => $body,
-            GraphStateInner::Inkling2($s) => $body,
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5($s) => $body,
-        }
-    };
-}
-
-/// Maps each [`GraphStateInner`] variant to the matching boxed
-/// [`GraphSnapshotInner`] variant.
-macro_rules! map_state_to_snapshot {
-    ($self:expr, |$s:ident| $body:expr) => {
-        match $self {
-            GraphStateInner::Generic($s) => {
-                GraphSnapshotInner::Generic(Box::new($body))
-            }
-            GraphStateInner::Gemma4($s) => GraphSnapshotInner::Gemma4(Box::new($body)),
-            GraphStateInner::Glimmer($s) => {
-                GraphSnapshotInner::Glimmer(Box::new($body))
-            }
-            GraphStateInner::Glm53($s) => GraphSnapshotInner::Glm53(Box::new($body)),
-            GraphStateInner::Ds4($s) => GraphSnapshotInner::Ds4(Box::new($body)),
-            GraphStateInner::Qwen4Exp($s) => {
-                GraphSnapshotInner::Qwen4Exp(Box::new($body))
-            }
-            GraphStateInner::Inkling2($s) => {
-                GraphSnapshotInner::Inkling2(Box::new($body))
-            }
-            #[cfg(target_os = "linux")]
-            GraphStateInner::Mistral5($s) => {
-                GraphSnapshotInner::Mistral5(Box::new($body))
-            }
-        }
-    };
-}
-
-/// Dispatches a matched `(state, snapshot)` pair across all backends.
-macro_rules! dispatch_state_snapshot {
-    ($state:expr, $snap:expr, |$s:ident, $sn:ident| $body:expr, mismatch: $err:literal) => {
-        match ($state, $snap) {
-            (GraphStateInner::Generic($s), GraphSnapshotInner::Generic($sn)) => $body,
-            (GraphStateInner::Gemma4($s), GraphSnapshotInner::Gemma4($sn)) => $body,
-            (GraphStateInner::Glimmer($s), GraphSnapshotInner::Glimmer($sn)) => $body,
-            (GraphStateInner::Glm53($s), GraphSnapshotInner::Glm53($sn)) => $body,
-            (GraphStateInner::Ds4($s), GraphSnapshotInner::Ds4($sn)) => $body,
-            (GraphStateInner::Qwen4Exp($s), GraphSnapshotInner::Qwen4Exp($sn)) => $body,
-            (GraphStateInner::Inkling2($s), GraphSnapshotInner::Inkling2($sn)) => $body,
-            #[cfg(target_os = "linux")]
-            (GraphStateInner::Mistral5($s), GraphSnapshotInner::Mistral5($sn)) => $body,
-            _ => bail!($err),
-        }
-    };
-}
-
-/// Dispatches a matched `(dst_state, src_state)` pair across all backends.
-macro_rules! dispatch_state_pair {
-    ($dst:expr, $src:expr, |$d:ident, $s:ident| $body:expr, mismatch: $err:literal) => {
-        match ($dst, $src) {
-            (GraphStateInner::Generic($d), GraphStateInner::Generic($s)) => $body,
-            (GraphStateInner::Gemma4($d), GraphStateInner::Gemma4($s)) => $body,
-            (GraphStateInner::Glimmer($d), GraphStateInner::Glimmer($s)) => $body,
-            (GraphStateInner::Glm53($d), GraphStateInner::Glm53($s)) => $body,
-            (GraphStateInner::Ds4($d), GraphStateInner::Ds4($s)) => $body,
-            (GraphStateInner::Qwen4Exp($d), GraphStateInner::Qwen4Exp($s)) => $body,
-            (GraphStateInner::Inkling2($d), GraphStateInner::Inkling2($s)) => $body,
-            #[cfg(target_os = "linux")]
-            (GraphStateInner::Mistral5($d), GraphStateInner::Mistral5($s)) => $body,
-            _ => bail!($err),
-        }
-    };
-}
-
-/// Dispatches an expression uniformly across every [`GraphScratchInner`] variant.
-macro_rules! dispatch_scratch {
-    ($self:expr, |$b:ident| $body:expr) => {
-        match $self {
-            GraphScratchInner::Generic($b) => $body,
-            GraphScratchInner::Gemma4($b) => $body,
-            GraphScratchInner::Glimmer($b) => $body,
-            GraphScratchInner::Glm53($b) => $body,
-            GraphScratchInner::Ds4($b) => $body,
-            GraphScratchInner::Qwen4Exp($b) => $body,
-            GraphScratchInner::Inkling2($b) => $body,
-            #[cfg(target_os = "linux")]
-            GraphScratchInner::Mistral5($b) => $body,
-        }
-    };
-}
-
-/// Dispatches a matched `(backend, state, scratch)` triple across all backends,
-/// returning `$err` when the three values do not belong to the same backend.
-macro_rules! dispatch_triple {
+// Keep the four boxed enums and their matching arms in lockstep. Generic
+// uses the unified runner, so some operations need a separate expression for
+// it. Leave executor-specific behavior in explicit matches at the call sites.
+macro_rules! define_graph_backends {
     (
-        $backend:expr, $state:expr, $scratch:expr,
-        generic: |$g:ident, $gst:ident, $gsc:ident| $gbody:expr,
-        other: |$exec:ident, $st:ident, $b:ident| $obody:expr,
-        mismatch: $err:literal
+        Generic($runner:ty, $gstate:ty, $gscratch:ty, $gsnapshot:ty),
+        $(
+            $(#[$attr:meta])*
+            $variant:ident($executor:ty, $state_ty:ty, $scratch_ty:ty, $snapshot_ty:ty),
+        )+
     ) => {
-        match ($backend, $state, $scratch) {
+        enum GraphBackend {
+            Generic(Box<$runner>),
+            $($(#[$attr])* $variant(Box<$executor>),)+
+        }
+
+        enum GraphStateInner {
+            Generic(Box<$gstate>),
+            $($(#[$attr])* $variant(Box<$state_ty>),)+
+        }
+
+        enum GraphScratchInner {
+            Generic(Box<$gscratch>),
+            $($(#[$attr])* $variant(Box<$scratch_ty>),)+
+        }
+
+        #[derive(Clone)]
+        enum GraphSnapshotInner {
+            Generic(Box<$gsnapshot>),
+            $($(#[$attr])* $variant(Box<$snapshot_ty>),)+
+        }
+
+        macro_rules! dispatch_inner {
+            ($kind:ident, $value:expr, |$item:ident| $body:expr) => {
+                match $value {
+                    $kind::Generic($item) => $body,
+                    $($(#[$attr])* $kind::$variant($item) => $body,)+
+                }
+            };
+        }
+
+        macro_rules! dispatch_backend {
+            ($value:expr, |$exec:ident| $body:expr) => {
+                dispatch_inner!(GraphBackend, $value, |$exec| $body)
+            };
             (
-                GraphBackend::Generic($g),
-                GraphStateInner::Generic($gst),
-                GraphScratchInner::Generic($gsc),
-            ) => $gbody,
+                $value:expr,
+                generic: |$g:ident| $gbody:expr,
+                other: |$exec:ident| $obody:expr
+            ) => {
+                match $value {
+                    GraphBackend::Generic($g) => $gbody,
+                    $($(#[$attr])* GraphBackend::$variant($exec) => $obody,)+
+                }
+            };
+        }
+
+        macro_rules! map_backend_to {
             (
-                GraphBackend::Gemma4($exec),
-                GraphStateInner::Gemma4($st),
-                GraphScratchInner::Gemma4($b),
-            ) => $obody,
+                $value:expr, $out:ident,
+                generic: |$g:ident| $gbody:expr,
+                other: |$exec:ident| $obody:expr
+            ) => {
+                match $value {
+                    GraphBackend::Generic($g) => $out::Generic(Box::new($gbody)),
+                    $(
+                        $(#[$attr])*
+                        GraphBackend::$variant($exec) => {
+                            $out::$variant(Box::new($obody))
+                        }
+                    )+
+                }
+            };
+        }
+
+        macro_rules! map_state_to_snapshot {
+            ($value:expr, |$s:ident| $body:expr) => {
+                match $value {
+                    GraphStateInner::Generic($s) => {
+                        GraphSnapshotInner::Generic(Box::new($body))
+                    }
+                    $(
+                        $(#[$attr])*
+                        GraphStateInner::$variant($s) => {
+                            GraphSnapshotInner::$variant(Box::new($body))
+                        }
+                    )+
+                }
+            };
+        }
+
+        // Restore pairs a state with a snapshot. Prefix copy pairs two states.
+        macro_rules! dispatch_state_pair {
             (
-                GraphBackend::Glimmer($exec),
-                GraphStateInner::Glimmer($st),
-                GraphScratchInner::Glimmer($b),
-            ) => $obody,
+                $dst:expr, $kind:ident => $src:expr,
+                |$d:ident, $s:ident| $body:expr, mismatch: $err:literal
+            ) => {
+                match ($dst, $src) {
+                    (GraphStateInner::Generic($d), $kind::Generic($s)) => $body,
+                    $(
+                        $(#[$attr])*
+                        (GraphStateInner::$variant($d), $kind::$variant($s)) => $body,
+                    )+
+                    _ => bail!($err),
+                }
+            };
+        }
+
+        macro_rules! dispatch_triple {
             (
-                GraphBackend::Glm53($exec),
-                GraphStateInner::Glm53($st),
-                GraphScratchInner::Glm53($b),
-            ) => $obody,
-            (
-                GraphBackend::Ds4($exec),
-                GraphStateInner::Ds4($st),
-                GraphScratchInner::Ds4($b),
-            ) => $obody,
-            (
-                GraphBackend::Qwen4Exp($exec),
-                GraphStateInner::Qwen4Exp($st),
-                GraphScratchInner::Qwen4Exp($b),
-            ) => $obody,
-            (
-                GraphBackend::Inkling2($exec),
-                GraphStateInner::Inkling2($st),
-                GraphScratchInner::Inkling2($b),
-            ) => $obody,
-            #[cfg(target_os = "linux")]
-            (
-                GraphBackend::Mistral5($exec),
-                GraphStateInner::Mistral5($st),
-                GraphScratchInner::Mistral5($b),
-            ) => $obody,
-            _ => bail!($err),
+                $backend:expr, $state:expr, $scratch:expr,
+                generic: |$g:ident, $gst:ident, $gsc:ident| $gbody:expr,
+                other: |$exec:ident, $st:ident, $b:ident| $obody:expr,
+                mismatch: $err:literal
+            ) => {
+                match ($backend, $state, $scratch) {
+                    (
+                        GraphBackend::Generic($g),
+                        GraphStateInner::Generic($gst),
+                        GraphScratchInner::Generic($gsc),
+                    ) => $gbody,
+                    $(
+                        $(#[$attr])*
+                        (
+                            GraphBackend::$variant($exec),
+                            GraphStateInner::$variant($st),
+                            GraphScratchInner::$variant($b),
+                        ) => $obody,
+                    )+
+                    _ => bail!($err),
+                }
+            };
         }
     };
 }
 
-enum GraphBackend {
-    Generic(Box<LoadedGraph>),
-    Gemma4(Box<Gemma4GraphExec>),
-    Glimmer(Box<GlimmerGraphExec>),
-    Glm53(Box<Glm53GraphExec>),
-    Ds4(Box<Ds4GraphExec>),
-    Qwen4Exp(Box<Qwen4ExpGraphExec>),
-    Inkling2(Box<Inkling2GraphExec>),
+define_graph_backends! {
+    Generic(LoadedGraph, GenericGraphState, GenericGraphScratch, GenericGraphSnapshot),
+    Gemma4(Gemma4GraphExec, Gemma4GraphState,
+           Gemma4GraphBatchScratch, Gemma4GraphSnapshot),
+    Glimmer(GlimmerGraphExec, GlimmerGraphState,
+            GlimmerGraphBatchScratch, GlimmerGraphSnapshot),
+    Glm53(Glm53GraphExec, Glm53GraphState,
+          Glm53GraphBatchScratch, Glm53GraphSnapshot),
+    Ds4(Ds4GraphExec, Ds4GraphState, Ds4GraphBatchScratch, Ds4GraphSnapshot),
+    Qwen4Exp(Qwen4ExpGraphExec, Qwen4ExpGraphState,
+             Qwen4ExpGraphBatchScratch, Qwen4ExpGraphSnapshot),
+    Inkling2(Inkling2GraphExec, Inkling2GraphState,
+             Inkling2GraphBatchScratch, Inkling2GraphSnapshot),
     #[cfg(target_os = "linux")]
-    Mistral5(Box<Mistral5GraphExec>),
+    Mistral5(Mistral5GraphExec, Mistral5GraphState,
+             Mistral5GraphBatchScratch, Mistral5GraphSnapshot),
 }
 
 impl GraphBackend {
@@ -503,19 +422,6 @@ impl GenericGraphSnapshot {
     }
 }
 
-#[derive(Clone)]
-enum GraphSnapshotInner {
-    Generic(Box<GenericGraphSnapshot>),
-    Gemma4(Box<Gemma4GraphSnapshot>),
-    Glimmer(Box<GlimmerGraphSnapshot>),
-    Glm53(Box<Glm53GraphSnapshot>),
-    Ds4(Box<Ds4GraphSnapshot>),
-    Qwen4Exp(Box<Qwen4ExpGraphSnapshot>),
-    Inkling2(Box<Inkling2GraphSnapshot>),
-    #[cfg(target_os = "linux")]
-    Mistral5(Box<Mistral5GraphSnapshot>),
-}
-
 /// Snapshot recording the position and any recurrent/sliding-window state
 /// owned by a [`GraphState`] across all Graph IR execution backends.
 #[derive(Clone)]
@@ -532,15 +438,15 @@ impl GraphSnapshot {
 
 impl SnapshotApi for GraphSnapshot {
     fn pos(&self) -> usize {
-        dispatch_snapshot!(&self.inner, |s| s.pos())
+        dispatch_inner!(GraphSnapshotInner, &self.inner, |s| s.pos())
     }
 
     fn bytes(&self) -> usize {
-        dispatch_snapshot!(&self.inner, |s| s.bytes())
+        dispatch_inner!(GraphSnapshotInner, &self.inner, |s| s.bytes())
     }
 
     fn layout(&self) -> Result<Vec<Segment>> {
-        dispatch_snapshot!(&self.inner, |s| s.layout())
+        dispatch_inner!(GraphSnapshotInner, &self.inner, |s| s.layout())
     }
 }
 
@@ -703,18 +609,6 @@ impl GenericGraphState {
     }
 }
 
-enum GraphStateInner {
-    Generic(Box<GenericGraphState>),
-    Gemma4(Box<Gemma4GraphState>),
-    Glimmer(Box<GlimmerGraphState>),
-    Glm53(Box<Glm53GraphState>),
-    Ds4(Box<Ds4GraphState>),
-    Qwen4Exp(Box<Qwen4ExpGraphState>),
-    Inkling2(Box<Inkling2GraphState>),
-    #[cfg(target_os = "linux")]
-    Mistral5(Box<Mistral5GraphState>),
-}
-
 /// Per-session KV caches, optional recurrent GDN states or sliding-window rings,
 /// and sequence position for [`GraphModel`].
 pub struct GraphState {
@@ -805,7 +699,7 @@ impl DecodeStateApi for GraphState {
     }
 
     fn advance(&mut self, n: usize) {
-        dispatch_state!(&mut self.inner, |s| s.advance(n));
+        dispatch_inner!(GraphStateInner, &mut self.inner, |s| s.advance(n));
     }
 
     fn advance_batch(&mut self) {
@@ -834,7 +728,7 @@ impl DecodeStateApi for GraphState {
     }
 
     fn reset(&mut self) -> Result<()> {
-        dispatch_state!(&mut self.inner, |s| s.reset())
+        dispatch_inner!(GraphStateInner, &mut self.inner, |s| s.reset())
     }
 
     fn capacity(&self) -> usize {
@@ -852,11 +746,13 @@ impl DecodeStateApi for GraphState {
     }
 
     fn ensure_capacity(&mut self, ctx: &MetalContext, tokens: usize) -> Result<()> {
-        dispatch_state!(&mut self.inner, |s| s.ensure_capacity(ctx, tokens))
+        dispatch_inner!(GraphStateInner, &mut self.inner, |s| {
+            s.ensure_capacity(ctx, tokens)
+        })
     }
 
     fn bytes(&self) -> usize {
-        dispatch_state!(&self.inner, |s| s.bytes())
+        dispatch_inner!(GraphStateInner, &self.inner, |s| s.bytes())
     }
 
     fn snapshot(&self, ctx: &MetalContext) -> Result<Self::Snapshot> {
@@ -905,9 +801,9 @@ impl DecodeStateApi for GraphState {
     }
 
     fn restore(&mut self, ctx: &MetalContext, snapshot: &Self::Snapshot) -> Result<()> {
-        dispatch_state_snapshot!(
+        dispatch_state_pair!(
             &mut self.inner,
-            &snapshot.inner,
+            GraphSnapshotInner => &snapshot.inner,
             |s, snap| s.restore(ctx, snap),
             mismatch: "graph_ir snapshot backend does not match state backend"
         )
@@ -919,11 +815,13 @@ impl DecodeStateApi for GraphState {
         written: usize,
         visitor: &mut PrefixVisitor<'_>,
     ) -> Result<()> {
-        dispatch_state!(&self.inner, |s| s.visit_prefix(tokens, written, visitor))
+        dispatch_inner!(GraphStateInner, &self.inner, |s| {
+            s.visit_prefix(tokens, written, visitor)
+        })
     }
 
     fn live_layout(&self) -> Result<Vec<Segment>> {
-        dispatch_state!(&self.inner, |s| s.live_layout())
+        dispatch_inner!(GraphStateInner, &self.inner, |s| s.live_layout())
     }
 
     fn copy_prefix_from(
@@ -934,7 +832,7 @@ impl DecodeStateApi for GraphState {
     ) -> Result<()> {
         dispatch_state_pair!(
             &mut self.inner,
-            &from.inner,
+            GraphStateInner => &from.inner,
             |dst, src| dst.copy_prefix_from(ctx, src, tokens),
             mismatch: "graph_ir copy_prefix_from backend mismatch"
         )
@@ -947,18 +845,6 @@ struct GenericGraphScratch {
     spec: RefCell<GraphSpecScratch>,
 }
 
-enum GraphScratchInner {
-    Generic(Box<GenericGraphScratch>),
-    Gemma4(Box<Gemma4GraphBatchScratch>),
-    Glimmer(Box<GlimmerGraphBatchScratch>),
-    Glm53(Box<Glm53GraphBatchScratch>),
-    Ds4(Box<Ds4GraphBatchScratch>),
-    Qwen4Exp(Box<Qwen4ExpGraphBatchScratch>),
-    Inkling2(Box<Inkling2GraphBatchScratch>),
-    #[cfg(target_os = "linux")]
-    Mistral5(Box<Mistral5GraphBatchScratch>),
-}
-
 /// Reusable per-engine buffers and sampler state for [`GraphModel`].
 pub struct GraphScratch {
     inner: GraphScratchInner,
@@ -967,11 +853,11 @@ pub struct GraphScratch {
 
 impl GraphScratch {
     fn core(&self) -> &UnifiedScratch {
-        dispatch_scratch!(&self.inner, |b| &b.core)
+        dispatch_inner!(GraphScratchInner, &self.inner, |b| &b.core)
     }
 
     fn core_mut(&mut self) -> &mut UnifiedScratch {
-        dispatch_scratch!(&mut self.inner, |b| &mut b.core)
+        dispatch_inner!(GraphScratchInner, &mut self.inner, |b| &mut b.core)
     }
 }
 
