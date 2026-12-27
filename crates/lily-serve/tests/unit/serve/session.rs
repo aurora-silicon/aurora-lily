@@ -934,6 +934,30 @@ mod store {
     }
 
     #[test]
+    fn trimming_disk_only_sessions_keeps_write_ahead_moving() {
+        let mut f = fixture("ahead-progress", 1_000_000, Some(600_000));
+        f.store.disk = Some(DiskStore::open(&f.root, "fake", 800, 0).unwrap());
+        // The first two sessions have already spilled. Replacing them
+        // makes room for both copies needed for the next admission.
+        for seed in 1..=5 {
+            serve(&mut f, &prompt(seed, 300));
+        }
+        assert_eq!(f.store.disk().unwrap().len(), 2);
+        for seed in [3, 4] {
+            assert!(f.store.write_ahead(&f.ctx));
+            let written = f.store.finish_write(false).expect("write in flight");
+            f.store.entries.push(written);
+            let Some(DiskCopy::Written(id)) = copy_of(&f, seed) else {
+                panic!("expected a resident copy for session {seed}")
+            };
+            assert!(f.store.disk().unwrap().contains(&id));
+        }
+        assert!(!f.store.write_ahead(&f.ctx));
+        let (next, _) = serve(&mut f, &prompt(6, 300));
+        assert_eq!((next.evictions.spilled, next.evictions.written_ahead), (0, 1));
+    }
+
+    #[test]
     fn a_copy_the_tier_deleted_is_written_again_or_spilled() {
         let mut f = fixture("vanished", 700_000, Some(300_000));
         serve(&mut f, &prompt(1, 300));
