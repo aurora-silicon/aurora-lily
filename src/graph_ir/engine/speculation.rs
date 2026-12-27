@@ -12,37 +12,54 @@ use super::{
     GraphStateInner,
 };
 
-impl Speculation for GraphModel {
+/// Loaded executors choose their proposal limits and opt in to optional
+/// replay protocols. Keep these queries lazy: some inspect the live drafter.
+pub(in crate::graph_ir) trait DraftPolicy {
+    fn max_copy_drafts(&self) -> usize;
+    fn supports_sampled_copy(&self) -> bool;
+
     #[cfg(target_os = "linux")]
     fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
-        match &mut self.backend {
-            GraphBackend::Generic(graph) => graph.dflash2_weights_mut(),
-            GraphBackend::Glimmer(exec) => exec.calibration_head(),
-            GraphBackend::Glm53(exec) => exec.calibration_head(),
-            GraphBackend::Qwen4Exp(exec) => exec.calibration_head(),
-            GraphBackend::Inkling2(exec) => exec.calibration_head(),
-            _ => None,
-        }
+        None
     }
 
-    fn default_mtp_drafts(&self, ctx: &MetalContext) -> usize {
-        match &self.backend {
-            GraphBackend::Glimmer(exec) => exec.default_mtp_drafts(ctx),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Qwen4Exp(exec) => exec.default_mtp_drafts(ctx),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.default_mtp_drafts(ctx),
-            _ => 2,
-        }
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        2
     }
 
     fn serial_draft_ramp(&self) -> bool {
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.serial_draft_ramp(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.serial_draft_ramp(),
-            _ => false,
-        }
+        false
+    }
+
+    fn can_trim_drafts(&self, _drafts: usize) -> bool {
+        false
+    }
+
+    fn verifies_plain_steps(&self) -> bool {
+        false
+    }
+
+    fn supports_speculation_turns(&self) -> bool {
+        false
+    }
+
+    fn has_neural_batch_drafter(&self) -> bool {
+        false
+    }
+}
+
+impl Speculation for GraphModel {
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        dispatch_backend!(&mut self.backend, |exec| exec.calibration_head())
+    }
+
+    fn default_mtp_drafts(&self, ctx: &MetalContext) -> usize {
+        dispatch_backend!(&self.backend, |exec| exec.default_mtp_drafts(ctx))
+    }
+
+    fn serial_draft_ramp(&self) -> bool {
+        dispatch_backend!(&self.backend, |exec| exec.serial_draft_ramp())
     }
 
     fn max_drafts(&self) -> usize {
@@ -50,50 +67,19 @@ impl Speculation for GraphModel {
     }
 
     fn max_copy_drafts(&self) -> usize {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.max_copy_drafts(),
-            GraphBackend::Gemma4(exec) => exec.max_copy_drafts(),
-            GraphBackend::Glimmer(exec) => exec.max_copy_drafts(),
-            GraphBackend::Glm53(exec) => exec.max_copy_drafts(),
-            GraphBackend::Ds4(exec) => exec.max_copy_drafts(),
-            GraphBackend::Qwen4Exp(exec) => exec.max_copy_drafts(),
-            GraphBackend::Inkling2(exec) => exec.max_drafts(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.max_copy_drafts(),
-        }
+        dispatch_backend!(&self.backend, |exec| exec.max_copy_drafts())
     }
 
     fn can_trim_drafts(&self, drafts: usize) -> bool {
-        match &self.backend {
-            GraphBackend::Gemma4(exec) => exec.can_trim_drafts(drafts),
-            GraphBackend::Ds4(exec) => exec.can_trim_drafts(drafts),
-            GraphBackend::Qwen4Exp(exec) => exec.can_trim_drafts(drafts),
-            _ => false,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.can_trim_drafts(drafts))
     }
 
     fn supports_sampled_copy(&self) -> bool {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.supports_sampled_copy(),
-            GraphBackend::Gemma4(exec) => exec.supports_sampled_copy(),
-            GraphBackend::Glimmer(exec) => exec.supports_sampled_copy(),
-            GraphBackend::Glm53(exec) => exec.supports_sampled_copy(),
-            GraphBackend::Ds4(exec) => exec.supports_sampled_copy(),
-            GraphBackend::Qwen4Exp(exec) => exec.supports_sampled_copy(),
-            GraphBackend::Inkling2(_) => false,
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.supports_sampled_copy(),
-        }
+        dispatch_backend!(&self.backend, |exec| exec.supports_sampled_copy())
     }
 
     fn verifies_plain_steps(&self) -> bool {
-        match &self.backend {
-            GraphBackend::Glimmer(exec) => exec.verifies_plain_steps(),
-            GraphBackend::Inkling2(exec) => exec.verifies_plain_steps(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.verifies_plain_steps(),
-            _ => false,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.verifies_plain_steps())
     }
 
     fn self_gating_drafts(&self, state: &GraphState, drafts: usize) -> bool {

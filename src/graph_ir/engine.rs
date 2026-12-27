@@ -49,6 +49,14 @@ use crate::graph_ir::spec::ModelGraphSpec;
 use crate::metal::{EncodedPass, MetalContext};
 
 pub(super) use self::memory::ExecutorMemory;
+pub(super) use self::speculation::DraftPolicy;
+
+/// Exact executors determine these together after loading. Generic graphs
+/// instead probe each row width against their actual operators.
+pub(super) struct DecodeLimits {
+    pub max_seq: usize,
+    pub gpu_decode: bool,
+}
 pub(super) use self::session::GenericGraphScratch;
 use self::session::{GenericGraphSnapshot, GenericGraphState};
 

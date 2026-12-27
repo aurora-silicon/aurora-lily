@@ -1369,7 +1369,7 @@ fn graph_model_routes_direct_backends_and_preserves_pre_branch_spec_json() {
 fn graph_model_serves_synthetic_mlx_checkpoint() {
     use crate::engine::{
         Capabilities, DecodeStateApi, Draw, LanguageModel, LoadOptions, MemoryPolicy,
-        Prefill, Scheduling, ScratchApi, SnapshotApi,
+        Prefill, Scheduling, ScratchApi, SnapshotApi, Speculation,
     };
     use crate::kernels::sample::SamplingParams;
 
@@ -1421,6 +1421,12 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
     assert_eq!(caps.gpu_rows, crate::graph_ir::runner::MAX_BATCH_ROWS);
     assert!(!model.uses_adaptive_decode());
     assert!(model.supports_rows_parking());
+    assert!(!model.supports_speculation_turns());
+    assert!(!model.has_neural_batch_drafter());
+    assert!(!model.verifies_plain_steps());
+    assert!(!model.can_trim_drafts(1));
+    assert!(model.supports_sampled_copy());
+    assert_eq!(model.default_mtp_drafts(&ctx), 2);
 
     let mut state = model.new_state(&ctx, 16).expect("new_state");
     assert_eq!(

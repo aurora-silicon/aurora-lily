@@ -3,6 +3,42 @@
 
 use super::state::{PrefillScratch, SpecPending};
 use super::*;
+use crate::graph_ir::engine::DraftPolicy;
+
+impl crate::graph_ir::engine::DraftPolicy for Qwen4ExpGraphExec {
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut DFlash2Weights> {
+        if !self.draft_gated_for(2, true) {
+            return None;
+        }
+        self.dflash2.as_deref_mut()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        self.default_drafts
+    }
+
+    fn serial_draft_ramp(&self) -> bool {
+        self.mtp_wide_row_invariant && self.cfg.gguf_down_cols.is_none()
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        if self.has_drafter() { self.copy_verify_max } else { 0 }
+    }
+
+    fn can_trim_drafts(&self, drafts: usize) -> bool {
+        self.mtp_wide_row_invariant && drafts < GEMV_MAX_ROWS_WIDE
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.has_drafter()
+    }
+
+    fn has_neural_batch_drafter(&self) -> bool {
+        self.has_dflash2()
+    }
+}
 
 impl Qwen4ExpGraphExec {
     // --- MTP draft head ----------------------------------------------------
@@ -431,19 +467,6 @@ impl Qwen4ExpGraphExec {
         s.ensure_spec_rows(ctx, self, state, m)
     }
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn calibration_head(&mut self) -> Option<&mut DFlash2Weights> {
-        if !self.draft_gated_for(2, true) {
-            return None;
-        }
-        self.dflash2.as_deref_mut()
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
-        self.default_drafts
-    }
-
     #[allow(dead_code)]
     pub(crate) fn set_draft_policy(&mut self, narrow: bool, gate: bool) {
         self.draft_narrow = narrow;
@@ -458,24 +481,8 @@ impl Qwen4ExpGraphExec {
         if self.has_drafter() { self.verify_max_drafts } else { 0 }
     }
 
-    pub(crate) fn serial_draft_ramp(&self) -> bool {
-        self.mtp_wide_row_invariant && self.cfg.gguf_down_cols.is_none()
-    }
-
-    pub(crate) fn max_copy_drafts(&self) -> usize {
-        if self.has_drafter() { self.copy_verify_max } else { 0 }
-    }
-
     pub(super) fn max_verify_drafts(&self) -> usize {
         self.verify_max_drafts().max(self.max_copy_drafts())
-    }
-
-    pub(crate) fn can_trim_drafts(&self, drafts: usize) -> bool {
-        self.mtp_wide_row_invariant && drafts < GEMV_MAX_ROWS_WIDE
-    }
-
-    pub(crate) fn supports_sampled_copy(&self) -> bool {
-        self.has_drafter()
     }
 
     pub(crate) fn set_copy_draft_dists(

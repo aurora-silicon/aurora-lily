@@ -1123,6 +1123,22 @@ pub(crate) struct Inkling2GraphExec {
     kv_format: KvFormat,
 }
 
+impl Inkling2GraphExec {
+    pub(in crate::graph_ir) fn decode_limits(
+        &self,
+    ) -> crate::graph_ir::engine::DecodeLimits {
+        crate::graph_ir::engine::DecodeLimits {
+            max_seq: self.context_cap(),
+            gpu_decode: true,
+        }
+    }
+
+    // No separate per-block limit. The scheduler still checks row capacity.
+    pub(crate) fn max_verify_block_drafts(&self) -> usize {
+        usize::MAX
+    }
+}
+
 impl ExecutorMemory for Inkling2GraphExec {
     /// Global-layer K+V bytes per token (in [`Self::kv_format`]) across all
     /// global visit slots plus DSpark's F16 KV when loaded.

@@ -869,6 +869,17 @@ pub(crate) struct Qwen4ExpGraphExec {
     tree_overhead: f32,
 }
 
+impl Qwen4ExpGraphExec {
+    pub(in crate::graph_ir) fn decode_limits(
+        &self,
+    ) -> crate::graph_ir::engine::DecodeLimits {
+        crate::graph_ir::engine::DecodeLimits {
+            max_seq: self.context_cap(),
+            gpu_decode: !self.uses_adaptive_decode(),
+        }
+    }
+}
+
 impl ExecutorMemory for Qwen4ExpGraphExec {
     fn bytes_per_token(&self) -> usize {
         let cfg = &self.cfg;

@@ -1,6 +1,7 @@
 //! Per-session state, snapshots, scratch buffers, and disk persistence for
 //! [`GraphModel`].
 
+use super::DraftPolicy;
 use std::cell::RefCell;
 use std::io::Read;
 use std::rc::Rc;

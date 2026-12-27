@@ -1088,6 +1088,17 @@ pub(crate) struct Ds4GraphExec {
     max_seq: usize,
 }
 
+impl Ds4GraphExec {
+    pub(in crate::graph_ir) fn decode_limits(
+        &self,
+    ) -> crate::graph_ir::engine::DecodeLimits {
+        crate::graph_ir::engine::DecodeLimits {
+            max_seq: self.max_seq(),
+            gpu_decode: true,
+        }
+    }
+}
+
 impl ExecutorMemory for Ds4GraphExec {
     /// Compressed F16 KV and indexer cache bytes added per token.
     fn bytes_per_token(&self) -> usize {
@@ -1139,6 +1150,26 @@ impl ExecutorMemory for Ds4GraphExec {
     /// `options.memory_limit`.
     fn acquire_reserve(&self) -> Option<u64> {
         self.fit.map(|f| f.reserve)
+    }
+}
+
+impl crate::graph_ir::engine::DraftPolicy for Ds4GraphExec {
+    /// Maximum draft tokens a single [`Self::verify`] call accepts for
+    /// `ContextCopy` bursts (15 on full-resident `>= 48 GiB`, 7 on narrow-RAM
+    /// configs, 0 when DSpark is not loaded).
+    fn max_copy_drafts(&self) -> usize {
+        if self.dspark.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
+    }
+
+    /// Whether a greedy neural draft chain can be trimmed (false for DSpark,
+    /// matching `Ds4Model`).
+    fn can_trim_drafts(&self, _drafts: usize) -> bool {
+        false
+    }
+
+    /// Whether [`Self::set_copy_draft_dists`] supports sampled `ContextCopy`.
+    fn supports_sampled_copy(&self) -> bool {
+        self.dspark.is_some()
     }
 }
 
@@ -1896,27 +1927,6 @@ impl Ds4GraphExec {
     #[allow(dead_code)]
     pub(crate) fn max_drafts(&self) -> usize {
         self.dspark.as_ref().map_or(0, |ds| ds.block)
-    }
-
-    /// Maximum draft tokens a single [`Self::verify`] call accepts for
-    /// `ContextCopy` bursts (15 on full-resident `>= 48 GiB`, 7 on narrow-RAM
-    /// configs, 0 when DSpark is not loaded).
-    #[allow(dead_code)]
-    pub(crate) fn max_copy_drafts(&self) -> usize {
-        if self.dspark.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
-    }
-
-    /// Whether a greedy neural draft chain can be trimmed (false for DSpark,
-    /// matching `Ds4Model`).
-    #[allow(dead_code)]
-    pub(crate) fn can_trim_drafts(&self, _drafts: usize) -> bool {
-        false
-    }
-
-    /// Whether [`Self::set_copy_draft_dists`] supports sampled `ContextCopy`.
-    #[allow(dead_code)]
-    pub(crate) fn supports_sampled_copy(&self) -> bool {
-        self.dspark.is_some()
     }
 
     /// Writes point-mass (`q(d) = 1.0`) draft distributions for `drafts` into

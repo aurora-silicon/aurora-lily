@@ -1086,6 +1086,17 @@ fn parse_layer_spec(
     })
 }
 
+impl GlimmerGraphExec {
+    pub(in crate::graph_ir) fn decode_limits(
+        &self,
+    ) -> crate::graph_ir::engine::DecodeLimits {
+        crate::graph_ir::engine::DecodeLimits {
+            max_seq: self.max_seq(),
+            gpu_decode: self.is_canonical(),
+        }
+    }
+}
+
 impl ExecutorMemory for GlimmerGraphExec {
     fn bytes_per_token(&self) -> usize {
         self.num_global * 4 * self.kv_dim
@@ -1121,6 +1132,33 @@ impl ExecutorMemory for GlimmerGraphExec {
 
     fn acquire_reserve(&self) -> Option<u64> {
         self.reserve
+    }
+}
+
+impl crate::graph_ir::engine::DraftPolicy for GlimmerGraphExec {
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut DFlash2Weights> {
+        self.draft.as_mut()
+    }
+
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        if self.draft_gate { 5 } else { 2 }
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        if self.canonical { VERIFY - 1 } else { 0 }
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        self.canonical
+    }
+
+    fn verifies_plain_steps(&self) -> bool {
+        self.canonical
+    }
+
+    fn supports_speculation_turns(&self) -> bool {
+        self.draft.is_some() && self.max_batch_rows() > 0
     }
 }
 
@@ -1695,10 +1733,6 @@ impl GlimmerGraphExec {
         } else {
             VERIFY.min(DEFAULT_MAX_BATCH)
         }
-    }
-
-    pub(crate) fn supports_speculation_turns(&self) -> bool {
-        self.draft.is_some() && self.max_batch_rows() > 0
     }
 
     pub(crate) fn max_verify_batch_rows(
@@ -3032,15 +3066,6 @@ impl GlimmerGraphExec {
 
     // --- Speculation (DFlash2 + SpecInfer tree + ContextCopy) --------------
 
-    #[cfg(target_os = "linux")]
-    pub(crate) fn calibration_head(&mut self) -> Option<&mut DFlash2Weights> {
-        self.draft.as_mut()
-    }
-
-    pub(crate) fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
-        if self.draft_gate { 5 } else { 2 }
-    }
-
     pub(crate) fn self_gating_drafts(
         &self,
         _state: &GlimmerGraphState,
@@ -3051,18 +3076,6 @@ impl GlimmerGraphExec {
 
     pub(crate) fn max_drafts(&self) -> usize {
         self.draft.as_ref().map_or(0, |d| d.config.max_drafts())
-    }
-
-    pub(crate) fn max_copy_drafts(&self) -> usize {
-        if self.canonical { VERIFY - 1 } else { 0 }
-    }
-
-    pub(crate) fn supports_sampled_copy(&self) -> bool {
-        self.canonical
-    }
-
-    pub(crate) fn verifies_plain_steps(&self) -> bool {
-        self.canonical
     }
 
     pub(crate) fn reset_draft_rng(&self, state: &mut GlimmerGraphState) {

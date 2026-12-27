@@ -80,28 +80,34 @@ fn proposal_gate(
         .then(|| overridden.or(tuned).unwrap_or(crate::dflash2::VerifyCost::INKLING))
 }
 
-impl Inkling2GraphExec {
-    // --- Speculation (matching Inkling2Model's `crate::engine::Speculation`) ---
-
+impl crate::graph_ir::engine::DraftPolicy for Inkling2GraphExec {
     /// Calibration target for confidence-gated DFlash2 heads.
     #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
-    pub(crate) fn calibration_head(
-        &mut self,
-    ) -> Option<&mut crate::dflash2::DFlash2Weights> {
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
         self.dflash2.as_deref_mut()
     }
+
+    /// Whether a zero-draft verify keeps DSpark's context whole across plain steps.
+    fn verifies_plain_steps(&self) -> bool {
+        self.dspark.is_some() && self.dflash2.is_none()
+    }
+
+    fn max_copy_drafts(&self) -> usize {
+        self.max_drafts()
+    }
+
+    fn supports_sampled_copy(&self) -> bool {
+        false
+    }
+}
+
+impl Inkling2GraphExec {
+    // --- Speculation (matching Inkling2Model's `crate::engine::Speculation`) ---
 
     /// Maximum draft tokens per speculative step (`0` when no drafter is loaded).
     #[allow(dead_code)]
     pub(crate) fn max_drafts(&self) -> usize {
         if self.dspark.is_some() || self.dflash2.is_some() { self.drafts } else { 0 }
-    }
-
-    /// Whether a zero-draft verify keeps DSpark's context whole across plain steps.
-    #[allow(dead_code)]
-    pub(crate) fn verifies_plain_steps(&self) -> bool {
-        self.dspark.is_some() && self.dflash2.is_none()
     }
 
     /// Resets per-generation draft RNG and hybrid drafter tracking state.

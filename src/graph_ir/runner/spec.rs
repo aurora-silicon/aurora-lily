@@ -3,17 +3,28 @@
 
 use super::*;
 
-impl LoadedGraph {
-    pub(crate) fn max_drafts(&self) -> usize {
-        if self.has_drafter() { self.draft_depth } else { 0 }
-    }
-
-    pub(crate) fn max_copy_drafts(&self) -> usize {
+impl crate::graph_ir::engine::DraftPolicy for LoadedGraph {
+    fn max_copy_drafts(&self) -> usize {
         self.verify_max_drafts
     }
 
-    pub(crate) fn supports_sampled_copy(&self) -> bool {
+    fn supports_sampled_copy(&self) -> bool {
         true
+    }
+
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {
+        self.dflash2_weights_mut()
+    }
+
+    fn supports_speculation_turns(&self) -> bool {
+        self.has_drafter()
+    }
+}
+
+impl LoadedGraph {
+    pub(crate) fn max_drafts(&self) -> usize {
+        if self.has_drafter() { self.draft_depth } else { 0 }
     }
 
     pub(crate) fn self_gating_drafts(

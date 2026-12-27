@@ -459,25 +459,27 @@ impl Gemma4GraphDraft {
     }
 }
 
-impl Gemma4GraphExec {
-    /// Maximum neural drafts per speculative step (`0` when no draft is loaded).
-    pub(crate) fn max_drafts(&self) -> usize {
-        if self.draft.is_some() { self.drafts } else { 0 }
-    }
-
+impl crate::graph_ir::engine::DraftPolicy for Gemma4GraphExec {
     /// Maximum verbatim `ContextCopy` drafts accepted in one `verify` pass.
-    pub(crate) fn max_copy_drafts(&self) -> usize {
+    fn max_copy_drafts(&self) -> usize {
         if self.draft.is_some() { self.verify_max_rows.saturating_sub(1) } else { 0 }
     }
 
     /// Whether a greedy neural chain can be trimmed mid-step (matches `Gemma4Model`).
-    pub(crate) fn can_trim_drafts(&self, _drafts: usize) -> bool {
+    fn can_trim_drafts(&self, _drafts: usize) -> bool {
         false
     }
 
     /// Whether [`Self::set_copy_draft_dists`] supports exact sampled `ContextCopy`.
-    pub(crate) fn supports_sampled_copy(&self) -> bool {
+    fn supports_sampled_copy(&self) -> bool {
         self.draft.is_some()
+    }
+}
+
+impl Gemma4GraphExec {
+    /// Maximum neural drafts per speculative step (`0` when no draft is loaded).
+    pub(crate) fn max_drafts(&self) -> usize {
+        if self.draft.is_some() { self.drafts } else { 0 }
     }
 
     /// Writes point-mass (`q(d) = 1.0`) distributions for external `ContextCopy`

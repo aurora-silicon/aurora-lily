@@ -4131,12 +4131,6 @@ impl Qwen4ExpGraphExec {
 
     // --- continuous batching (rows::DeviceGraph) ---------------------------
 
-    /// Whether continuous batching supports parked successor steps (including
-    /// models with PLE, via `bs.sync` right before the first n-gram gather).
-    pub(crate) fn supports_rows_parking(&self) -> bool {
-        self.max_batch_rows() > 0
-    }
-
     /// Encodes a continuous batch over [`rows::Layout`] into an open
     /// [`ComputePass`], writing vocab-sized F32 logits for all `layout.len()`
     /// rows into `batch_scratch.buffers().logits`. Callers with a PLE layer

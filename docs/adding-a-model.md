@@ -22,7 +22,7 @@ through the [adapter](../src/graph_ir/engine.rs).
 2. Connect checkpoint construction in [loading.rs](../src/graph_ir/engine/loading.rs).
    Check both a direct checkpoint and a directory with an explicit graph.
    Keep the loaded context cap, maximum prefill chunk and eligibility for
-   pipelined decode tied to the executor. Glimmer requires its canonical
+   pipelined decode tied to the executor through `decode_limits()`. Glimmer requires its canonical
    layout for pipelining. Qwen4 and Mistral can require host work per step.
 3. Account for persistent and transient buffers separately. Glimmer's
    `session_cost` charges global KV by capacity, local KV by allocated ring
@@ -40,6 +40,13 @@ through the [adapter](../src/graph_ir/engine.rs).
    opt into single-session admission if loading used that reservation.
    Override the default 256-token floor for fixed costs such as Gemma's
    sliding rings or Mistral's two recurrent copies and 4K KV.
+   Implement [`DraftPolicy`](../src/graph_ir/engine/speculation.rs) even
+   without a neural drafter. Declare copy capacity and sampled-copy support
+   explicitly. Opt into trimming, calibration, serial ramp and zero-draft
+   verification only when the executor implements that protocol. Supply
+   `max_verify_block_drafts()` separately from total packed row capacity.
+   Gemma also checks the end position against its sliding ring.
+
 4. Trace one real request through [prefill](../src/graph_ir/engine/prefill.rs),
    [decode](../src/graph_ir/engine/decode.rs) and
    [speculation](../src/graph_ir/engine/speculation.rs). Check where inputs

@@ -164,23 +164,11 @@ impl GraphModel {
     }
 
     fn from_exact(backend: GraphBackend, spec: ModelGraphSpec) -> Self {
-        let (max_seq, gpu_decode) = match &backend {
-            GraphBackend::Generic(_) => {
-                unreachable!("from_exact called with generic backend")
-            }
-            GraphBackend::Gemma4(exec) => (exec.context_cap(), true),
-            GraphBackend::Glimmer(exec) => (exec.max_seq(), exec.is_canonical()),
-            GraphBackend::Glm53(exec) => (exec.context_cap(), true),
-            GraphBackend::Ds4(exec) => (exec.max_seq(), true),
-            GraphBackend::Qwen4Exp(exec) => {
-                (exec.context_cap(), !exec.uses_adaptive_decode())
-            }
-            GraphBackend::Inkling2(exec) => (exec.context_cap(), true),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => {
-                (exec.max_seq(), !exec.uses_adaptive_decode())
-            }
-        };
+        let super::DecodeLimits { max_seq, gpu_decode } = dispatch_backend!(
+            &backend,
+            generic: |_graph| unreachable!("from_exact called with generic backend"),
+            other: |exec| exec.decode_limits()
+        );
         let prefill_chunk = backend.max_prefill_chunk();
         let gpu_batch = dispatch_backend!(&backend, |exec| exec.max_batch_rows()) > 0;
         Self {

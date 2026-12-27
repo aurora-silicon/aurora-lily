@@ -429,6 +429,17 @@ pub(crate) struct Gemma4GraphExec {
     ane: Option<Gemma4AnePrefill>,
 }
 
+impl Gemma4GraphExec {
+    pub(in crate::graph_ir) fn decode_limits(
+        &self,
+    ) -> crate::graph_ir::engine::DecodeLimits {
+        crate::graph_ir::engine::DecodeLimits {
+            max_seq: self.context_cap(),
+            gpu_decode: true,
+        }
+    }
+}
+
 impl ExecutorMemory for Gemma4GraphExec {
     /// Global-layer F16 K+V bytes per token (sliding-window rings are fixed size),
     /// matching [`LayerStatePlan::bytes_per_token`] for [`Self::state_plans`].

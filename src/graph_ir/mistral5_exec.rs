@@ -2848,6 +2848,48 @@ pub(crate) struct Mistral5GraphExec {
     format: String,
 }
 
+impl Mistral5GraphExec {
+    pub(in crate::graph_ir) fn decode_limits(
+        &self,
+    ) -> crate::graph_ir::engine::DecodeLimits {
+        crate::graph_ir::engine::DecodeLimits {
+            max_seq: self.max_seq(),
+            gpu_decode: !self.uses_adaptive_decode(),
+        }
+    }
+}
+
+impl crate::graph_ir::engine::DraftPolicy for Mistral5GraphExec {
+    /// Default MTP draft depth (`max_drafts` under adaptive gating, else `min(2)`).
+    fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
+        if spec_control::adaptive_depth_env() {
+            self.max_drafts()
+        } else {
+            self.max_drafts().min(2)
+        }
+    }
+
+    /// Whether draft depth ramps serially from the initial draft chain.
+    fn serial_draft_ramp(&self) -> bool {
+        true
+    }
+
+    /// Maximum ContextCopy draft count sized to available scratch budget.
+    fn max_copy_drafts(&self) -> usize {
+        self.copy_limit
+    }
+
+    /// Whether sampled ContextCopy verification is supported.
+    fn supports_sampled_copy(&self) -> bool {
+        self.w.mtp.is_some()
+    }
+
+    /// Whether zero-draft verify steps preserve MTP catch-up context.
+    fn verifies_plain_steps(&self) -> bool {
+        true
+    }
+}
+
 impl ExecutorMemory for Mistral5GraphExec {
     /// Sparse F32 K/V/indexer-K bytes per token across the 8 sparse layers
     /// (plus the MTP draft layer when loaded).
@@ -3360,32 +3402,10 @@ impl Mistral5GraphExec {
         Ok(())
     }
 
-    /// Default MTP draft depth (`max_drafts` under adaptive gating, else `min(2)`).
-    #[allow(dead_code)]
-    pub(crate) fn default_mtp_drafts(&self, _ctx: &MetalContext) -> usize {
-        if spec_control::adaptive_depth_env() {
-            self.max_drafts()
-        } else {
-            self.max_drafts().min(2)
-        }
-    }
-
     /// Maximum neural MTP draft depth.
     #[allow(dead_code)]
     pub(crate) fn max_drafts(&self) -> usize {
         if self.w.mtp.is_some() { MAX_DRAFTS } else { 0 }
-    }
-
-    /// Maximum ContextCopy draft count sized to available scratch budget.
-    #[allow(dead_code)]
-    pub(crate) fn max_copy_drafts(&self) -> usize {
-        self.copy_limit
-    }
-
-    /// Whether sampled ContextCopy verification is supported.
-    #[allow(dead_code)]
-    pub(crate) fn supports_sampled_copy(&self) -> bool {
-        self.w.mtp.is_some()
     }
 
     /// Populates point-mass (`q(d) = 1.0`) draft distributions for ContextCopy.
@@ -3409,18 +3429,6 @@ impl Mistral5GraphExec {
         drafts: usize,
     ) -> bool {
         self.adaptive_gate && self.draft_gate && drafts > 1
-    }
-
-    /// Whether draft depth ramps serially from the initial draft chain.
-    #[allow(dead_code)]
-    pub(crate) fn serial_draft_ramp(&self) -> bool {
-        true
-    }
-
-    /// Whether zero-draft verify steps preserve MTP catch-up context.
-    #[allow(dead_code)]
-    pub(crate) fn verifies_plain_steps(&self) -> bool {
-        true
     }
 
     /// Generates the initial speculative draft chain following `first`.

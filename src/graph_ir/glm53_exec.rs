@@ -694,6 +694,22 @@ pub(crate) struct Glm53GraphExec {
     context_cap: usize,
 }
 
+impl Glm53GraphExec {
+    pub(in crate::graph_ir) fn decode_limits(
+        &self,
+    ) -> crate::graph_ir::engine::DecodeLimits {
+        crate::graph_ir::engine::DecodeLimits {
+            max_seq: self.context_cap(),
+            gpu_decode: true,
+        }
+    }
+
+    // No separate per-block limit. The scheduler still checks row capacity.
+    pub(crate) fn max_verify_block_drafts(&self) -> usize {
+        usize::MAX
+    }
+}
+
 impl ExecutorMemory for Glm53GraphExec {
     /// F16 latent rows plus the trunk's F16 pooled keys per four tokens.
     fn bytes_per_token(&self) -> usize {
@@ -742,6 +758,27 @@ impl ExecutorMemory for Glm53GraphExec {
     /// `options.memory_limit`.
     fn acquire_reserve(&self) -> Option<u64> {
         self.fit.map(|f| f.reserve)
+    }
+}
+
+impl crate::graph_ir::engine::DraftPolicy for Glm53GraphExec {
+    /// Returns a mutable handle to the loaded DFlash2 head for verify-curve
+    /// calibration.
+    #[cfg(target_os = "linux")]
+    fn calibration_head(&mut self) -> Option<&mut DFlash2Weights> {
+        self.dflash2.as_deref_mut()
+    }
+
+    /// Maximum verbatim `ContextCopy` drafts a single [`Self::verify`] pass
+    /// accepts (up to [`MAX_DRAFTS`] whenever speculation is enabled).
+    fn max_copy_drafts(&self) -> usize {
+        if self.mtp || self.dflash2.is_some() { MAX_DRAFTS } else { 0 }
+    }
+
+    /// Whether [`Self::set_copy_draft_dists`] can stage point-mass
+    /// distributions for sampled `ContextCopy` drafts.
+    fn supports_sampled_copy(&self) -> bool {
+        self.mtp || self.dflash2.is_some()
     }
 }
 
@@ -1835,33 +1872,11 @@ impl Glm53GraphExec {
     // Speculation (MTP blk.45 + DFlash2 + HybridDrafter + ContextCopy)
     // -----------------------------------------------------------------------
 
-    /// Returns a mutable handle to the loaded DFlash2 head for verify-curve
-    /// calibration.
-    #[cfg(target_os = "linux")]
-    #[allow(dead_code)]
-    pub(crate) fn calibration_head(&mut self) -> Option<&mut DFlash2Weights> {
-        self.dflash2.as_deref_mut()
-    }
-
     /// Maximum neural drafts per step (up to [`MAX_DRAFTS`]), or `0` when
     /// speculation is disabled.
     #[allow(dead_code)]
     pub(crate) fn max_drafts(&self) -> usize {
         if self.mtp || self.dflash2.is_some() { self.draft_depth } else { 0 }
-    }
-
-    /// Maximum verbatim `ContextCopy` drafts a single [`Self::verify`] pass
-    /// accepts (up to [`MAX_DRAFTS`] whenever speculation is enabled).
-    #[allow(dead_code)]
-    pub(crate) fn max_copy_drafts(&self) -> usize {
-        if self.mtp || self.dflash2.is_some() { MAX_DRAFTS } else { 0 }
-    }
-
-    /// Whether [`Self::set_copy_draft_dists`] can stage point-mass
-    /// distributions for sampled `ContextCopy` drafts.
-    #[allow(dead_code)]
-    pub(crate) fn supports_sampled_copy(&self) -> bool {
-        self.mtp || self.dflash2.is_some()
     }
 
     /// Whether this step adapts verify depth from DFlash2 selector confidence.

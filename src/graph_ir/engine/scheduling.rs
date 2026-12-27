@@ -8,7 +8,7 @@ use crate::engine::{
     RowsInFlight, RowsStepTiming, Scheduling, VerifyBlock, rows,
 };
 use crate::graph_ir::deepseek4_exec::Ds4GraphState;
-use crate::graph_ir::engine::ExecutorMemory;
+use crate::graph_ir::engine::{DraftPolicy, ExecutorMemory};
 use crate::graph_ir::gemma4_exec::Gemma4GraphState;
 use crate::graph_ir::glimmer_exec::GlimmerGraphState;
 #[cfg(target_os = "linux")]
@@ -400,11 +400,7 @@ impl Scheduling for GraphModel {
     }
 
     fn supports_speculation_turns(&self) -> bool {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.has_drafter(),
-            GraphBackend::Glimmer(exec) => exec.supports_speculation_turns(),
-            _ => false,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.supports_speculation_turns())
     }
 
     fn max_verify_batch_rows(&self, sc: &GraphScratch) -> usize {
@@ -416,16 +412,7 @@ impl Scheduling for GraphModel {
     }
 
     fn max_verify_block_drafts(&self) -> usize {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.max_verify_block_drafts(),
-            GraphBackend::Gemma4(exec) => exec.max_verify_block_drafts(),
-            GraphBackend::Glimmer(exec) => exec.max_verify_block_drafts(),
-            GraphBackend::Ds4(exec) => exec.max_verify_block_drafts(),
-            GraphBackend::Qwen4Exp(exec) => exec.max_verify_block_drafts(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.max_verify_block_drafts(),
-            _ => usize::MAX,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.max_verify_block_drafts())
     }
 
     fn verify_batch(
@@ -840,7 +827,7 @@ impl Scheduling for GraphModel {
     }
 
     fn has_neural_batch_drafter(&self) -> bool {
-        matches!(&self.backend, GraphBackend::Qwen4Exp(exec) if exec.has_dflash2())
+        dispatch_backend!(&self.backend, |exec| exec.has_neural_batch_drafter())
     }
 
     fn draft_initial_batch(
@@ -864,13 +851,9 @@ impl Scheduling for GraphModel {
     }
 
     fn supports_rows_parking(&self) -> bool {
-        if self.max_batch_rows() == 0 {
-            return false;
-        }
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.supports_rows_parking(),
-            _ => true,
-        }
+        // Qwen4 with PLE synchronizes before its first n-gram gather.
+        // All current row encoders support parking at their advertised width.
+        self.max_batch_rows() > 0
     }
 
     fn commit_rows<'a>(
