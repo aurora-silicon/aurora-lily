@@ -242,6 +242,17 @@ fn cmat_hc_inject_kernel_name(bits: usize, sk: usize) -> &'static str {
     }
 }
 
+/// The Q8 verify tile stores eight rows of partial sums and loads every
+/// column without clamping. Keep the same Split-K tree as the full tile.
+#[cfg(target_os = "linux")]
+fn cmat_verify_tile(bits: usize, gs: usize, sk: usize, m: usize, n: usize) -> bool {
+    bits == 8
+        && matches!(gs, 64 | 128)
+        && sk == 8
+        && (1..=8).contains(&m)
+        && n.is_multiple_of(16)
+}
+
 #[cfg(target_os = "linux")]
 fn dispatch_cmat_sk(
     ctx: &MetalContext,
@@ -262,7 +273,17 @@ fn dispatch_cmat_sk(
     ensure!(matches!(sk, 4 | 8), "skinny cmat sk must be 4 or 8 (got {sk})");
     crate::kernels::ensure_disjoint_quant(w, c, "skinny cmat weight/output")?;
     crate::kernels::ensure_disjoint(a, c, "skinny cmat input/output")?;
-    let name = cmat_kernel_name(w.bits, c.dtype(), sk);
+    let name = if cmat_verify_tile(w.bits, w.group_size, sk, m, n) {
+        match (w.group_size, c.dtype()) {
+            (64, DType::BF16) => "gemm_skinny_q8_bf16_cmat_sk8_g64",
+            (64, DType::F32) => "gemm_skinny_q8_f32_cmat_sk8_g64",
+            (128, DType::BF16) => "gemm_skinny_q8_bf16_cmat_sk8_g128",
+            (128, DType::F32) => "gemm_skinny_q8_f32_cmat_sk8_g128",
+            _ => unreachable!("unsupported Q8 verify tile"),
+        }
+    } else {
+        cmat_kernel_name(w.bits, c.dtype(), sk)
+    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -1363,7 +1384,15 @@ fn dispatch_cmat_hc_inject_sk(
     crate::kernels::ensure_disjoint(inj, hyper, "skinny cmat hc_inject inj/hyper")?;
 
     let inv_g = 1.0f32 / g as f32;
-    let name = cmat_hc_inject_kernel_name(w.bits, sk);
+    let name = if cmat_verify_tile(w.bits, w.group_size, sk, m, n) {
+        if w.group_size == 64 {
+            "gemm_skinny_q8_hc_inject_cmat_sk8_g64"
+        } else {
+            "gemm_skinny_q8_hc_inject_cmat_sk8_g128"
+        }
+    } else {
+        cmat_hc_inject_kernel_name(w.bits, sk)
+    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

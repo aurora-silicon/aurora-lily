@@ -2796,6 +2796,21 @@ fn gemm_skinny_cmat_matches_reference() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_cmat_verify_tile_route() {
+    for m in [1, 5, 8] {
+        assert!(cmat_verify_tile(8, 64, 8, m, 16));
+    }
+    assert!(!cmat_verify_tile(8, 64, 8, 9, 16));
+    assert!(!cmat_verify_tile(8, 64, 8, 8, 15));
+    assert!(!cmat_verify_tile(8, 64, 8, 8, 17));
+    assert!(!cmat_verify_tile(8, 64, 4, 8, 16));
+    assert!(!cmat_verify_tile(8, 32, 8, 8, 16));
+    assert!(cmat_verify_tile(8, 128, 8, 8, 16));
+    assert!(!cmat_verify_tile(4, 64, 8, 8, 16));
+}
+
 /// Strict raw-byte invariance across `m = 1, 2, 4, 5, 8, 9, 12, 16` for both
 /// `sk4` and `sk8`, Q8 and Q4, BF16 and F32 outputs, and `GS = 16, 32, 64, 128`.
 #[cfg(target_os = "linux")]
@@ -2814,6 +2829,9 @@ fn gemm_skinny_cmat_m_invariance_bits() {
             (16usize, 64usize, 19usize),
             (32, 256, 63),
             (64, 2560, 63),
+            // Compare aligned Q8 sk8 at M <= 8 against the full M = 16 tile.
+            (64, 2560, 64),
+            (128, 2560, 64),
             (128, 2560, 19),
         ] {
             let w = random_quant_bits(&ctx, &mut rng, n, k, gs, bits);
@@ -3018,7 +3036,9 @@ fn gemm_skinny_cmat_sets_and_hc_inject_bits() {
     // Fused cooperative-matrix + HC inject: bit-identical to cmat + hc_inject_bf16.
     let g = 4usize;
     for bits in [8usize, 4] {
-        for (gs, k, h) in [(64usize, 512usize, 63usize), (64, 1024, 128)] {
+        for (gs, k, h) in
+            [(64usize, 512usize, 63usize), (64, 1024, 128), (128, 1024, 128)]
+        {
             let (w, _) = random_quant_cmat(&ctx, &mut rng, h, k, gs, bits);
             let sk = cmat_sk(k, gs, bits);
             for &m in &ms {

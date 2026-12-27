@@ -17,6 +17,10 @@
 //   - gemm_skinny_q{8,4}_hc_inject_cmat_sk{4,8}
 //   - gemm_skinny_q{8,4}_cmat_sets_sk{4,8}
 //
+// The Q8 sk8_g64 and sk8_g128 variants fix the K64 chunk count and halve
+// the reduction storage. Only complete 16-column tiles with M <= 8 use
+// these kernels. Their per-row arithmetic matches the full tile.
+//
 // Single-weight buffers:
 //   0 codes (U32, byte offset % 4 == 0), 1 scales (BF16), 2 biases (BF16),
 //   3 A (BF16, byte offset % 4 == 0), 4 C (BF16 or F32) [or 4 hyper, 5 inj].
@@ -34,7 +38,27 @@
 layout(buffer_reference, scalar, buffer_reference_align = 2) readonly buffer CmatU16RO { uint16_t v[]; };
 layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer CmatU8RO { uint8_t v[]; };
 
-#if defined(KERNEL_gemm_skinny_q8_bf16_cmat_sk4)
+#if defined(KERNEL_gemm_skinny_q8_bf16_cmat_sk8_g64) || \
+    defined(KERNEL_gemm_skinny_q8_f32_cmat_sk8_g64) || \
+    defined(KERNEL_gemm_skinny_q8_hc_inject_cmat_sk8_g64)
+#define CMAT_VERIFY_GS 64u
+#elif defined(KERNEL_gemm_skinny_q8_bf16_cmat_sk8_g128) || \
+      defined(KERNEL_gemm_skinny_q8_f32_cmat_sk8_g128) || \
+      defined(KERNEL_gemm_skinny_q8_hc_inject_cmat_sk8_g128)
+#define CMAT_VERIFY_GS 128u
+#endif
+
+#ifdef CMAT_VERIFY_GS
+#define CMAT_BITS 8
+#define CMAT_SK 8
+#if defined(KERNEL_gemm_skinny_q8_f32_cmat_sk8_g64) || \
+    defined(KERNEL_gemm_skinny_q8_f32_cmat_sk8_g128)
+#define CMAT_F32
+#elif defined(KERNEL_gemm_skinny_q8_hc_inject_cmat_sk8_g64) || \
+    defined(KERNEL_gemm_skinny_q8_hc_inject_cmat_sk8_g128)
+#define CMAT_HC_INJECT
+#endif
+#elif defined(KERNEL_gemm_skinny_q8_bf16_cmat_sk4)
 #define CMAT_BITS 8
 #define CMAT_SK 4
 #elif defined(KERNEL_gemm_skinny_q8_bf16_cmat_sk8)
@@ -97,7 +121,11 @@ layout(buffer_reference, scalar, buffer_reference_align = 1) readonly buffer Cma
 #endif
 
 #ifdef CMAT_SK
+#ifdef CMAT_VERIFY_GS
+shared float cmat_red[CMAT_SK][8][16];
+#else
 shared float cmat_red[CMAT_SK][16][16];
+#endif
 
 // Reduces the lane-local partial sums of row r0 and row r1 across the 4 lanes
 // sharing (mat_lane_row(), mat_lane_row() + 1): bits 0 (a_half) and 3 (a_odd)
@@ -231,15 +259,20 @@ void main() {
     const uint64_t inj_addr = arg(5);
     const uint K = arg_u32_ro(6);
     const uint N = arg_u32_ro(7);
-    const uint GS = arg_u32_ro(8);
+    const uint supplied_gs = arg_u32_ro(8);
     const uint M = arg_u32_ro(9);
     const uint G = arg_u32_ro(10);
     const float inv_g = arg_f32_ro(11);
 #else
     const uint K = arg_u32_ro(5);
     const uint N = arg_u32_ro(6);
-    const uint GS = arg_u32_ro(7);
+    const uint supplied_gs = arg_u32_ro(7);
     const uint M = arg_u32_ro(8);
+#endif
+#ifdef CMAT_VERIFY_GS
+    const uint GS = CMAT_VERIFY_GS;
+#else
+    const uint GS = supplied_gs;
 #endif
     const uint col0 = gl_WorkGroupID.x * 16u;
 #endif
@@ -264,7 +297,11 @@ void main() {
     uint col_clamped[4];
     uint srow[4];
     [[unroll]] for (uint c = 0u; c < 4u; c++) {
+#ifdef CMAT_VERIFY_GS
+        col_clamped[c] = col0 + lane_col + c;
+#else
         col_clamped[c] = min(col0 + lane_col + c, N - 1u);
+#endif
         srow[c] = col_clamped[c] * n_groups;
     }
 
@@ -292,6 +329,9 @@ void main() {
             float sx1 = 0.0;
             const uint g_voff = g * (GS >> 3u);
 
+#ifdef CMAT_VERIFY_GS
+            [[unroll]]
+#endif
             for (uint ch = 0u; ch < chunks_per_group; ch++) {
                 const uint voff = g_voff + (ch << 3u);
                 // Batch 1 (8 loads <= 9): 4 weight loads + 4 r0 activation loads.
@@ -309,14 +349,16 @@ void main() {
                 bf16vec4 a0_0, a0_1, a0_2, a0_3;
                 cmat_load_a_k64_row(xa, a0_base, voff, odd16, a0_0, a0_1, a0_2, a0_3, sx0);
 
-                // Batch 2 (4 loads when M > 1): r1 activation loads. Branching
-                // on uniform `M == 1u` instead of per-lane `lane_row < M` avoids
-                // subgroup divergence inside the K-loop across `m = 2..15`.
+                // Batch 2 reads r1. The verify variant always loads both
+                // clamped rows to keep the K loop free of branches.
                 bf16vec4 a1_0, a1_1, a1_2, a1_3;
+#ifndef CMAT_VERIFY_GS
                 if (M == 1u) {
                     a1_0 = a0_0; a1_1 = a0_1; a1_2 = a0_2; a1_3 = a0_3;
                     sx1 = sx0;
-                } else {
+                } else
+#endif
+                {
                     cmat_load_a_k64_row(xa, a1_base, voff, odd16, a1_0, a1_1, a1_2, a1_3, sx1);
                 }
 

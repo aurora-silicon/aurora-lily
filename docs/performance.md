@@ -104,6 +104,17 @@ levels rather than raw peak streaming bandwidth alone:
     overrides without rebuilding Rust (set `MESA_SHADER_CACHE_DISABLE=true` or
     a fresh `MESA_SHADER_CACHE_DIR` when iterating on shaders or drivers).
 
+## Q8 verification on Vulkan
+
+For single affine Q8 projections with 64 or 128 weights per group, eight Split-K
+partitions, up to eight rows and a multiple of 16 output columns, the
+cooperative-matrix kernels use a 4 KiB reduction buffer and one or two K64 chunks
+per group. The full tile uses 8 KiB. Both use the same order of additions.
+Look for `_cmat_sk8_g64` or `_cmat_sk8_g128` in the verify profile for
+BF16, F32 and fused hyper-connection outputs. Wider batches and partial column tiles keep the
+general kernel. The `gemm_skinny_cmat_m_invariance_bits` test compares the
+same rows with a full 16-row dispatch.
+
 ## Against llama.cpp's Vulkan backend, per kernel
 
 Measured 2026-11-16 on a 16-inch M1 Max (16-core G13 GPU, Aurora Linux, Mesa
