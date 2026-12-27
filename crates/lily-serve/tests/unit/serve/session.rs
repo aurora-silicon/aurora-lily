@@ -905,6 +905,35 @@ mod store {
     }
 
     #[test]
+    fn write_ahead_stops_when_the_disk_cannot_hold_the_eviction_prefix() {
+        let mut f = fixture("ahead-pressure", 1_000_000, Some(600_000));
+        // Two copies would cover the next admission. Only one fits on disk.
+        f.store.disk = Some(DiskStore::open(&f.root, "fake", 400, 0).unwrap());
+        for seed in 1..=3 {
+            serve(&mut f, &prompt(seed, 300));
+        }
+        // Join explicitly so a retry loop fails in a bounded number of calls.
+        for _ in 0..2 {
+            assert!(f.store.write_ahead(&f.ctx));
+            let written = f.store.finish_write(false).expect("write in flight");
+            f.store.entries.push(written);
+            assert_eq!(f.store.disk().unwrap().len(), 1);
+        }
+        for _ in 0..3 {
+            assert!(!f.store.write_ahead(&f.ctx), "idle writes must converge");
+        }
+        // The first copy was displaced. A real eviction must still spill it.
+        let (next, _) = serve(&mut f, &prompt(4, 300));
+        assert_eq!((next.evictions.spilled, next.evictions.written_ahead), (1, 0));
+        let mut turn = prompt(1, 300);
+        turn.push(42);
+        let (retry, _) = serve(&mut f, &turn);
+        assert!(retry.from_disk.is_some());
+        assert_eq!(retry.reused, 300);
+        assert!(f.store.write_ahead(&f.ctx), "a new request allows another pass");
+    }
+
+    #[test]
     fn a_copy_the_tier_deleted_is_written_again_or_spilled() {
         let mut f = fixture("vanished", 700_000, Some(300_000));
         serve(&mut f, &prompt(1, 300));
@@ -1331,6 +1360,29 @@ mod store {
         assert_eq!((acquired.forked, acquired.cut_back), (true, None));
         let disk = f.store.disk().expect("disk");
         assert!(disk.entries().iter().any(|e| e.tokens == lineage));
+    }
+
+    #[test]
+    fn a_cancelled_disk_fork_resumes_without_overwriting_its_parent() {
+        let mut f = fixture("cancelled-fork", 1_000_000, None);
+        let lineage = answered(&mut f);
+        serve(&mut f, &prompt(2, 300));
+        let next = diverging(&lineage, 750);
+        let stopped = serve_stopped(&mut f, &next, 760);
+        assert!(stopped.from_disk.is_some());
+        assert_eq!((stopped.reused, stopped.forked), (699, true));
+        let (retry, _) = serve(&mut f, &next);
+        assert_eq!((retry.reused, retry.from_disk), (760, None));
+        let child = f.store.entries.iter().find(|s| s.tokens == next).unwrap();
+        assert_holds(&child.state, &next);
+
+        // The divergent suffix must never reach the parent's recurrent state.
+        let mut original = lineage.clone();
+        original.push(123);
+        let parent = f.store.acquire(&f.ctx, &Model, &original, &[], None).unwrap();
+        assert!(parent.from_disk.is_some());
+        assert_eq!(parent.reused, lineage.len());
+        assert_holds(&parent.session.state, &lineage);
     }
 
     // --- the acquire reserve ---------------------------------------------------

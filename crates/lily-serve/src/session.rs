@@ -990,6 +990,9 @@ pub struct SessionStore<M: LanguageModel> {
     durable_min_tokens: Arc<AtomicUsize>,
     /// The least room the write ahead keeps free of writes (`None`: off).
     write_ahead_floor: Option<usize>,
+    /// A write displaced an earlier copy in eviction order. Retrying while
+    /// idle would cycle through the same sessions until the next request.
+    write_ahead_stalled: bool,
     /// Bytes of the most recent new sessions at their release.
     recent_new: VecDeque<usize>,
     /// Evictions of the acquire or release in progress.
@@ -1032,6 +1035,7 @@ impl<M: LanguageModel> SessionStore<M> {
             disk: None,
             durable_min_tokens: Arc::new(AtomicUsize::new(0)),
             write_ahead_floor: None,
+            write_ahead_stalled: false,
             recent_new: VecDeque::with_capacity(RECENT_NEW_SESSIONS),
             evictions: Evictions::default(),
             in_flight_bytes: 0,
@@ -1838,6 +1842,9 @@ impl<M: LanguageModel> SessionStore<M> {
             return true;
         }
         let Some(floor) = self.write_ahead_floor else { return false };
+        if self.write_ahead_stalled {
+            return false;
+        }
         let Some(disk) = self.disk.as_ref() else { return false };
         if ctx.fault().is_some() {
             return false;
@@ -1976,8 +1983,18 @@ impl<M: LanguageModel> SessionStore<M> {
                     durable: false,
                     lineage: Some(session.lineage),
                 };
+                let before = disk.len();
                 match disk.commit(reserved, &new, bytes) {
                     Ok(Some(id)) => {
+                        // Only a trim that breaks the resident LRU prefix
+                        // blocks progress. A normal spill can still replace
+                        // any copy and always rechecks its presence.
+                        if disk.len() <= before {
+                            self.write_ahead_stalled = self.entries.iter().any(|older| {
+                                older.last_used < session.last_used
+                                    && matches!(&older.disk, DiskCopy::Written(id) if !disk.contains(id))
+                            });
+                        }
                         eprintln!(
                             "session cache: wrote {n} tokens ahead to disk as {id} in {secs:.2}s ({} entries, {:.1}/{:.1} GB on disk)",
                             disk.len(),
@@ -2186,6 +2203,7 @@ impl<M: LanguageModel> SessionStore<M> {
             }
             self.recent_new.push_back(session.bytes());
         }
+        self.write_ahead_stalled = false;
         self.clock = self.clock.wrapping_add(1);
         session.last_used = self.clock;
         session.last_used_ms = super::now_ms();
