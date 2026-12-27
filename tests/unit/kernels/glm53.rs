@@ -5902,6 +5902,66 @@ fn tiled_q4_k_kv_matches_cpu_and_grouped_bits() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn glimmer_linear_verify_matches_cpu_and_direct_bits() {
+    use crate::kernels::projection::ProjectionRows;
+
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !cmat_q4_k_dispatch_enabled()
+    {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(2026122703);
+    let ty = GgmlType::Q4K;
+    let cols = 512;
+    let n = 512;
+    let raw = random_blocks(&mut rng, ty, n * cols);
+    let w = QWeight::from_bytes(&ctx, &raw, ty, cols, n).unwrap();
+    let cpu = bf16_mat(ty, &raw, n, cols);
+    let input = f32s(&mut rng, 17 * cols, -0.125, 0.125);
+    let x = tensor(&ctx, &input);
+    let xb = Tensor::zeros(&ctx, &[16 * cols], DType::BF16).unwrap();
+    let sentinel = vec![1234.5; 17 * n];
+    let y = tensor(&ctx, &sentinel);
+    let sets = [(&w, &y)];
+    let mode = GemvMode::WideVerify;
+    run(&ctx, |p| {
+        for (m, mode) in [(8, mode), (17, mode), (16, GemvMode::Standard)] {
+            assert!(!try_glimmer_verify(&ctx, p, &sets, &x, &xb, m, mode).unwrap());
+        }
+    });
+    assert_eq!(y.to_f32().unwrap(), sentinel);
+    assert!(xb.raw_bytes().iter().all(|&b| b == 0));
+
+    for m in [9, 15, 16] {
+        let direct = tensor(&ctx, &sentinel);
+        y.write_bytes(bytemuck::cast_slice(&sentinel)).unwrap();
+        let policy = ProjectionRows { len: m, gemv_limit: 16 };
+        let p = ctx.begin_concurrent().unwrap();
+        policy.project(&ctx, &p, &[(&w, &direct)], &x, None, mode).unwrap();
+        let packed = try_glimmer_verify(&ctx, &p, &sets, &x, &xb, m, mode).unwrap();
+        assert_eq!(packed, crate::env_tuning::knobs().glimmer_pack_verify);
+        if !packed {
+            policy.project(&ctx, &p, &sets, &x, None, mode).unwrap();
+        }
+        p.commit_wait().unwrap();
+        assert!(direct.raw_bytes() == y.raw_bytes(), "linear verify at m={m}");
+        let mut want: Vec<_> = input[..m * cols]
+            .chunks_exact(cols)
+            .flat_map(|row| {
+                let rounded: Vec<_> =
+                    row.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+                cpu.mv(&rounded)
+            })
+            .collect();
+        want.resize(sentinel.len(), 1234.5);
+        assert_close(&y.to_f32().unwrap(), &want, 1e-3, 1e-3);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn glimmer_tree_head_matches_wide_verify_bits() {
     let ctx = ctx();
     if !ctx.matrix_units()
@@ -5927,9 +5987,13 @@ fn glimmer_tree_head_matches_wide_verify_bits() {
         let packed = tensor(&ctx, &vec![1234.5; m * rows]);
         let p = ctx.begin_concurrent().unwrap();
         GemvMode::WideVerify.sets_chunked(&ctx, &p, &[(&w, &direct)], &x, m).unwrap();
-        glimmer_tree_head(&ctx, &p, &w, &x, &packed, m, Some(&xb)).unwrap();
+        glimmer_head(&ctx, &p, (&w, &packed), &x, &xb, m, GemvMode::WideVerify)
+            .unwrap();
         p.commit_wait().unwrap();
-        assert_eq!(xb.raw_bytes().iter().any(|&v| v != 0), m > 8);
+        assert_eq!(
+            xb.raw_bytes().iter().any(|&v| v != 0),
+            m > 8 && crate::env_tuning::knobs().glimmer_pack_verify
+        );
         assert!(direct.raw_bytes() == packed.raw_bytes(), "head logits at m={m}");
         if m > 8 {
             for (row, logits) in input

@@ -2122,6 +2122,13 @@ impl GlimmerGraphExec {
         rows: usize,
         mode: GemvMode,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if glm53::try_glimmer_verify(ctx, p, sets, x, xb, rows, mode)? {
+            // Adapters consume the original F32 input once, after all base
+            // projections including the separate narrow K/V writes.
+            crate::lora::apply_lora_qweight_sets(ctx, p, sets, x, rows)?;
+            return p.memory_barrier();
+        }
         let policy = ProjectionRows { len: rows, gemv_limit: VERIFY };
         policy.project_with_scratch(ctx, p, xb, x, sets, mode)?;
         p.memory_barrier()
@@ -2533,7 +2540,7 @@ impl GlimmerGraphExec {
                 Cow::Owned(sc.h.view((m - logits) * self.h, &[logits * self.h])?)
             };
             let dst = out_logits.unwrap_or(&sc.verify_logits);
-            mode.sets_chunked(ctx, p, &[(&self.output, dst)], &x, logits)?;
+            glm53::glimmer_head(ctx, p, (&self.output, dst), &x, &sc.xb, logits, mode)?;
             p.memory_barrier()?;
             self.apply_logits(ctx, p, dst, logits)?;
         }
@@ -3453,20 +3460,7 @@ impl GlimmerGraphExec {
             "Glimmer tree step exceeds cache capacity"
         );
         let mode = GemvMode::WideVerify;
-        let knobs = crate::env_tuning::knobs();
-        let q_gate_scratch = knobs.glimmer_pack_verify.then_some(&sc.xb);
-        let project = |x: &Tensor, sets: &[(&QWeight, &Tensor)]| -> Result<()> {
-            if (knobs.glimmer_tile_kv
-                && glm53::try_tiled_q4_k_kv(ctx, p, sets, x, m, q_gate_scratch)?)
-                || (knobs.glimmer_pack_verify
-                    && glm53::try_packed_q4_k_verify(ctx, p, sets, x, &sc.xb, m)?)
-            {
-                // Both paths write only the base projections. Run adapters once
-                // on the original group and F32 input. LoRA orders its updates
-                // after both base writes before the consumer barrier below.
-                crate::lora::apply_lora_qweight_sets(ctx, p, sets, x, m)?;
-                return p.memory_barrier();
-            }
+        let project = |x: &Tensor, sets: &[(&QWeight, &Tensor)]| {
             Self::project(ctx, p, &sc.xb, x, sets, m, mode)
         };
         gemma4::embed(ctx, p, &self.embed, &sc.tree.tokens, &sc.y, m, 1.0)?;
@@ -3585,14 +3579,14 @@ impl GlimmerGraphExec {
                 )?;
             }
         }
-        glm53::glimmer_tree_head(
+        glm53::glimmer_head(
             ctx,
             p,
-            &self.output,
+            (&self.output, &sc.verify_logits),
             &sc.h,
-            &sc.verify_logits,
+            &sc.xb,
             m,
-            knobs.glimmer_pack_verify.then_some(&sc.xb),
+            mode,
         )?;
         p.memory_barrier()?;
         self.apply_logits(ctx, p, &sc.verify_logits, m)
@@ -3698,14 +3692,14 @@ impl GlimmerGraphExec {
         let logits = ds.pred_logits.view(0, &[depth * self.vocab_size])?;
         // The draft body and tail use sc.dequant, leaving sc.xb available.
         // The tail orders the logits and its own hidden projection before top-k.
-        glm53::glimmer_tree_head(
+        glm53::glimmer_head(
             ctx,
             p,
-            &self.output,
+            (&self.output, &logits),
             &sc.x,
-            &logits,
+            &sc.xb,
             depth,
-            crate::env_tuning::knobs().glimmer_pack_verify.then_some(&sc.xb),
+            GemvMode::WideVerify,
         )?;
         d.encode_draft_tree_tail(
             ctx,

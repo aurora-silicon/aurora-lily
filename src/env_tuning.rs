@@ -407,10 +407,10 @@ pub struct RuntimeKnobs {
     /// `LILY_QWEN4_TREE_OVERHEAD`: relative `verify_tree` step overhead (default `0.14`).
     pub qwen4_tree_overhead: f32,
 
-    /// `LILY_GLIMMER_PACK_VERIFY`: pack Q4_K tree activations once per projection.
+    /// `LILY_GLIMMER_PACK_VERIFY`: pack wide Q4_K verification inputs.
     pub glimmer_pack_verify: bool,
 
-    /// `LILY_GLIMMER_TILE_KV` tiles the narrow Q4_K tree projections.
+    /// `LILY_GLIMMER_TILE_KV` tiles narrow Q4_K verification projections.
     pub glimmer_tile_kv: bool,
 
     /// `LILY_ABLATE`: diagnostic decode-kernel ablation bitmask (default `0`).
