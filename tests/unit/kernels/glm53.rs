@@ -10152,8 +10152,11 @@ fn projection_f16_fallback_after_q8() -> Result<()> {
     let scratch = Tensor::zeros(&ctx, &[m * cols], DType::BF16)?;
     let yq = zeros(&ctx, m * rows);
     let yh = zeros(&ctx, m * rows);
+    let q8_ref = zeros(&ctx, m * rows);
+    let private = Tensor::zeros(&ctx, &[m * cols], DType::BF16)?;
     let pass = ctx.begin_concurrent()?;
-    ProjectionRows { len: m, gemv_limit: 8 }.project_large_with_scratch(
+    let plan = ProjectionRows { len: m, gemv_limit: 8 };
+    plan.project_large_with_scratch(
         &ctx,
         &pass,
         &scratch,
@@ -10172,11 +10175,28 @@ fn projection_f16_fallback_after_q8() -> Result<()> {
             Ok(())
         },
     )?;
+    // The earlier Q8 reads must finish before the BF16 conversion writes
+    // the shared buffer. A private conversion has no such dependency.
+    if ctx.matrix_units() {
+        plan.project_with_scratch(
+            &ctx,
+            &pass,
+            &private,
+            &tx,
+            &[(&wq, &q8_ref)],
+            GemvMode::R2,
+        )?;
+    }
     pass.commit_wait()?;
     let bf = |v| half::bf16::from_f32(v).to_f32();
     let expected: Vec<_> = x.into_iter().map(bf).collect();
     assert_eq!(scratch.to_f32()?, expected);
     if ctx.matrix_units() {
+        crate::cpu_ref::assert_same_bits::<4>(
+            yq.raw_bytes(),
+            q8_ref.raw_bytes(),
+            format_args!("Q8 before F16 fallback"),
+        );
         let mut cpu = mat(GgmlType::F16, &half, rows, cols);
         cpu.w.iter_mut().for_each(|v| *v = bf(*v));
         let want: Vec<_> =
