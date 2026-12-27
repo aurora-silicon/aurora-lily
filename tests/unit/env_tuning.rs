@@ -200,6 +200,11 @@ fn setting_knobs_to_their_defaults_reports_no_non_default_overrides() {
         ("LILY_QSA_BALLOT", "yes"),
         ("LILY_QSA_Q8Q", "0"),
         ("LILY_QSA_ROUTE", "query"),
+        ("LILY_QSA_BLK_OVERLAP", "yes"),
+        ("LILY_AFFINE_I8_G64", "true"),
+        ("LILY_FUSED_PRODUCER_I8_PREP", "1"),
+        ("LILY_FUSED_PRODUCER_I8_G64", "off"),
+        ("LILY_FUSED_MIXER_HC_WIDE", "on"),
         ("LILY_FP4_MOE_SINGLE_PASS", "false"),
         ("LILY_ARGMAX_VEC4", "1"),
         ("LILY_QWEN4_MOE_M1_I8", "1"),
@@ -238,6 +243,10 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
         ("LILY_QSA_STAGE_BF16", "0"),
         ("LILY_QSA_ROUTE", "split"),
         ("LILY_QSA_UNION_QTILE", "0"),
+        ("LILY_QSA_BLK_OVERLAP", " Off "),
+        ("LILY_AFFINE_I8_G64", " NO "),
+        ("LILY_FUSED_PRODUCER_I8_PREP", " False "),
+        ("LILY_FUSED_MIXER_HC_WIDE", " 0 "),
         ("LILY_FP4_MOE_SINGLE_PASS", "on"),
         ("LILY_ARGMAX_GROUPS", "128"),
         ("LILY_ARGMAX_VEC4", "0"),
@@ -283,6 +292,10 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
     assert_eq!(k.qsa_stage_bf16, Some(false));
     assert_eq!(k.qsa_route, QsaRouteMode::Split);
     assert_eq!(k.qsa_union_qtile, Some(0));
+    assert!(!k.qsa_blk_overlap);
+    assert!(!k.affine_i8_g64);
+    assert!(!k.fused_producer_i8_prep);
+    assert!(!k.fused_mixer_hc_wide);
     assert!(k.fp4_moe_single_pass);
     assert_eq!(k.argmax_groups, Some(128));
     assert!(!k.argmax_vec4);
@@ -313,16 +326,19 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
     );
 
     let overrides = k.active_overrides();
-    // `LILY_ANE_GPU_SPLIT` takes precedence over `LILY_ANE_FFN_SPLIT`, so 37
-    // effective overrides are reported here; fallback to `LILY_ANE_FFN_SPLIT`
-    // is verified separately below.
-    assert_eq!(overrides.len(), 37);
+    // The GPU split shadows the legacy FFN split. Fused G64 requires both
+    // affine G64 and producer fusion and is tested separately below.
+    assert_eq!(overrides.len(), 41);
     assert!(overrides.iter().any(|(n, v)| *n == "LILY_ANE_GPU_SPLIT" && v == "0.6"));
     assert!(!overrides.iter().any(|(n, _)| *n == "LILY_ANE_FFN_SPLIT"));
     let formatted = format_active_overrides(&overrides).unwrap();
     assert!(formatted.starts_with("lily env overrides: "));
     assert!(formatted.contains("LILY_QWEN4_TREE=0"));
     assert!(formatted.contains("LILY_BF16_GEMM=shb4"));
+    assert!(formatted.contains("LILY_QSA_BLK_OVERLAP=0"));
+    assert!(formatted.contains("LILY_AFFINE_I8_G64=0"));
+    assert!(formatted.contains("LILY_FUSED_PRODUCER_I8_PREP=0"));
+    assert!(formatted.contains("LILY_FUSED_MIXER_HC_WIDE=0"));
     assert!(formatted.contains("LILY_ABLATE=attn,moe"));
 
     // Legacy `LILY_ANE_FFN_SPLIT` reports when `LILY_ANE_GPU_SPLIT` is unset.
@@ -331,6 +347,30 @@ fn every_managed_knob_parses_overrides_and_appears_in_active_overrides() {
         ffn_only.active_overrides(),
         vec![("LILY_ANE_FFN_SPLIT", "off".to_owned())]
     );
+}
+
+#[test]
+fn fused_producer_g64_requires_both_gates_and_an_explicit_opt_in() {
+    let opt_in = ("LILY_FUSED_PRODUCER_I8_G64", " YeS ");
+    let enabled = knobs_from(&[opt_in]);
+    assert!(enabled.fused_producer_i8_g64);
+    assert_eq!(enabled.active_overrides(), vec![(opt_in.0, "1".to_owned())]);
+
+    for gate in ["LILY_AFFINE_I8_G64", "LILY_FUSED_PRODUCER_I8_PREP"] {
+        let blocked = knobs_from(&[opt_in, (gate, "0")]);
+        assert!(!blocked.fused_producer_i8_g64);
+        assert_eq!(blocked.active_overrides(), vec![(gate, "0".to_owned())]);
+    }
+
+    let invalid = knobs_from(&[
+        ("LILY_QSA_BLK_OVERLAP", "unknown"),
+        ("LILY_AFFINE_I8_G64", ""),
+        ("LILY_FUSED_PRODUCER_I8_PREP", "2"),
+        ("LILY_FUSED_PRODUCER_I8_G64", "maybe"),
+        ("LILY_FUSED_MIXER_HC_WIDE", " "),
+    ]);
+    assert_eq!(invalid, RuntimeKnobs::default());
+    assert!(!invalid.fused_producer_i8_g64);
 }
 
 #[test]

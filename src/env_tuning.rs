@@ -344,6 +344,18 @@ pub struct RuntimeKnobs {
     pub qsa_route: QsaRouteMode,
     /// `LILY_QSA_UNION_QTILE`: optional QSA union query-tile override (`0` disables union).
     pub qsa_union_qtile: Option<usize>,
+    /// `LILY_QSA_BLK_OVERLAP`: overlap block keys with dense decode (default on).
+    pub qsa_blk_overlap: bool,
+
+    /// `LILY_AFFINE_I8_G64`: allow group-64 affine INT8 activations (default on).
+    pub affine_i8_g64: bool,
+    /// `LILY_FUSED_PRODUCER_I8_PREP`: emit INT8 activations directly from
+    /// gated RMSNorm and attention gating for affine projections (default on).
+    pub fused_producer_i8_prep: bool,
+    /// `LILY_FUSED_PRODUCER_I8_G64`: opt in to group-64 fused activations.
+    pub fused_producer_i8_g64: bool,
+    /// `LILY_FUSED_MIXER_HC_WIDE`: extend mixer HC fusion to 16 rows (default on).
+    pub fused_mixer_hc_wide: bool,
 
     /// `LILY_FP4_MOE_SINGLE_PASS`: opt-in single-pass FP4 MoE verify (default `false`).
     pub fp4_moe_single_pass: bool,
@@ -418,6 +430,11 @@ impl Default for RuntimeKnobs {
             qsa_stage_bf16: None,
             qsa_route: QsaRouteMode::Query,
             qsa_union_qtile: None,
+            qsa_blk_overlap: true,
+            affine_i8_g64: true,
+            fused_producer_i8_prep: true,
+            fused_producer_i8_g64: false,
+            fused_mixer_hc_wide: true,
             fp4_moe_single_pass: false,
             argmax_groups: None,
             argmax_vec4: true,
@@ -511,6 +528,17 @@ impl RuntimeKnobs {
             eprintln!("LILY_QSA_ROUTE={other}: unknown route, using query");
         }
         let qsa_union_qtile = parse_opt_usize(get("LILY_QSA_UNION_QTILE").as_deref());
+        let qsa_blk_overlap = parse_bool(get("LILY_QSA_BLK_OVERLAP").as_deref(), true);
+
+        let affine_i8_g64 = parse_bool(get("LILY_AFFINE_I8_G64").as_deref(), true);
+        let fused_producer_i8_prep =
+            parse_bool(get("LILY_FUSED_PRODUCER_I8_PREP").as_deref(), true);
+        // Report the same effective G64 choice that dispatch sees.
+        let fused_producer_i8_g64 = affine_i8_g64
+            && fused_producer_i8_prep
+            && parse_bool(get("LILY_FUSED_PRODUCER_I8_G64").as_deref(), false);
+        let fused_mixer_hc_wide =
+            parse_bool(get("LILY_FUSED_MIXER_HC_WIDE").as_deref(), true);
 
         let fp4_moe_single_pass =
             parse_bool(get("LILY_FP4_MOE_SINGLE_PASS").as_deref(), false);
@@ -591,6 +619,11 @@ impl RuntimeKnobs {
             qsa_stage_bf16,
             qsa_route,
             qsa_union_qtile,
+            qsa_blk_overlap,
+            affine_i8_g64,
+            fused_producer_i8_prep,
+            fused_producer_i8_g64,
+            fused_mixer_hc_wide,
             fp4_moe_single_pass,
             argmax_groups,
             argmax_vec4,
@@ -688,6 +721,27 @@ impl RuntimeKnobs {
         }
         if let Some(v) = self.qsa_union_qtile {
             out.push(("LILY_QSA_UNION_QTILE", v.to_string()));
+        }
+        if self.qsa_blk_overlap != d.qsa_blk_overlap {
+            out.push(("LILY_QSA_BLK_OVERLAP", bool_str(self.qsa_blk_overlap)));
+        }
+        if self.affine_i8_g64 != d.affine_i8_g64 {
+            out.push(("LILY_AFFINE_I8_G64", bool_str(self.affine_i8_g64)));
+        }
+        if self.fused_producer_i8_prep != d.fused_producer_i8_prep {
+            out.push((
+                "LILY_FUSED_PRODUCER_I8_PREP",
+                bool_str(self.fused_producer_i8_prep),
+            ));
+        }
+        if self.fused_producer_i8_g64 != d.fused_producer_i8_g64 {
+            out.push((
+                "LILY_FUSED_PRODUCER_I8_G64",
+                bool_str(self.fused_producer_i8_g64),
+            ));
+        }
+        if self.fused_mixer_hc_wide != d.fused_mixer_hc_wide {
+            out.push(("LILY_FUSED_MIXER_HC_WIDE", bool_str(self.fused_mixer_hc_wide)));
         }
         if self.fp4_moe_single_pass != d.fp4_moe_single_pass {
             out.push(("LILY_FP4_MOE_SINGLE_PASS", bool_str(self.fp4_moe_single_pass)));

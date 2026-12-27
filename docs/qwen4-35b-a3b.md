@@ -212,6 +212,28 @@ the base weights (`src/qwen4exp/loop_sidecar.rs`, `src/kernels/loop_sidecar.rs`,
   --loop-sidecar ~/models/Adaptive-Looped-Qwen4-35B-A3B/loop_sidecar.safetensors
 ```
 
+### Vulkan tuning switches
+
+Set these before starting `lily`, `lily-bench` or `lily-probe`. They read the
+settings once and log non-default overrides at startup. Values accept
+`1/true/on/yes` and `0/false/off/no`, ignoring case and surrounding whitespace.
+Unset or unrecognized values keep the defaults.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `LILY_QSA_BLK_OVERLAP` | On | Overlap block-key generation with dense decode attention. Sparse scoring still waits for the keys. |
+| `LILY_AFFINE_I8_G64` | On | Allow groups of 64 activations in eligible affine INT8 projections. Disable to force groups of 32. |
+| `LILY_FUSED_PRODUCER_I8_PREP` | On | Quantize activations inside gated RMSNorm or attention gating before eligible affine Q4/Q8 output projections. |
+| `LILY_FUSED_PRODUCER_I8_G64` | Off | Use groups of 64 for those fused producers. Lily ignores this setting and omits it from the log if either of the preceding two switches is off. |
+| `LILY_FUSED_MIXER_HC_WIDE` | On | Extend mixer hyper-connection fusion from 8 to 16 rows. |
+
+Fused producers default to groups of 32 to preserve greedy output. In the
+[original M5 Ultra comparison](https://github.com/aurora-silicon/aurora-lily/pull/325)
+(Qwen4-35B-A3B-oQ8e-mtp, 4K/16K with and without DFlash2, three interleaved
+ABBA repeats), groups of 32 matched all four greedy runs. Groups of 64
+improved prefill by 1.1–1.8% but changed three of four greedy runs and reduced
+DFlash2 decode throughput by 15.1% and 2.5%.
+
 ## Loader notes
 
 Beyond the `qwen4exp` GGUF transformations described in

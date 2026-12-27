@@ -6,83 +6,6 @@ use anyhow::Context as _;
 use super::state::{HcScratch, PleScratch, PrefillScratch};
 use super::*;
 
-/// Whether to overlap `qsa_block_keys` with dense `sdpa_decode` (opt-out via
-/// `LILY_QSA_BLK_OVERLAP=0`): in dense mode (`len <= dense_limit()`), SDPA
-/// does not read `blk_keys`, so deferring its barrier into the post-SDPA
-/// barrier eliminates up to 10 cross-die barriers on every `compress_ratio`-th
-/// decode step with zero shader or memory overhead.
-#[cfg(target_os = "linux")]
-fn qsa_blk_overlap_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LILY_QSA_BLK_OVERLAP").ok().as_deref(),
-            Some("0") | Some("false") | Some("no")
-        )
-    })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn qsa_blk_overlap_enabled() -> bool {
-    false
-}
-
-/// Whether producer-side fused INT8 activation quantization (`gated_rmsnorm` /
-/// `sigmoid_mul` -> `MatB_i8` + `(sx_b, qs_b)` row sums) before affine Q4/Q8
-/// `out_proj` / `o_proj` is enabled (default ON; opt-out via
-/// `LILY_FUSED_PRODUCER_I8_PREP=0`).
-#[cfg(target_os = "linux")]
-fn fused_producer_i8_prep_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LILY_FUSED_PRODUCER_I8_PREP").ok().as_deref(),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
-}
-
-/// Whether producer-side fused INT8 activation quantization uses group-64
-/// (`gated_rmsnorm_to_i8_g64_b_qs` / `attn_gate_mul_to_i8_g64_b_qs` +
-/// `gemm_q{4,8}_nt_nax_i8_g64_m128`) when `LILY_AFFINE_I8_G64` is enabled.
-///
-/// Defaults OFF (`false`, keeping `g32` fused producers via
-/// `gemm_quant_i8_sets_prequantized(..., false)`): interleaved 3-repeat ABBA
-/// on `ewb-m5u` (`Qwen4-35B-A3B-oQ8e-mtp` + `DFlash2`, 4K/16K, `d=0`/`--dflash2`)
-/// measured `+1.1%` to `+1.8%` prefill for fused `g64` but `2.14` max top-8
-/// logit diff (685-token probe), greedy trajectory divergence on 3/4 cells,
-/// and `-15.1%` / `-2.5%` DFlash2 decode, whereas fused `g32` held `0.0000`
-/// top-8 logit diff, 4/4 bit-exact greedy parity, and `+0.06%..+0.44%` prefill
-/// / `-0.08%..+3.30%` decode. Opt in via `LILY_FUSED_PRODUCER_I8_G64=1`
-/// (always disabled when `LILY_AFFINE_I8_G64=0`).
-#[cfg(target_os = "linux")]
-fn fused_producer_i8_g64_enabled() -> bool {
-    if !crate::kernels::quant::affine_i8_g64_enabled() {
-        return false;
-    }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("LILY_FUSED_PRODUCER_I8_G64").ok().as_deref(),
-            Some("1" | "true" | "on" | "yes")
-        )
-    })
-}
-
-/// Whether `mixer_hc` epilogue fusion (`gemm_skinny_cmat_hc_inject`) extends
-/// up to `m = 16` (`skinny::DENSE_SMALLM_THRESHOLD`, default ON; opt-out via
-/// `LILY_FUSED_MIXER_HC_WIDE=0`).
-#[cfg(target_os = "linux")]
-fn fused_mixer_hc_wide_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("LILY_FUSED_MIXER_HC_WIDE").ok().as_deref(),
-            Some("0" | "false" | "off" | "no")
-        )
-    })
-}
-
 /// Minimum batch rows and output columns matching `moe_ffn::project_mat_affine_base`
 /// for the direct 2x INT8 NAX dense affine Q4/Q8 GEMM (`gemm_q{4,8}_nt_nax_i8[_g64]_m128`).
 #[cfg(target_os = "linux")]
@@ -104,7 +27,8 @@ fn affine_i8_producer_target<'w>(
     m: usize,
     hc_inject: Option<HcInjectTarget<'_>>,
 ) -> Option<(&'w QuantWeights, bool)> {
-    if !fused_producer_i8_prep_enabled()
+    let knobs = crate::env_tuning::knobs();
+    if !knobs.fused_producer_i8_prep
         || !ctx.shader_int8()
         || m < AFFINE_I8_DENSE_MIN_M
         || hc_inject.is_some()
@@ -115,8 +39,10 @@ fn affine_i8_producer_target<'w>(
     }
     let aw = w.affine().ok()?;
     let k = aw.in_features();
+    // Fused group-64 can change logits even when the weights support it.
+    // Keep group-32 unless the experiment is explicitly enabled.
     let use_g64 =
-        fused_producer_i8_g64_enabled() && k.is_multiple_of(64) && aw.group_size >= 64;
+        knobs.fused_producer_i8_g64 && k.is_multiple_of(64) && aw.group_size >= 64;
     let scratch_need = if use_g64 {
         crate::kernels::quant::i8_b_qs_g64_scratch_bytes(m, k)
     } else {
@@ -1292,7 +1218,12 @@ impl Qwen4ExpGraphExec {
                 eps,
                 Rope::Delta(rope_delta),
             )?;
-            if len <= idx.dense_limit() && qsa_blk_overlap_enabled() {
+            // Dense SDPA does not read block keys. Fold their barrier into
+            // the post-SDPA barrier, but keep it before sparse scoring.
+            if cfg!(target_os = "linux")
+                && len <= idx.dense_limit()
+                && crate::env_tuning::knobs().qsa_blk_overlap
+            {
                 deferred_blk_keys = true;
             } else {
                 pass.level_barrier(&[blk_keys])?;
@@ -3522,7 +3453,7 @@ impl Qwen4ExpGraphExec {
 
         let fuse_epilogue = m <= GEMV_MAX_ROWS_WIDE;
         #[cfg(target_os = "linux")]
-        let fuse_mixer_epilogue = if fused_mixer_hc_wide_enabled() {
+        let fuse_mixer_epilogue = if crate::env_tuning::knobs().fused_mixer_hc_wide {
             m <= skinny::DENSE_SMALLM_THRESHOLD
         } else {
             fuse_epilogue

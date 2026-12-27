@@ -2349,16 +2349,9 @@ pub fn quant_bf16_to_i8_g64_b_qs<'a>(
 /// 4 MMAs per 64-K step before a single FP32 rescale). Defaults ON (`true`);
 /// set `LILY_AFFINE_I8_G64=0` to force per-32 activation quantization for A/B.
 #[cfg(target_os = "linux")]
+#[inline]
 pub fn affine_i8_g64_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LILY_AFFINE_I8_G64").ok().is_none_or(|v| {
-            !matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "0" | "false" | "off" | "no"
-            )
-        })
-    })
+    crate::env_tuning::knobs().affine_i8_g64
 }
 
 /// Whether the direct 2x INT8 NAX affine Q4/Q8 dense prefill GEMM
