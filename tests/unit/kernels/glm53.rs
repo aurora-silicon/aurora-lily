@@ -5786,11 +5786,17 @@ fn packed_q4_k_verify_matches_cpu_and_direct_load_bits() {
     let y3 = zeros(&ctx, 16 * n);
     let y4 = zeros(&ctx, 16 * n);
     let sets = [(&w, &y), (&w, &y2), (&w, &y3), (&w, &y4)];
+    // Glimmer's 256-row K and V projections do not use the same kernel as
+    // Q and the gate. Decline the whole group before recording any writes.
+    let kv_raw = random_blocks(&mut rng, GgmlType::Q4K, 256 * k);
+    let kv = QWeight::from_bytes(&ctx, &kv_raw, GgmlType::Q4K, k, 256).unwrap();
+    let qkv = [(&w, &y), (&kv, &y2), (&kv, &y3), (&w, &y4)];
     run(&ctx, |p| {
         for m in [8, 17] {
             assert!(!try_packed_q4_k_verify(&ctx, p, &sets, &x, &xb, m).unwrap());
         }
         assert!(!try_packed_q4_k_verify(&ctx, p, &sets, &x, &short, 9).unwrap());
+        assert!(!try_packed_q4_k_verify(&ctx, p, &qkv, &x, &xb, 16).unwrap());
     });
     for (m, count) in [(9, 1), (12, 2), (16, 4)] {
         let sets = &sets[..count];

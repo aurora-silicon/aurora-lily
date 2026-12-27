@@ -106,7 +106,9 @@ turn and end of text stop generation. Raw completions keep the wire format.
   and tree global attention back to the split-K kernel.
 
 * Glimmer packs each activation once for Q4_K cooperative-matrix projections
-  with 9 to 16 tree rows. It reuses prefill scratch and preserves the BF16
+  with 9 to 16 tree rows when every matrix qualifies. The narrow K and V
+  projections keep the grouped Q/K/V/gate dispatch on its original path.
+  Packing reuses prefill scratch and preserves the BF16
   rounding of direct loads. Set `LILY_GLIMMER_PACK_VERIFY=0` for direct loads.
 
 ## Check the port
