@@ -43,6 +43,45 @@ impl GraphLoadOptions {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl GraphLoadOptions {
+    fn dense_ane_ceiling(&self, live: Option<u64>) -> Option<u64> {
+        // An explicit limit can only reduce the room for optional programs.
+        self.memory_limit.into_iter().chain(live).min()
+    }
+
+    fn dense_ane_scratch_capacity(&self, context_cap: usize) -> usize {
+        // The server sizes split attention scratch for its request limit.
+        // Tools have no such bound, and fit_memory probes the whole window.
+        if self.memory_limit.is_some() {
+            context_cap
+        } else {
+            self.session_max_seq.unwrap_or(context_cap).min(context_cap)
+        }
+    }
+
+    fn dense_ane_session(
+        &self,
+        context_cap: usize,
+        room: u64,
+        bytes: impl Fn(usize, usize) -> u64,
+    ) -> (usize, u64) {
+        let floor = 4096.min(context_cap);
+        let requested = self.session_max_seq.unwrap_or(floor).clamp(floor, context_cap);
+        let checkpoints = self.checkpoints().max(1);
+        let reserve = bytes(requested, checkpoints);
+        // Without a fitted memory limit, --max-seq bounds requests but
+        // allocates no KV on startup. If even GPU-only growth cannot fit,
+        // keep the same minimum session as for probes, including growth
+        // and checkpoints. Leave the actual server limits unchanged.
+        if self.memory_limit.is_none() && requested > floor && reserve > room {
+            (floor, bytes(floor, checkpoints))
+        } else {
+            (requested, reserve)
+        }
+    }
+}
+
 impl LoadedGraph {
     /// Rejects schema fields that require a specialized GraphIR executor and
     /// are not implemented by the generic runner.
@@ -1100,35 +1139,27 @@ impl LoadedGraph {
         self.prefill_chunk = gpu_chunk.min(chunk_m.max(1));
         // Probe the same scratch as the engine, including sampler, batch logits
         // and draft buffers. The ANE-specific tensors are charged separately.
+        let capacity = options.dense_ane_scratch_capacity(self.context_cap);
         let before = ctx.current_allocated();
         let scratch =
             crate::experts::expert_cache::plan::scratch_bytes(ctx, before, || {
                 crate::graph_ir::engine::GenericGraphScratch::new(
-                    ctx,
-                    self,
-                    self.context_cap,
-                    true,
+                    ctx, self, capacity, true,
                 )
             });
         self.prefill_chunk = gpu_chunk;
-        let scratch = scratch?;
-        // Keep the context-fit floor for probes and at least the snapshot used
-        // by server warm-up. Unconstrained sessions can grow past --max-seq.
-        let context =
-            options.session_max_seq.unwrap_or(4096).max(4096).min(self.context_cap);
-        let checkpoints = options.checkpoints().max(1);
-        let session = self
-            .rotation_reserve(context, checkpoints)
-            .map(|n| n as u64)
-            .unwrap_or_else(|| {
-                self.session_bytes_for(capacity_cap(context), checkpoints)
+        let room = limit.saturating_sub(before as u64).saturating_sub(scratch?);
+        let (context, session) =
+            options.dense_ane_session(self.context_cap, room, |tokens, checkpoints| {
+                self.rotation_reserve(tokens, checkpoints)
+                    .map(|n| n as u64)
+                    .unwrap_or_else(|| {
+                        self.session_bytes_for(capacity_cap(tokens), checkpoints)
+                    })
             });
-        let budget = limit
-            .saturating_sub(before as u64)
-            .saturating_sub(scratch)
-            .saturating_sub(session);
+        let budget = room.saturating_sub(session);
         eprintln!(
-            "ane_ffn: dense prefill budget {} MiB after weights, scratch and one session",
+            "ane_ffn: dense prefill budget {} MiB after weights, scratch and one {context}-token session",
             budget >> 20
         );
         Ok(Some(budget))
@@ -1610,22 +1641,16 @@ impl LoadedGraph {
         #[cfg(target_os = "linux")]
         let ane_limit = if dense_ane {
             use crate::engine::memory::{
-                aurora_gpu_budget, available_memory, cap_limit_to_working_set,
-                gguf_memory_ceiling, physical_memory,
+                aurora_gpu_budget, available_memory, gguf_memory_ceiling,
+                physical_memory,
             };
-            let working_set = ctx.recommended_working_set() as u64;
-            options
-                .memory_limit
-                .map(|limit| cap_limit_to_working_set(limit, working_set))
-                .or_else(|| {
-                    gguf_memory_ceiling(
-                        physical_memory(),
-                        available_memory(),
-                        working_set,
-                        aurora_gpu_budget(ctx),
-                        false,
-                    )
-                })
+            options.dense_ane_ceiling(gguf_memory_ceiling(
+                physical_memory(),
+                available_memory(),
+                ctx.recommended_working_set() as u64,
+                aurora_gpu_budget(ctx),
+                false,
+            ))
         } else {
             None
         };
@@ -3994,3 +4019,7 @@ fn build_loaded_gdn(
         tiled_key_heads,
     })
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../tests/unit/graph_ir/runner_load.rs"]
+mod tests;
