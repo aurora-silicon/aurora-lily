@@ -4245,6 +4245,10 @@ fn gemv_rows_timing() {
         ("f_b Q8_0 8192x128", GgmlType::Q8_0, 128, 8192),
         ("kda_q Q4_K 8192x4096", GgmlType::Q4K, 4096, 8192),
         ("router F32 288x4096", GgmlType::F32, 4096, 288),
+        ("attention Q4_0 2048x2304", GgmlType::Q4_0, 2304, 2048),
+        ("attention IQ4_XS 2048x2304", GgmlType::Iq4Xs, 2304, 2048),
+        ("attention IQ4_NL 2048x2304", GgmlType::Iq4Nl, 2304, 2048),
+        ("attention IQ2_XXS 2048x2304", GgmlType::Iq2Xxs, 2304, 2048),
     ];
     for (label, ty, cols, rows) in shapes {
         let ws: Vec<QWeight> = (0..4)
@@ -9627,13 +9631,52 @@ fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
                 one_row.extend(yi.to_f32().unwrap());
             }
             assert_close(&one_row, &want, tol, 1e-4);
+            let layout = GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
+            let mut bf16_want = None;
             for m in [1usize, 4, 5, 6, 7, 8] {
                 let y = zeros(&ctx, m * n);
                 run(&ctx, |p| gemv(&ctx, p, &w, &tx, &y, m).unwrap());
+                // Raw Q6_K uses exact integer weights and BF16 activations.
+                // Check that contract independently, then exercise the F32
+                // verification path on the very same inputs and tolerance.
+                if ty == GgmlType::Q6K
+                    && cmat_kquant_raw_partition(
+                        &ctx,
+                        &w,
+                        &[(&w, &y)],
+                        &tx,
+                        m,
+                        layout,
+                        n,
+                        GemvMode::Standard,
+                    )
+                    .is_some()
+                {
+                    let reference = bf16_want.get_or_insert_with(|| {
+                        let rounded: Vec<_> = x
+                            .iter()
+                            .map(|&v| half::bf16::from_f32(v).to_f32())
+                            .collect();
+                        dense_cpu(&wf, k, n, &rounded, GEMV_MAX_ROWS_WIDE, k)
+                    });
+                    assert_close(&y.to_f32().unwrap(), &reference[..m * n], tol, 1e-4);
+                    run(&ctx, |p| {
+                        gemv_dispatch(
+                            &ctx,
+                            p,
+                            &[(&w, &y)],
+                            &tx,
+                            m,
+                            layout,
+                            GemvMode::WideVerify,
+                        )
+                        .unwrap()
+                    });
+                }
                 let got = y.to_f32().unwrap();
                 assert_close(&got, &want[..m * n], tol, 1e-4);
                 // Matrix-unit GPUs take wide Q8_0 rows through `cmat`.
-                if ctx.matrix_units() {
+                if ctx.matrix_units() && ty == GgmlType::Q8_0 {
                     continue;
                 }
                 for (e, (a, b)) in got.iter().zip(&one_row).enumerate() {
@@ -9645,8 +9688,6 @@ fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
                         e % n
                     );
                 }
-                let layout =
-                    GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
                 let g16 = g16_gemv_name(&ctx, ty, k, m, n, layout, GemvMode::Standard);
                 if ctx.g16() {
                     // Q8_0 weights of 2048 rows take four rows a thread at m = 5..8.

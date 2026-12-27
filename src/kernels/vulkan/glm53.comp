@@ -63,7 +63,6 @@
 #define GLM53_NO_IQ2_XXS_DOT
 #endif
 #include "common.glsl"
-#include "glm53_quant.glsl"
 
 #define GLM53_MMAX 4u
 
@@ -127,6 +126,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq2_xxs_m7) || \
     defined(KERNEL_glm53_gemv_iq2_xxs_m8)
 #define GEMV_TYPE GLM53_IQ2_XXS
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_bf16_m1) || defined(KERNEL_glm53_gemv_bf16_m1_r2) || \
     defined(KERNEL_glm53_gemv_bf16_m2) || \
     defined(KERNEL_glm53_gemv_bf16_m3) || defined(KERNEL_glm53_gemv_bf16_m4) || \
@@ -154,6 +154,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_q4_0_m2) || \
     defined(KERNEL_glm53_gemv_q4_0_m3) || defined(KERNEL_glm53_gemv_q4_0_m4)
 #define GEMV_TYPE GLM53_Q4_0
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_q5_k_m1) || defined(KERNEL_glm53_gemv_q5_k_m1_r2) || \
     defined(KERNEL_glm53_gemv_q5_k_m2) || \
     defined(KERNEL_glm53_gemv_q5_k_m3) || defined(KERNEL_glm53_gemv_q5_k_m4) || \
@@ -177,6 +178,7 @@ float glm53_group_sum(float v, uint width) {
     defined(KERNEL_glm53_gemv_iq4_nl_m2) || \
     defined(KERNEL_glm53_gemv_iq4_nl_m3) || defined(KERNEL_glm53_gemv_iq4_nl_m4)
 #define GEMV_TYPE GLM53_IQ4_NL
+#define GLM53_EXACT_GEMV_WEIGHTS
 #elif defined(KERNEL_glm53_gemv_iq2_s_m1) || \
     defined(KERNEL_glm53_gemv_iq2_s_m2) || \
     defined(KERNEL_glm53_gemv_iq2_s_m3) || defined(KERNEL_glm53_gemv_iq2_s_m4)
@@ -205,7 +207,11 @@ float glm53_group_sum(float v, uint width) {
 #elif defined(KERNEL_glm53_gemv_iq4_xs_m1) || defined(KERNEL_glm53_gemv_iq4_xs_m2) || \
     defined(KERNEL_glm53_gemv_iq4_xs_m3) || defined(KERNEL_glm53_gemv_iq4_xs_m4)
 #define GEMV_TYPE GLM53_IQ4_XS
+#define GLM53_EXACT_GEMV_WEIGHTS
 #endif
+
+#include "glm53_quant.glsl"
+
 #ifdef GEMV_TYPE
 #if defined(KERNEL_glm53_gemv_q8_0_m1) || \
     defined(KERNEL_glm53_gemv_q4_k_m1) || defined(KERNEL_glm53_gemv_q4_k_m1_r2) || \
