@@ -2150,6 +2150,28 @@ pub(crate) fn try_tiled_q4_k_kv(
     Ok(true)
 }
 
+/// Both Glimmer tree heads project the base weight without a LoRA pass.
+/// Leave the output barrier to the caller so the assistant can still
+/// schedule its independent hidden projection alongside these logits.
+#[cfg(target_os = "linux")]
+pub(crate) fn glimmer_tree_head(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    weight: &QWeight,
+    x: &Tensor,
+    logits: &Tensor,
+    m: usize,
+    scratch: Option<&Tensor>,
+) -> Result<()> {
+    let sets = [(weight, logits)];
+    if let Some(s) = scratch
+        && try_packed_q4_k_verify(ctx, pass, &sets, x, s, m)?
+    {
+        return Ok(());
+    }
+    GemvMode::WideVerify.sets_chunked(ctx, pass, &sets, x, m)
+}
+
 /// ContextCopy and packed linear verification bypass the tree executor,
 /// but their wide projections have exactly the same reduction. Never use
 /// the packed BF16 operand in Standard mode, where raw K-quant kernels can
@@ -2178,9 +2200,8 @@ pub(crate) fn try_glimmer_verify(
         && try_packed_q4_k_verify(ctx, pass, sets, x, scratch, m)?)
 }
 
-/// The target and tree assistant project the base vocabulary weight without
-/// a LoRA pass. The caller orders the logits so the assistant can schedule
-/// its independent hidden projection alongside them.
+/// The linear target head shares the wide tree projection. Preserve
+/// the original direct path for Standard mode and narrow groups.
 pub(crate) fn glimmer_head(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -2192,12 +2213,14 @@ pub(crate) fn glimmer_head(
 ) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     let _ = scratch;
-    let sets = [head];
     #[cfg(target_os = "linux")]
-    if try_glimmer_verify(ctx, pass, &sets, x, scratch, m, mode)? {
-        return Ok(());
+    if mode == GemvMode::WideVerify
+        && (GEMV_MAX_ROWS_WIDE + 1..=GEMV_MAX_ROWS_VERIFY).contains(&m)
+    {
+        let packed = crate::env_tuning::knobs().glimmer_pack_verify.then_some(scratch);
+        return glimmer_tree_head(ctx, pass, head.0, x, head.1, m, packed);
     }
-    mode.sets_chunked(ctx, pass, &sets, x, m)
+    mode.sets_chunked(ctx, pass, &[head], x, m)
 }
 
 /// Pack the same BF16 matrix operand once for all output tiles of a wide
