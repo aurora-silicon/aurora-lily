@@ -1710,14 +1710,6 @@ impl GlimmerGraphExec {
         if self.max_batch_rows() > 0 { VERIFY } else { 0 }
     }
 
-    pub(crate) fn verify_rows_at(
-        &self,
-        sc: &GlimmerGraphBatchScratch,
-        _end: usize,
-    ) -> usize {
-        self.max_verify_batch_rows(sc)
-    }
-
     pub(crate) fn max_verify_block_drafts(&self) -> usize {
         if self.max_batch_rows() > 0 { VERIFY - 1 } else { 0 }
     }
@@ -1812,9 +1804,11 @@ impl GlimmerGraphExec {
         GlimmerGraphScratch::new(ctx, self)
     }
 
+    /// Glimmer sizes the fixed decode batch independently of context capacity.
     pub(crate) fn new_batch_scratch(
         &self,
         ctx: &MetalContext,
+        _capacity: usize,
     ) -> Result<GlimmerGraphBatchScratch> {
         GlimmerGraphBatchScratch::new(ctx, self)
     }

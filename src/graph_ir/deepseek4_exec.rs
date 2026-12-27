@@ -1841,13 +1841,6 @@ impl Ds4GraphExec {
         if self.max_batch_rows() == 0 { 0 } else { sc.verify_rows().min(EXACT_ROWS) }
     }
 
-    /// Maximum packed verification rows usable when the furthest key ends at
-    /// `_end` (matching `Scheduling::verify_rows_at`).
-    #[allow(dead_code)]
-    pub(crate) fn verify_rows_at(&self, sc: &Ds4GraphScratch, _end: usize) -> usize {
-        self.max_verify_batch_rows(sc)
-    }
-
     /// Maximum drafts per block in a packed verification pass (matching
     /// `Scheduling::max_verify_block_drafts`).
     #[allow(dead_code)]

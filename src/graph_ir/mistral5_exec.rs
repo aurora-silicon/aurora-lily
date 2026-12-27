@@ -3211,16 +3211,6 @@ impl Mistral5GraphExec {
         sc.batch_replay.as_ref().map_or(0, |t| 2 * (t.numel() / RECURRENT))
     }
 
-    /// Packed verification rows available at furthest key end `end`.
-    #[allow(dead_code)]
-    pub(crate) fn verify_rows_at(
-        &self,
-        sc: &Mistral5GraphScratch,
-        _end: usize,
-    ) -> usize {
-        self.max_verify_batch_rows(sc)
-    }
-
     /// Maximum draft tokens per request inside a packed verification batch.
     #[allow(dead_code)]
     pub(crate) fn max_verify_block_drafts(&self) -> usize {

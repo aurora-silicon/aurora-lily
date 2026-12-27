@@ -2099,6 +2099,8 @@ pub(super) struct RowAttnScratch {
 /// small-batch `PrefillScratch` so [`Qwen4ExpGraphExec::encode_batch_layout`]
 /// never allocates.
 pub(crate) struct Qwen4ExpGraphBatchScratch {
+    /// Only a batched DFlash2 target owns a drafter and pending verify blocks.
+    pub(super) draft: Option<Box<Qwen4BatchDraftScratch>>,
     pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Qwen4ExpGraphScratch,
     pub(crate) sync: StepSync,
@@ -2164,6 +2166,7 @@ impl Qwen4ExpGraphBatchScratch {
             sync: StepSync::new(ctx)?,
             prefill,
             row_attn,
+            draft: exec.new_batch_draft_scratch(ctx)?,
         })
     }
 

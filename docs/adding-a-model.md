@@ -27,7 +27,11 @@ through the [adapter](../src/graph_ir/engine.rs).
 3. Account for persistent and transient buffers separately. Glimmer's
    `session_cost` charges global KV by capacity, local KV by allocated ring
    slots and assistant KV only for assisted loads. Test the fitted and
-   resident cases before advertising batch widths.
+   resident cases before advertising batch widths. Implement
+   `new_batch_scratch(ctx, capacity)` on the executor. The typed inventory
+   calls it with the capped context size. Keep optional buffers with their
+   owner, as Qwen4 does for DFlash2. Glimmer uses a fixed batch allocation
+   and can ignore the size.
 4. Trace one real request through [prefill](../src/graph_ir/engine/prefill.rs),
    [decode](../src/graph_ir/engine/decode.rs) and
    [speculation](../src/graph_ir/engine/speculation.rs). Check where inputs

@@ -12,7 +12,6 @@ use crate::engine::{
 };
 #[cfg(test)]
 use crate::graph_ir::inkling2_exec::{Inkling2GraphSnapshot, Inkling2GraphState};
-use crate::graph_ir::qwen4exp_exec::Qwen4BatchDraftScratch;
 use crate::graph_ir::runner::{
     ExecScratch, GenericMtpSnapshot, GraphSpecScratch, GraphSpecState, LoadedGraph,
     MAX_BATCH_ROWS,
@@ -559,7 +558,6 @@ impl GenericGraphScratch {
 /// Reusable per-engine buffers and sampler state for [`GraphModel`].
 pub struct GraphScratch {
     pub(super) inner: GraphScratchInner,
-    pub(super) qwen4_batch_draft: Option<Box<Qwen4BatchDraftScratch>>,
 }
 
 impl GraphScratch {
@@ -714,38 +712,12 @@ pub(super) fn new_scratch_with_capacity(
     capacity_tokens: usize,
 ) -> Result<GraphScratch> {
     let cap = capacity_tokens.min(model.max_seq);
-    let inner = match &model.backend {
-        GraphBackend::Generic(graph) => GraphScratchInner::Generic(Box::new(
-            GenericGraphScratch::new(ctx, graph, cap, model.gpu_batch)?,
-        )),
-        GraphBackend::Gemma4(exec) => {
-            GraphScratchInner::Gemma4(Box::new(exec.new_batch_scratch(ctx, cap)?))
-        }
-        GraphBackend::Glimmer(exec) => {
-            GraphScratchInner::Glimmer(Box::new(exec.new_batch_scratch(ctx)?))
-        }
-        GraphBackend::Glm53(exec) => {
-            GraphScratchInner::Glm53(Box::new(exec.new_batch_scratch(ctx, cap)?))
-        }
-        GraphBackend::Ds4(exec) => {
-            GraphScratchInner::Ds4(Box::new(exec.new_batch_scratch(ctx, cap)?))
-        }
-        GraphBackend::Qwen4Exp(exec) => {
-            GraphScratchInner::Qwen4Exp(Box::new(exec.new_batch_scratch(ctx, cap)?))
-        }
-        GraphBackend::Inkling2(exec) => {
-            GraphScratchInner::Inkling2(Box::new(exec.new_batch_scratch(ctx, cap)?))
-        }
-        #[cfg(target_os = "linux")]
-        GraphBackend::Mistral5(exec) => {
-            GraphScratchInner::Mistral5(Box::new(exec.new_batch_scratch(ctx, cap)?))
-        }
-    };
-    let qwen4_batch_draft = match &model.backend {
-        GraphBackend::Qwen4Exp(exec) => exec.new_batch_draft_scratch(ctx)?,
-        _ => None,
-    };
-    Ok(GraphScratch { inner, qwen4_batch_draft })
+    let inner = map_backend_to!(
+        &model.backend, GraphScratchInner,
+        generic: |graph| GenericGraphScratch::new(ctx, graph, cap, model.gpu_batch)?,
+        other: |exec| exec.new_batch_scratch(ctx, cap)?
+    );
+    Ok(GraphScratch { inner })
 }
 
 #[cfg(test)]

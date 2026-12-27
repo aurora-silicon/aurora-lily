@@ -58,7 +58,7 @@ fn batch_verify_max_rows_env() -> usize {
 /// and grows lazily on the first wide (`> 16` rows) batch verify so single-
 /// stream `m = 1..=16` uses zero extra scratch. `verify_logits` stays bounded
 /// to `<= 16` rows and wide passes chunk the F32 LM-head projection.
-pub(crate) struct Qwen4BatchDraftScratch {
+pub(super) struct Qwen4BatchDraftScratch {
     max_verify_rows: usize,
     df_batch: DFlash2BatchScratch,
     slot_dists: Vec<DraftDists>,
@@ -454,7 +454,7 @@ fn slice_prefill_for_attn(
 impl Qwen4ExpGraphExec {
     /// Allocates [`Qwen4BatchDraftScratch`] when DFlash2 and GPU batching are
     /// both active on this executor.
-    pub(crate) fn new_batch_draft_scratch(
+    pub(super) fn new_batch_draft_scratch(
         &self,
         ctx: &MetalContext,
     ) -> Result<Option<Box<Qwen4BatchDraftScratch>>> {
@@ -488,9 +488,8 @@ impl Qwen4ExpGraphExec {
     pub(crate) fn max_verify_batch_rows(
         &self,
         bs: &Qwen4ExpGraphBatchScratch,
-        batch_sc: Option<&Qwen4BatchDraftScratch>,
     ) -> usize {
-        let Some(bsc) = batch_sc else {
+        let Some(bsc) = bs.draft.as_deref() else {
             return 0;
         };
         if self.dflash2.is_none()
@@ -510,15 +509,6 @@ impl Qwen4ExpGraphExec {
             if can_grow { bsc.max_verify_rows } else { sp.verify_rows }
         });
         bsc.max_verify_rows.min(aux_cap).min(spec_cap)
-    }
-
-    pub(crate) fn verify_rows_at(
-        &self,
-        bs: &Qwen4ExpGraphBatchScratch,
-        batch_sc: Option<&Qwen4BatchDraftScratch>,
-        _end: usize,
-    ) -> usize {
-        self.max_verify_batch_rows(bs, batch_sc)
     }
 
     pub(crate) fn max_verify_block_drafts(&self) -> usize {
@@ -555,25 +545,11 @@ impl Qwen4ExpGraphExec {
     /// one shared GPU pass (5 assistant layers + 1 `lm_head` read) and
     /// allocates verify rows across the batch via
     /// [`crate::spec::control::allocate_batched_dflash2_budget`].
+    /// The optional (spare rows, batch width) budget includes copy-only peers.
     pub(crate) fn draft_initial_batch(
         &self,
         ctx: &MetalContext,
         bs: &Qwen4ExpGraphBatchScratch,
-        batch_sc: Option<&mut Qwen4BatchDraftScratch>,
-        requests: &mut [DraftRequest<'_, Qwen4ExpGraphState>],
-    ) -> Result<Option<Vec<Vec<u32>>>> {
-        self.draft_initial_batch_with_budget(ctx, bs, batch_sc, requests, None)
-    }
-
-    /// Like [`Self::draft_initial_batch`], with an optional `(spare, batch_width)`
-    /// budget from the caller so mixed copy/neural or `left == 1` batches
-    /// allocate strictly inside the true remaining verify rows and scale step
-    /// cost by the full batch width.
-    pub(crate) fn draft_initial_batch_with_budget(
-        &self,
-        ctx: &MetalContext,
-        bs: &Qwen4ExpGraphBatchScratch,
-        batch_sc: Option<&mut Qwen4BatchDraftScratch>,
         requests: &mut [DraftRequest<'_, Qwen4ExpGraphState>],
         budget: Option<(usize, usize)>,
     ) -> Result<Option<Vec<Vec<u32>>>> {
@@ -583,7 +559,7 @@ impl Qwen4ExpGraphExec {
         let Some(df) = self.dflash2.as_deref() else {
             return Ok(None);
         };
-        let Some(bsc) = batch_sc else {
+        let Some(bsc) = bs.draft.as_deref() else {
             return Ok(None);
         };
         let max_slots = self.max_batch_rows().min(scheduling::DEFAULT_MAX_BATCH);
@@ -627,7 +603,7 @@ impl Qwen4ExpGraphExec {
             return Ok(None);
         }
 
-        let total_rows = self.max_verify_batch_rows(bs, Some(bsc));
+        let total_rows = self.max_verify_batch_rows(bs);
         let (raw_spare, batch_width) = match budget {
             Some((spare, width)) => {
                 let bw = width.max(requests.len());
@@ -1367,11 +1343,12 @@ impl Qwen4ExpGraphExec {
         &self,
         ctx: &MetalContext,
         bs: &mut Qwen4ExpGraphBatchScratch,
-        batch_sc: Option<&mut Qwen4BatchDraftScratch>,
         blocks: &mut [VerifyBlock<'_, Qwen4ExpGraphState>],
     ) -> Result<Vec<u32>> {
-        let max_rows = self.max_verify_batch_rows(bs, batch_sc.as_deref());
-        let bsc = batch_sc
+        let max_rows = self.max_verify_batch_rows(bs);
+        let bsc = bs
+            .draft
+            .as_deref_mut()
             .context("Qwen4Exp verify_batch requires Qwen4BatchDraftScratch")?;
         let df = self
             .dflash2
@@ -2022,7 +1999,8 @@ impl Qwen4ExpGraphExec {
                     ok = false;
                     break;
                 }
-                let Some(s) = bs.sampler_at(b.row.slot) else {
+                let Some(s) = rows::BatchScratch::sampler_at(&bs.core, b.row.slot)
+                else {
                     ok = false;
                     break;
                 };
@@ -2072,13 +2050,15 @@ impl Qwen4ExpGraphExec {
                         for (b, meta) in blocks.iter().zip(&bsc.pending_blocks) {
                             let idx = meta.offset + local;
                             if local < meta.len && idx >= r0 && idx < r0 + rc {
-                                let sampler =
-                                    bs.sampler_at(b.row.slot).ok_or_else(|| {
-                                        anyhow::anyhow!(
-                                            "missing batch sampler {}",
-                                            b.row.slot
-                                        )
-                                    })?;
+                                let sampler = rows::BatchScratch::sampler_at(
+                                    &bs.core, b.row.slot,
+                                )
+                                .ok_or_else(|| {
+                                    anyhow::anyhow!(
+                                        "missing batch sampler {}",
+                                        b.row.slot
+                                    )
+                                })?;
                                 let local_row = idx - r0;
                                 sample_f32(
                                     ctx,
@@ -2144,7 +2124,6 @@ impl Qwen4ExpGraphExec {
         &self,
         ctx: &MetalContext,
         bs: &mut Qwen4ExpGraphBatchScratch,
-        batch_sc: Option<&mut Qwen4BatchDraftScratch>,
         block: &mut VerifyBlock<'_, Qwen4ExpGraphState>,
         offset: usize,
         draws: &[u32],
@@ -2157,8 +2136,10 @@ impl Qwen4ExpGraphExec {
             draws.len(),
             block.drafts.len()
         );
-        let bsc =
-            batch_sc.context("finish_verify_block requires Qwen4BatchDraftScratch")?;
+        let bsc = bs
+            .draft
+            .as_deref_mut()
+            .context("finish_verify_block requires Qwen4BatchDraftScratch")?;
         let meta_pos = bsc
             .pending_blocks
             .iter()
@@ -2323,7 +2304,7 @@ impl Qwen4ExpGraphExec {
             pst.hist = NgramHasher::advance(before, &meta.tokens[..kept]);
         }
         if block.row.draw.params.uses_penalties() && kept < draws.len() {
-            bs.sampler_at(block.row.slot)
+            rows::BatchScratch::sampler_at(&bs.core, block.row.slot)
                 .ok_or_else(|| {
                     anyhow::anyhow!("missing batch sampler {}", block.row.slot)
                 })?

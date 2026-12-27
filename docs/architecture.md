@@ -49,7 +49,10 @@ and usage accounting.
 
 The [adapter](../src/graph_ir/engine.rs) declares each executor with its
 state, batch scratch and snapshot. The generated matches keep those four
-types paired. The modules in [engine/](../src/graph_ir/engine/) follow the
+types paired and construct each exact executor’s batch scratch. Optional
+draft buffers belong to the executor that uses them. Packed verification
+usually has a fixed row limit. Gemma also checks the available rows at
+the furthest key position, which can reduce that limit. The modules in [engine/](../src/graph_ir/engine/) follow the
 lifetime of a request.
 
 | When | Responsibility |
