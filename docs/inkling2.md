@@ -126,6 +126,13 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   (on tight-RAM Linux laptops, streamed reads default to `POSIX_FADV_DONTNEED`
   and auto-ANE takes only the memory above 75% expert residency, skipping
   when there is none, unless `LILY_ANE_PREFILL` is set).
+  For a near-resident GGUF, automatic placement can concentrate the
+  shortfall in one quantization bucket if it retains at least 7/8 of its
+  experts. Single-token decode records each visit's routed IDs separately
+  in prompt scratch. Fully pinned buckets share the next CPU cache wait,
+  with a final wait before scratch reuse. Multi-row passes and expert
+  tracing retain a wait per visit. Explicit `--expert-slots` keeps the
+  proportional slot split.
 - Unsloth GGUFs store the loop controllers in F32 although every value is
   exactly BF16. The loader repacks each looped layer whose 12 controller
   tensors pass that check to BF16 and leaves their F32 ranges unmapped

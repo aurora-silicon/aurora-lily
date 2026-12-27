@@ -3,6 +3,45 @@
 
 use super::*;
 
+/// When just short of full residency, put the deficit in the bucket
+/// visited least often that can still keep at least seven eighths of its
+/// experts. That caps extra LRU pressure in return for fewer decode waits.
+/// Charge each slot at its own byte size, rounding the shortage up.
+pub(super) fn pack_expert_slots(
+    buckets: &[crate::experts::expert_store::GgufBucketSpec],
+    experts: usize,
+    schedule: &[(usize, usize, usize)],
+    slots: &mut [usize],
+) {
+    let shortfall: u64 = buckets
+        .iter()
+        .zip(slots.iter())
+        .map(|(b, &n)| (b.layers.len() * experts - n) as u64 * b.slice_bytes() as u64)
+        .sum();
+    if shortfall == 0 || buckets.len() < 2 {
+        return;
+    }
+    let choice = buckets
+        .iter()
+        .enumerate()
+        .filter_map(|(i, b)| {
+            let missing = shortfall.div_ceil(b.slice_bytes() as u64) as usize;
+            if b.layers.len() < 2 || missing > b.layers.len() * experts / 8 {
+                return None;
+            }
+            let visits =
+                schedule.iter().filter(|&&(_, p, _)| b.layers.contains(&p)).count();
+            Some((visits, missing, i))
+        })
+        .min();
+    if let Some((_, missing, i)) = choice {
+        for (slot, b) in slots.iter_mut().zip(buckets) {
+            *slot = b.layers.len() * experts;
+        }
+        slots[i] -= missing;
+    }
+}
+
 fn view_f32(mapped: &Mapped, name: &str) -> Result<Tensor> {
     let (buf, at, info) = mapped.get(name)?;
     ensure!(info.ty == GgmlType::F32, "tensor {name} expected F32, got {:?}", info.ty);
@@ -2930,7 +2969,7 @@ impl Inkling2GraphExec {
                 full_rows: self.prefill_rows,
                 max_seq: options.session_context.map(|s| s.max_seq),
             };
-            let slots = slab.slots(
+            let mut slots = slab.slots(
                 &store,
                 self,
                 |m, rows| {
@@ -2940,6 +2979,17 @@ impl Inkling2GraphExec {
                 },
                 |m, tokens| m.session_peak(capacity_cap(tokens), checkpoints) as u64,
             )?;
+            if explicit_slots.is_none()
+                && self.prefill_rows >= self.schedule.len()
+                && std::env::var_os("LILY_EXPERT_TRACE").is_none()
+            {
+                pack_expert_slots(
+                    store.buckets(),
+                    store.experts(),
+                    &self.schedule,
+                    &mut slots,
+                );
+            }
             let cache = ExpertCacheBuilder::from_options(model_path, options)
                 .build_fused(
                     ctx,

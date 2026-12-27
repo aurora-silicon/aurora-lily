@@ -1576,6 +1576,9 @@ pub(crate) struct Inkling2GraphScratch {
     ffn_normed: Tensor,
     router_logits: Tensor,
     exp_ids: Tensor,
+    /// Single-row routing can reuse the prompt allocation with one
+    /// non-overlapping view per visit, including repeated physical layers.
+    decode_routes: Vec<(Tensor, usize)>,
     moe_slots: Option<Tensor>,
     moe_gu_scale_rk: Option<Tensor>,
     moe_dn_scale_rk: Option<Tensor>,
@@ -1598,6 +1601,22 @@ pub(crate) struct Inkling2GraphScratch {
     embed_staging: Option<Tensor>,
     tok_embd_paged: Option<Arc<crate::gguf::embed::PagedEmbed>>,
     vocab: usize,
+}
+
+/// Count forward to the next visit that must resolve its experts. Always
+/// wait at the final visit so the worker finishes reading before scratch
+/// is reused, including when the entire slab fits.
+fn route_delays(
+    schedule: &[(usize, usize, usize)],
+    fixed: impl Fn(usize) -> bool,
+) -> Vec<usize> {
+    let mut delays = vec![0; schedule.len()];
+    for i in (0..schedule.len().saturating_sub(1)).rev() {
+        if fixed(schedule[i].1) {
+            delays[i] = delays[i + 1] + 1;
+        }
+    }
+    delays
 }
 
 impl Inkling2GraphScratch {
@@ -1729,6 +1748,20 @@ impl Inkling2GraphScratch {
             ctx.matrix_units() && h.is_multiple_of(64) && ff.is_multiple_of(64),
             exec.layers.iter().any(LayerW::slotted_with_scales),
         );
+        let exp_ids = Tensor::zeros(ctx, &[r * k_exp], DType::U32)?;
+        let mut decode_routes = Vec::new();
+        if let Some(cache) = &exec.expert_cache
+            && r >= exec.schedule.len()
+            && std::env::var_os("LILY_EXPERT_TRACE").is_none()
+        {
+            let delays = route_delays(&exec.schedule, |ip| cache.fixed_gguf_layer(ip));
+            if delays.iter().any(|&d| d > 0) {
+                for (i, delay) in delays.into_iter().enumerate() {
+                    decode_routes.push((exp_ids.view(i * k_exp, &[k_exp])?, delay));
+                }
+            }
+        }
+
         let max_group_tiles = (r * k_exp).div_ceil(32) + cfg.n_expert + 1;
         let moe_group_tiles =
             Some(Tensor::zeros(ctx, &[3 * max_group_tiles], DType::U32)?);
@@ -1868,7 +1901,8 @@ impl Inkling2GraphScratch {
             wo_out: Tensor::zeros(ctx, &[r, h], DType::F32)?,
             ffn_normed: Tensor::zeros(ctx, &[r, h], DType::F32)?,
             router_logits: Tensor::zeros(ctx, &[r, cfg.n_expert], DType::F32)?,
-            exp_ids: Tensor::zeros(ctx, &[r * k_exp], DType::U32)?,
+            exp_ids,
+            decode_routes,
             moe_slots: exec
                 .expert_cache
                 .is_some()

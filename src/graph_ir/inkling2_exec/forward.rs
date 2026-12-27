@@ -2320,6 +2320,16 @@ impl Inkling2GraphExec {
                 rows,
             )?;
             cp.memory_barrier()?;
+            // Owned passes can split at a visit boundary. Keep all
+            // deferred reads inside one borrowed, single-row pass.
+            let (route_ids, delay) = if rows == 1
+                && !fp.is_owned()
+                && let Some((view, delay)) = sc.decode_routes.get(visit_idx)
+            {
+                (view, *delay)
+            } else {
+                (&sc.exp_ids, 0)
+            };
             if fused_router_bucket {
                 let gx_down =
                     if matches!(layer.down_exps.ty, GgmlType::Nvfp4 | GgmlType::Q8_0) {
@@ -2350,7 +2360,7 @@ impl Inkling2GraphExec {
                     cp,
                     &sc.router_logits,
                     layer.exp_probs_b.as_ref(),
-                    &sc.exp_ids,
+                    route_ids,
                     &sc.exp_w,
                     rows,
                     self.cfg.n_expert,
@@ -2362,10 +2372,12 @@ impl Inkling2GraphExec {
                     && layer.slot_of.is_some()
                 {
                     let link = cache.link();
-                    let seq = link.enqueue(ip, &sc.exp_ids, rows_k);
+                    let seq = link.enqueue_after(ip, route_ids, rows_k, delay);
                     cp.on_abandon(link.canceller(seq));
-                    cp.signal_event(&link.routed, seq)?;
-                    cp.wait_event(&link.ready, seq)?;
+                    if delay == 0 {
+                        cp.signal_event(&link.routed, seq)?;
+                        cp.wait_event(&link.ready, seq)?;
+                    }
                 }
             }
 
@@ -2406,7 +2418,7 @@ impl Inkling2GraphExec {
                         ik::moe_remap_slots_scales(
                             ctx,
                             cp,
-                            &sc.exp_ids,
+                            route_ids,
                             slot_of,
                             layer.gate_up_scale.as_ref(),
                             layer.down_scale.as_ref(),

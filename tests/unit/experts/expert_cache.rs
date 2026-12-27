@@ -37,7 +37,14 @@ fn service() -> Arc<Service> {
 fn enqueue(service: &Service, seqs: impl IntoIterator<Item = u64>) {
     let mut queue = service.requests.lock().unwrap();
     for seq in seqs {
-        queue.push_back(Request { seq, layer: 0, ids: 0, count: 10, pos: None });
+        queue.push_back(Request {
+            seq,
+            signal_seq: seq,
+            layer: 0,
+            ids: 0,
+            count: 10,
+            pos: None,
+        });
     }
 }
 

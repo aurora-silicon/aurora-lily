@@ -43,3 +43,39 @@ fn situ_out_holds_every_run_off_the_matrix_unit_route() {
     // The usual matrix-unit load keeps the small buffer.
     assert_eq!(situ_out_rows(PREFILL_CHUNK, true, false), ATTN_SPLIT_MAX_ROWS);
 }
+
+#[test]
+fn resident_visits_share_only_the_next_wait_in_this_pass() {
+    let schedule = [(0, 0, 0), (1, 1, 0), (2, 2, 0), (3, 1, 1), (4, 2, 1), (5, 3, 0)];
+    assert_eq!(route_delays(&schedule, |ip| ip != 2), [2, 1, 0, 1, 0, 0]);
+    assert_eq!(route_delays(&schedule, |_| true), [5, 4, 3, 2, 1, 0]);
+    assert_eq!(route_delays(&schedule, |_| false), [0; 6]);
+    assert_eq!(route_delays(&schedule[..1], |_| true), [0]);
+}
+
+#[test]
+fn tiered_expert_placement_respects_bytes_visits_and_minimum_residency() {
+    use crate::experts::expert_store::GgufBucketSpec;
+    let bucket = |layers, bytes| GgufBucketSpec {
+        gate_ty: GgmlType::Q8_0,
+        up_ty: GgmlType::Q8_0,
+        down_ty: GgmlType::Q8_0,
+        gate_cols: 32,
+        down_cols: 32,
+        region_lens: [bytes, 0, 1],
+        layers,
+    };
+    let buckets = [bucket(vec![0, 1], 4), bucket(vec![2, 3], 2), bucket(vec![4], 31)];
+    let schedule =
+        [(0, 0, 0), (1, 1, 0), (2, 0, 1), (3, 1, 1), (4, 2, 0), (5, 3, 0), (6, 4, 0)];
+    let place = |mut slots: [usize; 3]| {
+        load::pack_expert_slots(&buckets, 16, &schedule, &mut slots);
+        slots
+    };
+    // Eight bytes need three slots in the less frequently visited bucket.
+    assert_eq!(place([31, 31, 16]), [32, 29, 16]);
+    // Thirteen bytes would remove more than one eighth of that bucket.
+    assert_eq!(place([30, 31, 16]), [29, 32, 16]);
+    assert_eq!(place([26, 26, 16]), [26, 26, 16]);
+    assert_eq!(place([32, 32, 16]), [32, 32, 16]);
+}

@@ -7675,3 +7675,44 @@ fn moe_grouped_mu_i8_matches_cpu_splash_ref() {
         }
     }
 }
+
+#[test]
+fn deferred_remap_keeps_raw_ids_for_validation() -> Result<()> {
+    let ctx = ctx();
+    let ids = [2u32, 0, 1, u32::MAX];
+    let slots = [8u32, 3, 1];
+    let gu = [0.25, 0.5, 2.0];
+    let dn = [1.5, 3.5, 0.5];
+    let n = ids.len();
+    let storage = Tensor::zeros(&ctx, &[2 * n], DType::U32)?;
+    let view = storage.view(n, &[n])?;
+    view.write_bytes(bytemuck::cast_slice(&ids))?;
+    let table =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&slots), &[3], DType::U32)?;
+    let gu_scale = Tensor::from_f32(&ctx, &gu, &[3])?;
+    let dn_scale = Tensor::from_f32(&ctx, &dn, &[3])?;
+    let out = Tensor::zeros(&ctx, &[n], DType::U32)?;
+    let out_gu = Tensor::zeros(&ctx, &[n], DType::F32)?;
+    let out_dn = Tensor::zeros(&ctx, &[n], DType::F32)?;
+    let pass = ctx.begin()?;
+    moe_remap_slots_scales(
+        &ctx,
+        &pass,
+        &view,
+        &table,
+        Some(&gu_scale),
+        Some(&dn_scale),
+        &out,
+        &out_gu,
+        &out_dn,
+        n,
+    )?;
+    pass.commit_wait()?;
+    let indices = ids.map(|e| if e == u32::MAX { 0 } else { e as usize });
+    assert_eq!(out.to_u32()?, indices.map(|e| slots[e]));
+    assert_eq!(out_gu.to_f32()?, indices.map(|e| gu[e]));
+    assert_eq!(out_dn.to_f32()?, indices.map(|e| dn[e]));
+    assert_eq!(view.to_u32()?, ids);
+    assert_eq!(storage.view(0, &[n])?.to_u32()?, vec![0; n]);
+    Ok(())
+}

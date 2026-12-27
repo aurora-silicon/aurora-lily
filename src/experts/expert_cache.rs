@@ -447,6 +447,9 @@ pub const NONE: u32 = u32::MAX;
 #[derive(Clone, Copy)]
 struct Request {
     seq: u64,
+    /// Immutable GGUF buckets can share a later visit's handshake. Keep
+    /// individual sequence numbers for cancellation, usage and promotion.
+    signal_seq: u64,
     layer: usize,
     ids: usize,
     count: usize,
@@ -747,10 +750,24 @@ impl ExpertCacheLink {
     /// `ready` with. Sequence numbers rise in encode order, which is the
     /// queue's execution order.
     pub fn enqueue(&self, layer: usize, ids: &Tensor, count: usize) -> u64 {
+        self.enqueue_after(layer, ids, count, 0)
+    }
+
+    /// Delays the signal by `later` visits in this pass. The caller must
+    /// keep these IDs separate until that wait and defer only fully pinned
+    /// GGUF buckets. Each visit still registers its own cancellation hook.
+    pub(crate) fn enqueue_after(
+        &self,
+        layer: usize,
+        ids: &Tensor,
+        count: usize,
+        later: usize,
+    ) -> u64 {
         let seq = self.next_seq.get() + 1;
         self.next_seq.set(seq);
         let request = Request {
             seq,
+            signal_seq: seq + later as u64,
             layer,
             ids: ids.contents_ptr() as usize,
             count,
@@ -1171,6 +1188,19 @@ impl ExpertCache {
 
     pub fn n_slots(&self) -> usize {
         self.n_slots
+    }
+
+    /// Initial fill pins a whole quantization bucket permanently when
+    /// every expert fits. Borrowed slots can be reclaimed after fill, so
+    /// slab capacity alone cannot prove residency with borrowing active.
+    pub(crate) fn fixed_gguf_layer(&self, layer: usize) -> bool {
+        let CacheSlab::Gguf { buckets, layer_bucket } = &self.slab else {
+            return false;
+        };
+        let bucket = &buckets[layer_bucket[layer].0];
+        self.worker.is_some()
+            && !self.borrow_active
+            && bucket.n_slots == bucket.layers.len() * self.experts
     }
 
     pub fn layers(&self) -> usize {
@@ -3191,7 +3221,7 @@ fn serve_gguf(
         let decode = request.count <= DECODE_IDS;
         let mut spins = 0u32;
         let mut cancelled = false;
-        while routed.signaled_value() < request.seq {
+        while routed.signaled_value() < request.signal_seq {
             spins += 1;
             if spins.is_multiple_of(4096) {
                 if service.stop.load(Ordering::Acquire) {
@@ -3280,7 +3310,7 @@ fn serve_gguf(
         if decode {
             service.decode_misses.fetch_add(missed as u64, Ordering::Relaxed);
         }
-        if routed.signaled_value() > request.seq
+        if routed.signaled_value() > request.signal_seq
             && service.released.fetch_add(1, Ordering::Relaxed) == 0
         {
             eprintln!(
@@ -3294,7 +3324,9 @@ fn serve_gguf(
         if waits && let Some(w) = warmer.as_ref() {
             w.release();
         }
-        ready.signal(request.seq);
+        if request.seq == request.signal_seq {
+            ready.signal(request.seq);
+        }
         if let Some(t) = trace.as_mut() {
             let ready_ns = t.now();
             t.layer(LayerTiming {
