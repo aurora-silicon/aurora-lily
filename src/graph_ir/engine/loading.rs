@@ -149,10 +149,11 @@ impl GraphModel {
         } else {
             0
         };
-        let prefill_chunk = graph.prefill_chunk_rows();
         let spec = graph.spec.clone();
+        let backend = GraphBackend::Generic(Box::new(graph));
+        let prefill_chunk = backend.max_prefill_chunk();
         Self {
-            backend: GraphBackend::Generic(Box::new(graph)),
+            backend,
             spec,
             max_seq,
             prefill_chunk,
@@ -162,106 +163,28 @@ impl GraphModel {
         }
     }
 
-    fn from_gemma4(exec: Gemma4GraphExec, spec: ModelGraphSpec) -> Self {
-        let max_seq = exec.context_cap();
-        let prefill_chunk = exec.prefill_rows();
-        let gpu_batch = exec.max_batch_rows() > 0;
+    fn from_exact(backend: GraphBackend, spec: ModelGraphSpec) -> Self {
+        let (max_seq, gpu_decode) = match &backend {
+            GraphBackend::Generic(_) => {
+                unreachable!("from_exact called with generic backend")
+            }
+            GraphBackend::Gemma4(exec) => (exec.context_cap(), true),
+            GraphBackend::Glimmer(exec) => (exec.max_seq(), exec.is_canonical()),
+            GraphBackend::Glm53(exec) => (exec.context_cap(), true),
+            GraphBackend::Ds4(exec) => (exec.max_seq(), true),
+            GraphBackend::Qwen4Exp(exec) => {
+                (exec.context_cap(), !exec.uses_adaptive_decode())
+            }
+            GraphBackend::Inkling2(exec) => (exec.context_cap(), true),
+            #[cfg(target_os = "linux")]
+            GraphBackend::Mistral5(exec) => {
+                (exec.max_seq(), !exec.uses_adaptive_decode())
+            }
+        };
+        let prefill_chunk = backend.max_prefill_chunk();
+        let gpu_batch = dispatch_backend!(&backend, |exec| exec.max_batch_rows()) > 0;
         Self {
-            backend: GraphBackend::Gemma4(Box::new(exec)),
-            spec,
-            max_seq,
-            prefill_chunk,
-            gpu_decode: true,
-            gpu_batch,
-            verify_batch_rows: 0,
-        }
-    }
-
-    fn from_glimmer(exec: GlimmerGraphExec, spec: ModelGraphSpec) -> Self {
-        let max_seq = exec.max_seq();
-        let prefill_chunk = exec.prefill_chunk_tokens();
-        let gpu_decode = exec.is_canonical();
-        let gpu_batch = exec.max_batch_rows() > 0;
-        Self {
-            backend: GraphBackend::Glimmer(Box::new(exec)),
-            spec,
-            max_seq,
-            prefill_chunk,
-            gpu_decode,
-            gpu_batch,
-            verify_batch_rows: 0,
-        }
-    }
-
-    fn from_glm53(exec: Glm53GraphExec, spec: ModelGraphSpec) -> Self {
-        let max_seq = exec.context_cap();
-        let prefill_chunk = exec.prefill_rows();
-        let gpu_batch = exec.max_batch_rows() > 0;
-        Self {
-            backend: GraphBackend::Glm53(Box::new(exec)),
-            spec,
-            max_seq,
-            prefill_chunk,
-            gpu_decode: true,
-            gpu_batch,
-            verify_batch_rows: 0,
-        }
-    }
-
-    fn from_deepseek4(exec: Ds4GraphExec, spec: ModelGraphSpec) -> Self {
-        let max_seq = exec.max_seq();
-        let prefill_chunk = exec.prefill_rows();
-        let gpu_batch = exec.max_batch_rows() > 0;
-        Self {
-            backend: GraphBackend::Ds4(Box::new(exec)),
-            spec,
-            max_seq,
-            prefill_chunk,
-            gpu_decode: true,
-            gpu_batch,
-            verify_batch_rows: 0,
-        }
-    }
-
-    fn from_qwen4exp(exec: Qwen4ExpGraphExec, spec: ModelGraphSpec) -> Self {
-        let max_seq = exec.context_cap();
-        let prefill_chunk = exec.prefill_chunk();
-        let gpu_decode = !exec.uses_adaptive_decode();
-        let gpu_batch = exec.max_batch_rows() > 0;
-        Self {
-            backend: GraphBackend::Qwen4Exp(Box::new(exec)),
-            spec,
-            max_seq,
-            prefill_chunk,
-            gpu_decode,
-            gpu_batch,
-            verify_batch_rows: 0,
-        }
-    }
-
-    fn from_inkling2(exec: Inkling2GraphExec, spec: ModelGraphSpec) -> Self {
-        let max_seq = exec.context_cap();
-        let prefill_chunk = exec.prefill_rows();
-        let gpu_batch = exec.max_batch_rows() > 0;
-        Self {
-            backend: GraphBackend::Inkling2(Box::new(exec)),
-            spec,
-            max_seq,
-            prefill_chunk,
-            gpu_decode: true,
-            gpu_batch,
-            verify_batch_rows: 0,
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn from_mistral5(exec: Mistral5GraphExec, spec: ModelGraphSpec) -> Self {
-        let max_seq = exec.max_seq();
-        let prefill_chunk = exec.prefill_rows();
-        let gpu_decode = !exec.uses_adaptive_decode();
-        let gpu_batch = exec.max_batch_rows() > 0;
-        Self {
-            backend: GraphBackend::Mistral5(Box::new(exec)),
+            backend,
             spec,
             max_seq,
             prefill_chunk,
@@ -300,35 +223,35 @@ impl GraphModel {
                 let exec = Gemma4GraphExec::load_gguf_with_options(
                     ctx, &gguf, &spec, max_seq, options,
                 )?;
-                Ok(Self::from_gemma4(exec, spec))
+                Ok(Self::from_exact(GraphBackend::Gemma4(Box::new(exec)), spec))
             }
             crate::glimmer::ARCH => {
                 let gguf = Gguf::open(gguf_path)?;
                 let exec = GlimmerGraphExec::load_gguf_with_options(
                     ctx, &gguf, &spec, max_seq, options,
                 )?;
-                Ok(Self::from_glimmer(exec, spec))
+                Ok(Self::from_exact(GraphBackend::Glimmer(Box::new(exec)), spec))
             }
             crate::glm53::config::ARCH | "glm5_next" => {
                 let gguf = Gguf::open(gguf_path)?;
                 let exec = Glm53GraphExec::load_gguf_with_options(
                     ctx, &gguf, &spec, max_seq, options,
                 )?;
-                Ok(Self::from_glm53(exec, spec))
+                Ok(Self::from_exact(GraphBackend::Glm53(Box::new(exec)), spec))
             }
             crate::deepseek4::config::ARCH | "deepseek_v4" => {
                 let gguf = Gguf::open(gguf_path)?;
                 let exec = Ds4GraphExec::load_gguf_with_options(
                     ctx, &gguf, &spec, max_seq, options,
                 )?;
-                Ok(Self::from_deepseek4(exec, spec))
+                Ok(Self::from_exact(GraphBackend::Ds4(Box::new(exec)), spec))
             }
             crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe" => {
                 let gguf = Gguf::open(gguf_path)?;
                 let exec = Qwen4ExpGraphExec::load_gguf_for_options(
                     ctx, &gguf, &spec, max_seq, options,
                 )?;
-                Ok(Self::from_qwen4exp(exec, spec))
+                Ok(Self::from_exact(GraphBackend::Qwen4Exp(Box::new(exec)), spec))
             }
             crate::inkling2::config::ARCH_LOOP
             | crate::inkling2::config::ARCH_PLAIN => {
@@ -336,7 +259,7 @@ impl GraphModel {
                 let exec = Inkling2GraphExec::load_gguf_with_options(
                     ctx, &gguf, &spec, max_seq, options,
                 )?;
-                Ok(Self::from_inkling2(exec, spec))
+                Ok(Self::from_exact(GraphBackend::Inkling2(Box::new(exec)), spec))
             }
             _ => {
                 let graph = LoadedGraph::load_gguf_with_options(
@@ -400,7 +323,10 @@ impl GraphModel {
                 let exec = Mistral5GraphExec::load_dir_with_options(
                     ctx, dir, &spec, max_seq, options,
                 )?;
-                return Ok(Self::from_mistral5(exec, spec));
+                return Ok(Self::from_exact(
+                    GraphBackend::Mistral5(Box::new(exec)),
+                    spec,
+                ));
             }
             let cfg_path = dir.join("config.json");
             if cfg_path.is_file()
@@ -428,7 +354,10 @@ impl GraphModel {
                         let exec = Glm53GraphExec::load_mlx_with_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
-                        return Ok(Self::from_glm53(exec, spec));
+                        return Ok(Self::from_exact(
+                            GraphBackend::Glm53(Box::new(exec)),
+                            spec,
+                        ));
                     }
                     Some("deepseek_v4") => {
                         ensure!(
@@ -445,7 +374,10 @@ impl GraphModel {
                         let exec = Ds4GraphExec::load_mlx_with_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
-                        return Ok(Self::from_deepseek4(exec, spec));
+                        return Ok(Self::from_exact(
+                            GraphBackend::Ds4(Box::new(exec)),
+                            spec,
+                        ));
                     }
                     Some("qwen4_exp" | "qwen4_moe") => {
                         let cfg =
@@ -460,7 +392,10 @@ impl GraphModel {
                         let exec = Qwen4ExpGraphExec::load_dir_for_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
-                        return Ok(Self::from_qwen4exp(exec, spec));
+                        return Ok(Self::from_exact(
+                            GraphBackend::Qwen4Exp(Box::new(exec)),
+                            spec,
+                        ));
                     }
                     Some(
                         crate::qwen36::config::ARCH
@@ -502,7 +437,10 @@ impl GraphModel {
                         let exec = Gemma4GraphExec::load_mlx_with_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
-                        return Ok(Self::from_gemma4(exec, spec));
+                        return Ok(Self::from_exact(
+                            GraphBackend::Gemma4(Box::new(exec)),
+                            spec,
+                        ));
                     }
                     Some(
                         crate::inkling2::config::ARCH_LOOP
@@ -521,7 +459,10 @@ impl GraphModel {
                         let exec = Inkling2GraphExec::load_dir_with_options(
                             ctx, dir, &spec, max_seq, options,
                         )?;
-                        return Ok(Self::from_inkling2(exec, spec));
+                        return Ok(Self::from_exact(
+                            GraphBackend::Inkling2(Box::new(exec)),
+                            spec,
+                        ));
                     }
                     _ => {}
                 }
@@ -569,7 +510,10 @@ impl GraphModel {
                         max_seq,
                         options,
                     )?;
-                    Ok(Self::from_gemma4(exec, validated.spec))
+                    Ok(Self::from_exact(
+                        GraphBackend::Gemma4(Box::new(exec)),
+                        validated.spec,
+                    ))
                 }
                 crate::glimmer::ARCH => {
                     let exec = GlimmerGraphExec::load_gguf_with_options(
@@ -579,7 +523,10 @@ impl GraphModel {
                         max_seq,
                         options,
                     )?;
-                    Ok(Self::from_glimmer(exec, validated.spec))
+                    Ok(Self::from_exact(
+                        GraphBackend::Glimmer(Box::new(exec)),
+                        validated.spec,
+                    ))
                 }
                 crate::glm53::config::ARCH | "glm5_next" => {
                     let exec = Glm53GraphExec::load_gguf_with_options(
@@ -589,7 +536,10 @@ impl GraphModel {
                         max_seq,
                         options,
                     )?;
-                    Ok(Self::from_glm53(exec, validated.spec))
+                    Ok(Self::from_exact(
+                        GraphBackend::Glm53(Box::new(exec)),
+                        validated.spec,
+                    ))
                 }
                 crate::deepseek4::config::ARCH | "deepseek_v4" => {
                     let exec = Ds4GraphExec::load_gguf_with_options(
@@ -599,7 +549,10 @@ impl GraphModel {
                         max_seq,
                         options,
                     )?;
-                    Ok(Self::from_deepseek4(exec, validated.spec))
+                    Ok(Self::from_exact(
+                        GraphBackend::Ds4(Box::new(exec)),
+                        validated.spec,
+                    ))
                 }
                 crate::qwen4exp::gguf::ARCH | "qwen4_exp" | "qwen4_moe" => {
                     let exec = Qwen4ExpGraphExec::load_gguf_for_options(
@@ -609,7 +562,10 @@ impl GraphModel {
                         max_seq,
                         options,
                     )?;
-                    Ok(Self::from_qwen4exp(exec, validated.spec))
+                    Ok(Self::from_exact(
+                        GraphBackend::Qwen4Exp(Box::new(exec)),
+                        validated.spec,
+                    ))
                 }
                 crate::inkling2::config::ARCH_LOOP
                 | crate::inkling2::config::ARCH_PLAIN => {
@@ -620,7 +576,10 @@ impl GraphModel {
                         max_seq,
                         options,
                     )?;
-                    Ok(Self::from_inkling2(exec, validated.spec))
+                    Ok(Self::from_exact(
+                        GraphBackend::Inkling2(Box::new(exec)),
+                        validated.spec,
+                    ))
                 }
                 _ => {
                     ensure!(

@@ -13,15 +13,74 @@ use crate::graph_ir::glimmer_exec::GlimmerGraphState;
 #[cfg(target_os = "linux")]
 use crate::graph_ir::mistral5_exec::Mistral5GraphState;
 use crate::graph_ir::qwen4exp_exec::Qwen4ExpGraphState;
-use crate::graph_ir::runner::{LogitsMode, SessionRun};
+use crate::graph_ir::runner::{LoadedGraph, LogitsMode, SessionRun};
 use crate::kernels::sample::{SamplerScratch, sample_f32};
 use crate::metal::{ComputePass, EncodedPass, MetalContext, PendingPass};
 use crate::tensor::Tensor;
 
+use super::session::GenericGraphScratch;
 use super::{
     GraphBackend, GraphModel, GraphScratch, GraphScratchInner, GraphState,
     GraphStateInner,
 };
+
+impl GraphModel {
+    fn generic_verify_batch_rows(
+        &self,
+        graph: &LoadedGraph,
+        gsc: &GenericGraphScratch,
+    ) -> usize {
+        if !self.gpu_batch
+            || graph.memory_limit().is_some()
+            || graph.max_copy_drafts() == 0
+        {
+            0
+        } else {
+            gsc.core
+                .batch_draws
+                .numel()
+                .min(gsc.spec.borrow().verify_rows)
+                .min(self.verify_batch_rows)
+        }
+    }
+
+    fn verify_batch_capacity(&self, sc: &GraphScratch, end: Option<usize>) -> usize {
+        if !self.gpu_batch {
+            return 0;
+        }
+        match (&self.backend, &sc.inner) {
+            (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
+                self.generic_verify_batch_rows(graph, gsc)
+            }
+            (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => end
+                .map_or_else(
+                    || exec.max_verify_batch_rows(b),
+                    |e| exec.verify_rows_at(b, e),
+                ),
+            (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(b)) => end
+                .map_or_else(
+                    || exec.max_verify_batch_rows(b),
+                    |e| exec.verify_rows_at(b, e),
+                ),
+            (GraphBackend::Ds4(exec), GraphScratchInner::Ds4(b)) => end.map_or_else(
+                || exec.max_verify_batch_rows(&b.scratch),
+                |e| exec.verify_rows_at(&b.scratch, e),
+            ),
+            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => end
+                .map_or_else(
+                    || exec.max_verify_batch_rows(b, sc.qwen4_batch_draft.as_deref()),
+                    |e| exec.verify_rows_at(b, sc.qwen4_batch_draft.as_deref(), e),
+                ),
+            #[cfg(target_os = "linux")]
+            (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => end
+                .map_or_else(
+                    || exec.max_verify_batch_rows(&b.scratch),
+                    |e| exec.verify_rows_at(&b.scratch, e),
+                ),
+            _ => 0,
+        }
+    }
+}
 
 impl rows::BatchScratch for GraphScratch {
     fn buffers(&self) -> rows::Buffers<'_> {
@@ -307,75 +366,11 @@ impl Scheduling for GraphModel {
     }
 
     fn max_verify_batch_rows(&self, sc: &GraphScratch) -> usize {
-        if !self.gpu_batch {
-            return 0;
-        }
-        match (&self.backend, &sc.inner) {
-            (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
-                if graph.memory_limit().is_some() || graph.max_copy_drafts() == 0 {
-                    0
-                } else {
-                    gsc.core
-                        .batch_draws
-                        .numel()
-                        .min(gsc.spec.borrow().verify_rows)
-                        .min(self.verify_batch_rows)
-                }
-            }
-            (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
-                exec.max_verify_batch_rows(b)
-            }
-            (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(b)) => {
-                exec.max_verify_batch_rows(b)
-            }
-            (GraphBackend::Ds4(exec), GraphScratchInner::Ds4(b)) => {
-                exec.max_verify_batch_rows(&b.scratch)
-            }
-            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
-                exec.max_verify_batch_rows(b, sc.qwen4_batch_draft.as_deref())
-            }
-            #[cfg(target_os = "linux")]
-            (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => {
-                exec.max_verify_batch_rows(&b.scratch)
-            }
-            _ => 0,
-        }
+        self.verify_batch_capacity(sc, None)
     }
 
     fn verify_rows_at(&self, sc: &GraphScratch, end: usize) -> usize {
-        if !self.gpu_batch {
-            return 0;
-        }
-        match (&self.backend, &sc.inner) {
-            (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
-                if graph.memory_limit().is_some() || graph.max_copy_drafts() == 0 {
-                    0
-                } else {
-                    gsc.core
-                        .batch_draws
-                        .numel()
-                        .min(gsc.spec.borrow().verify_rows)
-                        .min(self.verify_batch_rows)
-                }
-            }
-            (GraphBackend::Gemma4(exec), GraphScratchInner::Gemma4(b)) => {
-                exec.verify_rows_at(b, end)
-            }
-            (GraphBackend::Glimmer(exec), GraphScratchInner::Glimmer(b)) => {
-                exec.verify_rows_at(b, end)
-            }
-            (GraphBackend::Ds4(exec), GraphScratchInner::Ds4(b)) => {
-                exec.verify_rows_at(&b.scratch, end)
-            }
-            (GraphBackend::Qwen4Exp(exec), GraphScratchInner::Qwen4Exp(b)) => {
-                exec.verify_rows_at(b, sc.qwen4_batch_draft.as_deref(), end)
-            }
-            #[cfg(target_os = "linux")]
-            (GraphBackend::Mistral5(exec), GraphScratchInner::Mistral5(b)) => {
-                exec.verify_rows_at(&b.scratch, end)
-            }
-            _ => 0,
-        }
+        self.verify_batch_capacity(sc, Some(end))
     }
 
     fn max_verify_block_drafts(&self) -> usize {
@@ -399,24 +394,14 @@ impl Scheduling for GraphModel {
     ) -> Result<Vec<u32>> {
         match (&self.backend, &mut sc.inner) {
             (GraphBackend::Generic(graph), GraphScratchInner::Generic(gsc)) => {
-                let core = &mut gsc.core;
-                let exec = &mut gsc.exec;
-                let spec = &mut gsc.spec;
                 let slots = self
                     .max_batch_rows()
                     .min(crate::engine::scheduling::DEFAULT_MAX_BATCH);
                 let n: usize = blocks.iter().map(|b| 1 + b.drafts.len()).sum();
-                let max_rows = if self.gpu_batch
-                    && graph.memory_limit().is_none()
-                    && graph.max_copy_drafts() > 0
-                {
-                    core.batch_draws
-                        .numel()
-                        .min(spec.borrow().verify_rows)
-                        .min(self.verify_batch_rows)
-                } else {
-                    0
-                };
+                let max_rows = self.generic_verify_batch_rows(graph, gsc);
+                let core = &mut gsc.core;
+                let exec = &mut gsc.exec;
+                let spec = &mut gsc.spec;
                 ensure!(
                     (2..=slots).contains(&blocks.len()) && n <= max_rows,
                     "cannot verify {} requests in {n} rows",
