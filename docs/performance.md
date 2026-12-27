@@ -208,6 +208,18 @@ to built-in defaults.
 
 ## Reproducing this
 
+### Measuring repeated edits
+
+For wide context copies, compare the default with
+`LILY_CONTEXT_COPY_SUBSTITUTE=0` on the same source and requested edits.
+After two matching replacements within 256 tokens, the drafter waits for
+at least four more matching tokens before proposing the replacement in
+later copies. The ordinary copy and verification limits still apply.
+Include a one-off correction and a fresh continuation as controls. Check
+the output against the requested edit as well as the baseline, and
+report greedy and sampled decode separately. A gain when rewriting
+existing text does not predict throughput when writing new text.
+
 ### One cell (`lily-bench`)
 
 `lily-bench` runs an exact-shape warm-up prompt followed by timed prefill and

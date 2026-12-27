@@ -338,6 +338,10 @@ The single-request draft limit is unchanged.
   and allow suffix copies during overlap, set `LILY_BATCH_VERIFY=copy`
   with that flag. This works on resident DeepSeek and Nano base loads.
   `LILY_CONTEXT_COPY=0` disables suffix copies in every mode.
+* When wide copies are available, Lily can draft repeated one-token edits,
+  such as a rename, after seeing the same replacement twice in a copied
+  span. The target model still verifies every proposal. Set
+  `LILY_CONTEXT_COPY_SUBSTITUTE=0` to disable just this predictor.
 * `LILY_BATCH_VERIFY=neural` is experimental. Where shared verification
   is available, it replaces the turn comparison with shared steps and
   can run the drafter separately for each request lacking predictions.

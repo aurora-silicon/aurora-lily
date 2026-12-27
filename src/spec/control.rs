@@ -14,8 +14,8 @@
 //! - [`HybridDrafter`] performs reactive switching between sliding-window
 //!   DFlash2 and full-context MTP with hysteresis cooldown.
 //! - [`ContextCopy`] maintains a compact two-way rolling 3-gram/4-gram suffix
-//!   table over the prompt and generated tokens, proposing verbatim
-//!   continuations at zero GPU draft cost.
+//!   table over the prompt and generated tokens. It proposes copies and
+//!   repeated one-token edits at zero GPU draft cost.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -1240,6 +1240,9 @@ pub struct ContextCopy {
     buckets3: HashMap<u64, Vec<u32>>,
     /// Active continuation cursor (0-based end index of the matched occurrence).
     cursor_end: Option<usize>,
+    substitute: bool,
+    /// Source and output positions of the latest repeated substitution.
+    edit: Option<(usize, usize)>,
     /// End index from the most recent `propose_suffix` call.
     last_proposed_end: Cell<Option<usize>>,
     /// Consecutive full-copy acceptances driving the escalating wide ladder.
@@ -1281,6 +1284,9 @@ pub const MAX_COPY: usize = 15;
 /// Ceiling for escalating wide verbatim bursts when the verifier supports them.
 pub const CONTEXT_COPY_WIDE_MAX: usize = 511;
 const MIN_COPY: usize = 2;
+/// Check nearby alignments before inferring a single-token substitution.
+const ALIGNMENT_SEARCH: usize = 4;
+const REJOIN_MATCH: usize = 4;
 /// `(minimum_match_len, burst_width)` ladder indexed by `whole_copies`.
 const WIDE_LADDER: [(usize, usize); 4] =
     [(MAX_COPY, MAX_COPY), (30, 63), (64, 255), (64, CONTEXT_COPY_WIDE_MAX)];
@@ -1327,6 +1333,8 @@ impl ContextCopy {
                 table3: Vec::new(),
                 buckets3: HashMap::new(),
                 cursor_end: None,
+                substitute: false,
+                edit: None,
                 last_proposed_end: Cell::new(None),
                 whole_copies: 0,
                 prev_full_copy: false,
@@ -1341,6 +1349,8 @@ impl ContextCopy {
         }
         Self {
             wide_window,
+            substitute: wide_window
+                && parse_env_bool_default_on("LILY_CONTEXT_COPY_SUBSTITUTE"),
             table4: vec![[0, 0]; TABLE_SIZE],
             table3: vec![[0, 0]; TABLE_SIZE],
             ..Self::suffix_only()
@@ -1359,6 +1369,8 @@ impl ContextCopy {
             table3: Vec::new(),
             buckets3: HashMap::with_capacity(4096),
             cursor_end: None,
+            substitute: false,
+            edit: None,
             last_proposed_end: Cell::new(None),
             whole_copies: 0,
             prev_full_copy: false,
@@ -1412,6 +1424,7 @@ impl ContextCopy {
             self.table4.fill([0, 0]);
             self.buckets3.clear();
             self.cursor_end = None;
+            self.edit = None;
             self.last_proposed_end.set(None);
             start = 0;
         }
@@ -1689,6 +1702,68 @@ impl ContextCopy {
         }
     }
 
+    /// A single correction often applies only once. Require the previous
+    /// mismatch on the same alignment to be the very same replacement.
+    fn repeated_edit(&self, source: usize, tail: usize) -> bool {
+        self.history[..source]
+            .iter()
+            .rev()
+            .zip(self.history[..tail].iter().rev())
+            .take(256)
+            .find(|(a, b)| a != b)
+            == Some((&self.history[source], &self.history[tail]))
+    }
+
+    /// A copied span interrupted by a one-token substitution may repeat
+    /// that edit. Confirm the alignment from committed text on both sides,
+    /// then propose the same substitution while the original span lasts.
+    /// Every proposed token still goes through the target verifier.
+    fn substitute_into(&self, wide_limit: usize, out: &mut Vec<u32>) -> bool {
+        let Some((source, committed)) = self.edit else { return false };
+        let recent = &self.history[committed..];
+        let old = &self.history[source..committed];
+        let offset = recent.len();
+        if !self.proven_wide
+            || offset <= REJOIN_MATCH
+            || old.len() < offset + MIN_COPY
+            || old[1..=REJOIN_MATCH] != recent[1..=REJOIN_MATCH]
+        {
+            return false;
+        }
+        // The first matching continuation establishes the mapping. After
+        // that, only extend the same source cursor on fully accepted bursts.
+        let continuing =
+            self.prev_full_copy && self.cursor_end == Some(source + offset - 1);
+        let width = if continuing {
+            let steps = self.whole_copies.clamp(1, WIDE_LADDER.len());
+            WIDE_LADDER[steps - 1].1
+        } else {
+            if offset > MAX_COPY
+                || old[1..offset] != recent[1..]
+                || (0..=ALIGNMENT_SEARCH)
+                    .any(|i| i != 1 && old.get(i..i + offset - 1) == Some(&recent[1..]))
+            {
+                return false;
+            }
+            MAX_COPY
+        };
+        let take = width.min(wide_limit).min(self.max_copy_cap).min(old.len() - offset);
+        if take < MIN_COPY {
+            return false;
+        }
+        self.last_proposed_end.set(Some(source + offset - 1));
+        out.clear();
+        out.extend(
+            old[offset..offset + take]
+                .iter()
+                .map(|&token| if token == old[0] { recent[0] } else { token }),
+        );
+        if trace_spec_env() {
+            eprintln!("trace context_copy substitution drafts={take}");
+        }
+        true
+    }
+
     /// Combines MTP head proposals with a context-copy match (greedy mode).
     pub fn merge_greedy(&self, mtp: &[u32], max_len: usize) -> (Vec<u32>, bool) {
         self.merge_greedy_with_alpha(mtp, max_len, 0.0)
@@ -1745,7 +1820,9 @@ impl ContextCopy {
             out.extend_from_slice(mtp_capped);
             return false;
         }
-        if self.propose_suffix_into(wide_limit, out).is_some() {
+        if self.substitute_into(wide_limit, out)
+            || self.propose_suffix_into(wide_limit, out).is_some()
+        {
             return true;
         }
         // Seamless ContextCopy -> DFlash2/MTP handoff (oMLX #6876): when a
@@ -1828,12 +1905,25 @@ impl ContextCopy {
         let was_verbatim_streak = self.in_verbatim_streak();
         self.exited_verbatim_streak = false;
         if used_copy {
+            if accepted < drafted || last_end.is_none() {
+                self.edit = None;
+            }
             if let Some(end) = last_end {
                 let next_end = end.saturating_add(accepted).saturating_add(1);
-                if (accepted > 0 || clamped)
-                    && next_end < self.history.len()
-                    && self.history.last() == Some(&self.history[next_end])
-                {
+                let aligned = next_end < self.history.len()
+                    && self.history.last() == Some(&self.history[next_end]);
+                // A correction or a bonus can be the first changed token. Never
+                // carry the previous mapping across a second disagreement.
+                if self.substitute && !aligned {
+                    let tail = self.history.len().saturating_sub(1);
+                    self.edit = (was_verbatim_streak
+                        && !clamped
+                        && drafted > 0
+                        && next_end < tail
+                        && self.repeated_edit(next_end, tail))
+                    .then_some((next_end, tail));
+                }
+                if (accepted > 0 || clamped) && aligned {
                     self.cursor_end = Some(next_end);
                 } else if accepted < drafted {
                     self.cursor_end = None;
@@ -2314,6 +2404,10 @@ impl SpecController {
         PlannedProposals::PlainStep
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/context_copy_substitute.rs"]
+mod context_copy_substitute;
 
 #[cfg(test)]
 #[path = "../../tests/unit/spec_control.rs"]
