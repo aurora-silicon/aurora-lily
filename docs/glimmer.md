@@ -122,17 +122,19 @@ turn and end of text stop generation. Raw completions keep the wire format.
 
 ## Check the port
 
-Run the kernel comparisons on a Vulkan device. The first checkpoint test
-checks GGUF metadata, escaped user text and every effort level. The
-second compares batched and serial decoding with DFlash2 across ring wrap.
+Run the kernel comparisons on a Vulkan device. The session check uses
+the target alone to test interrupted prefill, prefix forks and snapshot
+restore. The speculation check also needs the assistant and exercises
+draft verification and rollback.
 
 ```sh
-cargo test --locked --lib -- glimmer tiled_q4_k_kv packed_q4_k_verify --test-threads=1
-LILY_GLIMMER_GGUF="$model" cargo test --locked --lib -- \
-  --ignored glimmer_published_checkpoint --test-threads=1
+cargo test --locked --lib -- glimmer tiled_q4_k_kv packed_q4_k_verify \
+  gemv_q4_k_r4_matches_cpu_and_is_row_invariant_m1_to_m8 --test-threads=1
+LILY_GLIMMER_GGUF="$model" cargo test --release --locked \
+  --test test_engine_conformance -- --ignored glimmer::session --test-threads=1
 LILY_GLIMMER_GGUF="$model" LILY_DFLASH2="$dir/assistant" \
-  cargo test --release --locked --lib -- \
-  --ignored glimmer_dflash2_batch_matches_serial --test-threads=1
+  cargo test --release --locked --test test_engine_conformance -- \
+  --ignored glimmer::speculation --test-threads=1
 ```
 
 Use `lily-probe --model "$model" --tokens prompt.json --out result.json`
