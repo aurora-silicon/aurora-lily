@@ -2015,15 +2015,19 @@ const WARM_ON: u8 = 1;
 const WARM_OFF: u8 = 2;
 
 impl Warmer {
-    /// A lost release must not occupy a GPU core indefinitely. On G13
-    /// Vulkan, 65,536 acquire polls took 36 ms on the M1 Air, well over
-    /// the 20 ms budget. Keep the same release check on every iteration.
+    /// A lost release must not occupy a GPU core indefinitely. At 65,536
+    /// acquire polls the Ultra reached a 21 ms median, over our 20 ms
+    /// budget. Give Vulkan a quarter less work. G13 needed a further
+    /// halving (36 ms at the original cap). Still check every iteration.
     fn poll_cap(_ctx: &MetalContext) -> u32 {
         #[cfg(target_os = "linux")]
-        if _ctx.g13() {
-            return 24 * 1024;
+        {
+            if _ctx.g13() { 24 * 1024 } else { 48 * 1024 }
         }
-        1 << 16
+        #[cfg(not(target_os = "linux"))]
+        {
+            1 << 16
+        }
     }
 
     /// Starts the warm thread without waiting for it.
