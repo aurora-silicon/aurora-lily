@@ -136,62 +136,26 @@ fn load_hf(val: &serde_json::Value, tag: &str) -> Result<Config> {
     res
 }
 
+type InvalidConfig = (&'static str, fn(&mut serde_json::Value));
+
 #[test]
 fn hf_dir_enforces_shared_config_invariants() {
     let base = hf_config_json();
     let cfg = load_hf(&base, "valid").unwrap();
     assert_eq!((cfg.n_phys, cfg.n_visits), (24, 48));
 
-    let bad_cases: [(&str, Box<dyn Fn(&mut serde_json::Value)>); 8] = [
-        (
-            "zero-kv-heads",
-            Box::new(|v| {
-                v["num_key_value_heads"] = 0.into();
-            }),
-        ),
-        (
-            "unaligned-hidden",
-            Box::new(|v| {
-                v["hidden_size"] = 2300.into();
-            }),
-        ),
-        (
-            "unaligned-head-dim",
-            Box::new(|v| {
-                v["head_dim"] = 100.into();
-                v["swa_head_dim"] = 100.into();
-            }),
-        ),
-        (
-            "zero-experts-used",
-            Box::new(|v| {
-                v["num_experts_per_tok"] = 0.into();
-            }),
-        ),
-        (
-            "zero-rms-eps",
-            Box::new(|v| {
-                v["rms_norm_eps"] = 0.0.into();
-            }),
-        ),
-        (
-            "huge-loop-passes",
-            Box::new(|v| {
-                v["loop_config"]["num_passes"] = 1_000_000.into();
-            }),
-        ),
-        (
-            "huge-gate-rank",
-            Box::new(|v| {
-                v["loop_config"]["gate_rank"] = 4096.into();
-            }),
-        ),
-        (
-            "misaligned-loop",
-            Box::new(|v| {
-                v["loop_config"]["core_start"] = 5.into();
-            }),
-        ),
+    let bad_cases: [InvalidConfig; 8] = [
+        ("zero-kv-heads", |v| v["num_key_value_heads"] = 0.into()),
+        ("unaligned-hidden", |v| v["hidden_size"] = 2300.into()),
+        ("unaligned-head-dim", |v| {
+            v["head_dim"] = 100.into();
+            v["swa_head_dim"] = 100.into();
+        }),
+        ("zero-experts-used", |v| v["num_experts_per_tok"] = 0.into()),
+        ("zero-rms-eps", |v| v["rms_norm_eps"] = 0.0.into()),
+        ("huge-loop-passes", |v| v["loop_config"]["num_passes"] = 1_000_000.into()),
+        ("huge-gate-rank", |v| v["loop_config"]["gate_rank"] = 4096.into()),
+        ("misaligned-loop", |v| v["loop_config"]["core_start"] = 5.into()),
     ];
     for (tag, mutate) in bad_cases {
         let mut v = base.clone();
@@ -218,49 +182,14 @@ fn dspark_mtp_json_enforces_validation() {
     });
     assert!(DsparkConfig::from_mtp_json(&base, &target).is_ok());
 
-    let bad_cases: [(&str, Box<dyn Fn(&mut serde_json::Value)>); 7] = [
-        (
-            "wrong-hidden",
-            Box::new(|v| {
-                v["hidden_size"] = 1024.into();
-            }),
-        ),
-        (
-            "bad-block-size",
-            Box::new(|v| {
-                v["block_size"] = 1.into();
-            }),
-        ),
-        (
-            "empty-targets",
-            Box::new(|v| {
-                v["target_layer_ids"] = serde_json::json!([]);
-            }),
-        ),
-        (
-            "oob-target",
-            Box::new(|v| {
-                v["target_layer_ids"] = serde_json::json!([49]);
-            }),
-        ),
-        (
-            "zero-kv-heads",
-            Box::new(|v| {
-                v["num_key_value_heads"] = 0.into();
-            }),
-        ),
-        (
-            "huge-n-layer",
-            Box::new(|v| {
-                v["num_hidden_layers"] = 1_000_000_000_000u64.into();
-            }),
-        ),
-        (
-            "bad-head-dim",
-            Box::new(|v| {
-                v["head_dim"] = 64.into();
-            }),
-        ),
+    let bad_cases: [InvalidConfig; 7] = [
+        ("wrong-hidden", |v| v["hidden_size"] = 1024.into()),
+        ("bad-block-size", |v| v["block_size"] = 1.into()),
+        ("empty-targets", |v| v["target_layer_ids"] = serde_json::json!([])),
+        ("oob-target", |v| v["target_layer_ids"] = serde_json::json!([49])),
+        ("zero-kv-heads", |v| v["num_key_value_heads"] = 0.into()),
+        ("huge-n-layer", |v| v["num_hidden_layers"] = 1_000_000_000_000u64.into()),
+        ("bad-head-dim", |v| v["head_dim"] = 64.into()),
     ];
     for (tag, mutate) in bad_cases {
         let mut v = base.clone();

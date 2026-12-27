@@ -141,7 +141,7 @@ enum AneGeluMlp {
     /// Single fused GELU-ERF MLP subgraph (`up -> GELU -> down`).
     Fused(AneLinear),
     /// Two-program fallback (`up` -> GPU/CPU GELU -> `down`).
-    Pair(AneLinear, AneLinear),
+    Pair(AneLinear, Box<AneLinear>),
 }
 
 #[cfg(target_os = "linux")]
@@ -216,7 +216,7 @@ impl AneVisionAccel {
         let chunk_m = std::env::var("LILY_ANE_VISION_M")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&v| v >= 16 && v <= 1024)
+            .filter(|&v| (16..=1024).contains(&v))
             .unwrap_or(DEFAULT_CHUNK_M);
 
         let t0 = std::time::Instant::now();
@@ -397,7 +397,8 @@ impl AneVisionAccel {
                         ),
                     ) {
                         (Ok(up_lin), Ok(down_lin)) => {
-                            b.ff_mlp = Some(AneGeluMlp::Pair(up_lin, down_lin));
+                            b.ff_mlp =
+                                Some(AneGeluMlp::Pair(up_lin, Box::new(down_lin)));
                             loaded_projs += 2;
                         }
                         (Err(e), _) | (_, Err(e)) => {
@@ -503,8 +504,8 @@ impl AneVisionAccel {
                     dmabuf_sync,
                 ),
             ) {
-                projector =
-                    Some(std::cell::RefCell::new(AneGeluMlp::Pair(mm1_lin, mm2_lin)));
+                let pair = AneGeluMlp::Pair(mm1_lin, Box::new(mm2_lin));
+                projector = Some(std::cell::RefCell::new(pair));
                 loaded_projs += 2;
             }
         }
@@ -560,7 +561,7 @@ impl AneVisionAccel {
         x: &[f32],
         rows: usize,
         h: usize,
-    ) -> Result<Option<(Vec<f32>, Vec<f32>, Vec<f32>)>> {
+    ) -> Result<Option<[Vec<f32>; 3]>> {
         let Some(cell) = self.blocks.get(block_idx).and_then(|o| o.as_ref()) else {
             return Ok(None);
         };
@@ -607,7 +608,7 @@ impl AneVisionAccel {
             v[start * h..(start + m) * h].copy_from_slice(&v_chunk[..m * h]);
             start += m;
         }
-        Ok(Some((q, k, v)))
+        Ok(Some([q, k, v]))
     }
 
     fn run_wo(
@@ -889,9 +890,9 @@ fn gelu_erf(x: f32) -> f32 {
     let a = z.abs();
     let t = 1.0 / (1.0 + 0.3275911 * a);
     let poly = t
-        * (0.254829592
-            + t * (-0.284496736
-                + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+        * (0.254_829_6
+            + t * (-0.284_496_72
+                + t * (1.421_413_8 + t * (-1.453_152_1 + t * 1.061_405_4))));
     let erf = sign * (1.0 - poly * (-a * a).exp());
     0.5 * x * (1.0 + erf)
 }
@@ -1083,8 +1084,8 @@ impl Inkling2Vision {
         let n_pos = n_patches + 1;
         let mut cur = vec![0.0f32; n_pos * h];
         // Prepend CLS token.
-        for c in 0..h {
-            cur[c] = self.class_embd[c] + self.class_pos_embd[c];
+        for (c, value) in cur[..h].iter_mut().enumerate() {
+            *value = self.class_embd[c] + self.class_pos_embd[c];
         }
         for i in 0..n_patches * h {
             cur[h + i] = patch_out[i] + pos_emb[i];
@@ -1158,15 +1159,15 @@ impl Inkling2Vision {
                 None => None,
             };
             #[cfg(not(target_os = "linux"))]
-            let ane_qkv: Option<(Vec<f32>, Vec<f32>, Vec<f32>)> = None;
+            let ane_qkv: Option<[Vec<f32>; 3]> = None;
 
-            let (mut q, mut k, v) = match ane_qkv {
+            let [mut q, mut k, v] = match ane_qkv {
                 Some(qkv) => qkv,
-                None => (
+                None => [
                     Self::gpu_linear(ctx, &blk.wq, &n1, Some(&blk.bq), n_pos)?,
                     Self::gpu_linear(ctx, &blk.wk, &n1, Some(&blk.bk), n_pos)?,
                     Self::gpu_linear(ctx, &blk.wv, &n1, Some(&blk.bv), n_pos)?,
-                ),
+                ],
             };
             apply_rope_2d(&mut q);
             apply_rope_2d(&mut k);

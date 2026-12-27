@@ -601,7 +601,7 @@ pub(crate) fn repack_mlx_affine_to_q8_0_experts(
                 );
                 let chunk = &w_row[b * bits * 4..(b + 1) * bits * 4];
                 let mut amax = 0.0f32;
-                for j in 0..32 {
+                for (j, value) in vals.iter_mut().enumerate() {
                     let bit = j * bits;
                     let wi = bit / 32;
                     let bo = bit % 32;
@@ -622,7 +622,7 @@ pub(crate) fn repack_mlx_affine_to_q8_0_experts(
                         q |= (hi_w << (32 - bo)) & mask;
                     }
                     let v = s * (q as f32) + bias;
-                    vals[j] = v;
+                    *value = v;
                     amax = amax.max(v.abs());
                 }
                 let d = amax / 127.0;

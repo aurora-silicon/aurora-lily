@@ -112,6 +112,10 @@ pub fn loop_control(
 /// `weight` has `[n_channels, n_conv]` (oldest to newest, matching `ggml_ssm_conv`).
 /// `dynamic` (if `Some`) has `[n_tokens, n_heads, n_conv]` where `lag = 0` is current
 /// token (`t`), `lag = 1` is `t - 1`, ..., `lag = n_conv - 1` is `t - (n_conv - 1)`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the kernel tests explicit about input, history and tap dimensions."
+)]
 pub fn short_conv(
     x: &[f32],
     weight: &[f32],
@@ -137,7 +141,7 @@ pub fn short_conv(
                 padded[c * (hist_len + n_tokens) + n_tokens + j];
         }
     }
-    let head_dim = if n_heads > 0 { n_channels / n_heads } else { 0 };
+    let head_dim = n_channels.checked_div(n_heads).unwrap_or(0);
     let scale =
         1.0 / (((if dynamic.is_some() { 2 } else { 1 }) * n_conv + 1) as f32).sqrt();
     let mut out = vec![0.0f32; n_tokens * n_channels];
@@ -223,6 +227,10 @@ pub fn moe_bucket(
 /// `score[j] = (q . k[j]) / sqrt(head_dim) + rel_table[dist] - sink`
 /// where `dist = pos_q - pos_k[j]` if `0 <= dist < extent` else `extent` (zero bias),
 /// and softmax includes an implicit zero-logit sink (`exp(0) = 1` in denominator).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the kernel tests explicit about query and key positions and the window."
+)]
 pub fn rel_sink_attention(
     q: &[f32],
     k: &[f32],         // [n_kv, head_dim]

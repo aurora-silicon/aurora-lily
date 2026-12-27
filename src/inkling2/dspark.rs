@@ -1124,95 +1124,39 @@ impl Inkling2Dspark {
         sample_f32(ctx, pass, logits, sampler, &SamplingParams::greedy(), 0, out_tok)
     }
 
-    fn dispatch_linear2(
+    /// Keep each projection paired with its destination when dispatching KV,
+    /// QKV or gate/up together. The fallback preserves the same projection order.
+    fn dispatch_projections<const N: usize>(
         ctx: &MetalContext,
         pass: &crate::metal::ComputePass<'_>,
-        w0: &QWeight,
-        w1: &QWeight,
+        sets: [(&QWeight, &Tensor); N],
         x: &Tensor,
-        y0: &Tensor,
-        y1: &Tensor,
         rows: usize,
     ) -> Result<()> {
+        let weights = sets.map(|(w, _)| w);
+        let first = weights[0];
         if ctx.matrix_units()
-            && w0.ty == crate::gguf::GgmlType::Bf16
-            && w1.ty == crate::gguf::GgmlType::Bf16
-            && w0.cols == w1.cols
-            && w0.cols.is_multiple_of(64)
+            && weights.iter().all(|w| w.ty == crate::gguf::GgmlType::Bf16)
+            && weights.iter().all(|w| w.cols == first.cols)
+            && first.cols.is_multiple_of(64)
             && rows <= 16
         {
-            return k::gemv_cmat_bf16_sets(ctx, pass, &[(w0, y0), (w1, y1)], x, rows);
+            return k::gemv_cmat_bf16_sets(ctx, pass, &sets, x, rows);
         }
-        if Self::use_cmat_q4_0(ctx, &[w0, w1], rows) {
-            return k::gemv_cmat_q4_0_sets(ctx, pass, &[(w0, y0), (w1, y1)], x, rows);
+        if Self::use_cmat_q4_0(ctx, &weights, rows) {
+            return k::gemv_cmat_q4_0_sets(ctx, pass, &sets, x, rows);
         }
-        if w0.ty == w1.ty
-            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w0)
-            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w1)
+        if weights.iter().all(|w| w.ty == first.ty)
+            && weights
+                .iter()
+                .all(|w| rows <= k::GemvMode::Standard.max_rows_for(ctx, w))
         {
-            k::GemvMode::Standard.sets_chunked(
-                ctx,
-                pass,
-                &[(w0, y0), (w1, y1)],
-                x,
-                rows,
-            )
-        } else {
-            Self::dispatch_linear(ctx, pass, w0, x, y0, rows)?;
-            Self::dispatch_linear(ctx, pass, w1, x, y1, rows)
+            return k::GemvMode::Standard.sets_chunked(ctx, pass, &sets, x, rows);
         }
-    }
-
-    fn dispatch_linear3(
-        ctx: &MetalContext,
-        pass: &crate::metal::ComputePass<'_>,
-        w0: &QWeight,
-        w1: &QWeight,
-        w2: &QWeight,
-        x: &Tensor,
-        y0: &Tensor,
-        y1: &Tensor,
-        y2: &Tensor,
-        rows: usize,
-    ) -> Result<()> {
-        if ctx.matrix_units()
-            && w0.ty == crate::gguf::GgmlType::Bf16
-            && w1.ty == crate::gguf::GgmlType::Bf16
-            && w2.ty == crate::gguf::GgmlType::Bf16
-            && w0.cols == w1.cols
-            && w0.cols == w2.cols
-            && w0.cols.is_multiple_of(64)
-            && rows <= 16
-        {
-            return k::gemv_cmat_bf16_sets(
-                ctx,
-                pass,
-                &[(w0, y0), (w1, y1), (w2, y2)],
-                x,
-                rows,
-            );
+        for (w, y) in sets {
+            Self::dispatch_linear(ctx, pass, w, x, y, rows)?;
         }
-        if Self::use_cmat_q4_0(ctx, &[w0, w1, w2], rows) {
-            return k::gemv_cmat_q4_0_sets(ctx, pass, &[(w0, y0), (w1, y1), (w2, y2)], x, rows);
-        }
-        if w0.ty == w1.ty
-            && w0.ty == w2.ty
-            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w0)
-            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w1)
-            && rows <= k::GemvMode::Standard.max_rows_for(ctx, w2)
-        {
-            k::GemvMode::Standard.sets_chunked(
-                ctx,
-                pass,
-                &[(w0, y0), (w1, y1), (w2, y2)],
-                x,
-                rows,
-            )
-        } else {
-            Self::dispatch_linear(ctx, pass, w0, x, y0, rows)?;
-            Self::dispatch_linear(ctx, pass, w1, x, y1, rows)?;
-            Self::dispatch_linear(ctx, pass, w2, x, y2, rows)
-        }
+        Ok(())
     }
 
     /// Encodes 100% GPU feature fusion + K_ctx/V_ctx projection + K_ctx norm/RoPE + F16 KV store
@@ -1248,12 +1192,22 @@ impl Inkling2Dspark {
             vvs.push(sc.v.view(il * sc.max_block * kv_w, &[rows, kv_w])?);
         }
         // Wave 1: all n_layer feature fusions + f_rnn_last in parallel!
-        for il in 0..nl {
+        for (il, x) in xvs.iter().enumerate() {
             let l = &self.layers[il];
             let fw = self.fuse_weights.view(il * nt, &[nt])?;
             ik::dspark_fuse_norm(
-                ctx, pass, cap, &fw, &l.dflare_norm, &xvs[il], rows, h, cap_stride, nt,
-                self.cfg.rms_eps, 0,
+                ctx,
+                pass,
+                cap,
+                &fw,
+                &l.dflare_norm,
+                x,
+                rows,
+                h,
+                cap_stride,
+                nt,
+                self.cfg.rms_eps,
+                0,
             )?;
         }
         let fw_rnn = self.fuse_weights.view(nl * nt, &[nt])?;
@@ -1263,9 +1217,15 @@ impl Inkling2Dspark {
         )?;
         pass.memory_barrier()?;
         // Wave 2: all n_layer wk_ctx/wv_ctx projections in parallel!
-        for il in 0..nl {
+        for (il, x) in xvs.iter().enumerate() {
             let l = &self.layers[il];
-            Self::dispatch_linear2(ctx, pass, &l.wk_ctx, &l.wv_ctx, &xvs[il], &kvs[il], &vvs[il], rows)?;
+            Self::dispatch_projections(
+                ctx,
+                pass,
+                [(&l.wk_ctx, &kvs[il]), (&l.wv_ctx, &vvs[il])],
+                x,
+                rows,
+            )?;
         }
         pass.memory_barrier()?;
         // Wave 3: all n_layer QK-norm/RoPE + F16 ctx KV store in parallel!
@@ -1411,12 +1371,22 @@ impl Inkling2Dspark {
         let last_row_param = Param::Gpu(meta_buf, meta_off + 16);
 
         // Wave 1: all n_layer feature fusions + f_rnn_last in parallel!
-        for il in 0..nl {
+        for (il, x) in xvs.iter().enumerate() {
             let l = &self.layers[il];
             let fw = self.fuse_weights.view(il * nt, &[nt])?;
             ik::dspark_fuse_norm(
-                ctx, pass, cap, &fw, &l.dflare_norm, &xvs[il], max_rows, h, cap_stride, nt,
-                self.cfg.rms_eps, 0,
+                ctx,
+                pass,
+                cap,
+                &fw,
+                &l.dflare_norm,
+                x,
+                max_rows,
+                h,
+                cap_stride,
+                nt,
+                self.cfg.rms_eps,
+                0,
             )?;
         }
         let fw_rnn = self.fuse_weights.view(nl * nt, &[nt])?;
@@ -1426,9 +1396,15 @@ impl Inkling2Dspark {
         )?;
         pass.memory_barrier()?;
         // Wave 2: all n_layer wk_ctx/wv_ctx projections in parallel!
-        for il in 0..nl {
+        for (il, x) in xvs.iter().enumerate() {
             let l = &self.layers[il];
-            Self::dispatch_linear2(ctx, pass, &l.wk_ctx, &l.wv_ctx, &xvs[il], &kvs[il], &vvs[il], max_rows)?;
+            Self::dispatch_projections(
+                ctx,
+                pass,
+                [(&l.wk_ctx, &kvs[il]), (&l.wv_ctx, &vvs[il])],
+                x,
+                max_rows,
+            )?;
         }
         pass.memory_barrier()?;
         // Wave 3: all n_layer QK-norm/RoPE + F16 ctx KV store in parallel!
@@ -1599,8 +1575,12 @@ impl Inkling2Dspark {
 
         for il in 0..self.cfg.n_layer {
             let l = &self.layers[il];
-            Self::dispatch_linear3(
-                ctx, pass, &l.wq, &l.wk, &l.wv, &xh_v, &q_v, &k_v, &v_v, block,
+            Self::dispatch_projections(
+                ctx,
+                pass,
+                [(&l.wq, &q_v), (&l.wk, &k_v), (&l.wv, &v_v)],
+                &xh_v,
+                block,
             )?;
             pass.memory_barrier()?;
             ik::dspark_qk_rope_dyn(
@@ -1702,14 +1682,11 @@ impl Inkling2Dspark {
                 self.cfg.rms_eps,
             )?;
             pass.memory_barrier()?;
-            Self::dispatch_linear2(
+            Self::dispatch_projections(
                 ctx,
                 pass,
-                &l.ffn_gate,
-                &l.ffn_up,
+                [(&l.ffn_gate, &gate_v), (&l.ffn_up, &up_v)],
                 &xh_v,
-                &gate_v,
-                &up_v,
                 block,
             )?;
             pass.memory_barrier()?;

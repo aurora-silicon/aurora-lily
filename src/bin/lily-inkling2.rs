@@ -503,7 +503,7 @@ fn run() -> Result<()> {
 
                 // 3. Speculative verify profile (when a draft head is loaded).
                 let max_drafts = model.max_drafts();
-                if max_drafts > 0 && state.pos() + max_drafts + 1 <= state.capacity() {
+                if max_drafts > 0 && state.pos() + max_drafts < state.capacity() {
                     let drafts = model.draft_initial(
                         &ctx,
                         &mut state,
@@ -514,7 +514,7 @@ fn run() -> Result<()> {
                         2 + decode_iters,
                     )?;
                     if !drafts.is_empty()
-                        && state.pos() + drafts.len() + 1 <= state.capacity()
+                        && state.pos() + drafts.len() < state.capacity()
                     {
                         let _ = lily::metal::profile::take();
                         let (draws, pending) = model.verify(
