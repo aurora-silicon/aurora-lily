@@ -449,6 +449,153 @@ mod gpu_tests {
         }
     }
 
+    /// The real Qwen4 drafter has both 512-row convolution projections
+    /// and wide QKV and MLP groups. Feed seeded activations so the test
+    /// fits on a non-matrix GPU without loading the target model.
+    #[test]
+    #[ignore = "requires LILY_DFLASH2 pointing at Qwen4-35B-A3B-Dflash2 on a G16 GPU"]
+    fn qwen4_bf16_checkpoint_batched_body_matches_serial() -> Result<()> {
+        use crate::dflash2::{DFlash2Pack, DFlash2TargetInfo, dflash2_dir_from_env};
+        use crate::kernels::qwen_gguf::use_g16_kernels;
+        use rand::{Rng, SeedableRng, rngs::StdRng};
+
+        let dir = dflash2_dir_from_env()
+            .ok_or_else(|| anyhow::anyhow!("set LILY_DFLASH2"))?;
+        crate::instance::acquire()?;
+        let ctx = MetalContext::new()?;
+        ensure!(
+            use_g16_kernels(&ctx) && ctx.max_workgroup_invocations() >= 256,
+            "requires G16 kernels and 256-thread workgroups"
+        );
+        let target = DFlash2TargetInfo {
+            hidden_size: 2048,
+            vocab_size: 248320,
+            valid_vocab_size: 248320,
+            num_hidden_layers: 40,
+            allow_final_norm_tap: false,
+        };
+        let weights =
+            DFlash2Weights::load_with_pack(&ctx, &dir, target, DFlash2Pack::Bf16)?;
+        let cfg = &weights.config;
+        ensure!(
+            cfg.is_causal && cfg.block_size == 8 && cfg.conv_proj_out() == 512,
+            "expected the causal Qwen4 DFlash2 checkpoint"
+        );
+        let h = cfg.hidden_size;
+        let b = cfg.block_size;
+        let solo = DFlash2Scratch::new_with_prefill_cap(&ctx, cfg, 300, b, None)?;
+        let batch = DFlash2Scratch::new_with_batch(&ctx, cfg, b, b, 2, None)?;
+        let dequant =
+            Tensor::zeros(&ctx, &[cfg.dequant_scratch_elems(300)], DType::BF16)?;
+        let mut rng = StdRng::seed_from_u64(1703);
+        let mut fill = |t: &Tensor| {
+            let bits: Vec<u16> = (0..t.numel())
+                .map(|_| bf16::from_f32(rng.gen_range(-0.25..0.25)).to_bits())
+                .collect();
+            t.write_bytes(bytemuck::cast_slice(&bits))
+        };
+
+        // Exercise both one-chunk and split attention with the same KV
+        // rings in each run. Only context materialization writes the rings.
+        let states = [DFlash2State::new(&ctx, cfg)?, DFlash2State::new(&ctx, cfg)?];
+        let sessions = [(&states[0], 7usize, 0i64), (&states[1], 300, -2)];
+        for (state, pos, delta) in sessions {
+            let aux = prefix_rows(&solo.aux_prefill, pos)?;
+            fill(&aux)?;
+            let pass = ctx.begin()?;
+            weights.materialize_ctx(
+                &ctx, &pass, state, &solo, &aux, pos, pos, 0, delta, &dequant,
+            )?;
+            pass.commit_wait()?;
+        }
+
+        let mut mismatches = 0;
+        for drafts in [[7usize, 5], [4, 4], [3, 3]] {
+            let block = cfg.attn_block_len(drafts[0].max(drafts[1]));
+            let rows = 2 * block;
+            let input = prefix_rows(&batch.x, rows)?;
+            fill(&input)?;
+            let mut expected = Vec::new();
+            for (i, (state, pos, delta)) in sessions.into_iter().enumerate() {
+                let n = drafts[i];
+                let len = cfg.attn_block_len(n);
+                let x = input.view(i * block * h, &[len, h])?;
+                prefix_rows(&solo.x, len)?.write_bytes(x.raw_bytes())?;
+                let pass = ctx.begin_concurrent()?;
+                let pred = weights.encode_draft_block_body(
+                    &ctx,
+                    &pass,
+                    state,
+                    &solo,
+                    Pos::host(pos),
+                    delta,
+                    n,
+                    &dequant,
+                )?;
+                pass.end()?.commit()?.wait_polled()?;
+                let values = pred.to_f32()?;
+                assert!(values.iter().all(|v| v.is_finite()));
+                assert!(values.iter().any(|&v| v != 0.0));
+                expected.push(pred.raw_bytes().to_vec());
+            }
+
+            // Match run_dflash2_draft_batch including the shorter lane's
+            // logical length and the padding before the next session.
+            let lanes = [0, 1].map(|i| {
+                let (state, pos, delta) = sessions[i];
+                (state, pos, delta, i * block, cfg.attn_block_len(drafts[i]))
+            });
+            let pass = ctx.begin_concurrent()?;
+            pass.set_label("qwen4_bf16_checkpoint_batch");
+            pass.set_short();
+            let packed = encode_draft_block_body_batch_lanes(
+                &weights, &ctx, &pass, &lanes, &batch, block, &dequant,
+            )?;
+            pass.end()?.commit()?.wait_polled()?;
+
+            for (i, reference) in expected.iter().enumerate() {
+                let actual = packed.view((i * block + 1) * h, &[drafts[i], h])?;
+                assert_eq!(actual.byte_len(), reference.len());
+                let different = actual
+                    .raw_bytes()
+                    .chunks_exact(2)
+                    .zip(reference.chunks_exact(2))
+                    .filter(|(a, b)| a != b)
+                    .count();
+                // Print a compact serial fingerprint for comparison with
+                // the control build. The assertion compares every BF16 bit.
+                let digest =
+                    reference.iter().fold(0xcbf29ce484222325u64, |hash, &x| {
+                        (hash ^ u64::from(x)).wrapping_mul(0x100000001b3)
+                    });
+                eprintln!(
+                    "drafts={drafts:?} lane={i} serial={digest:016x} different={different}/{}",
+                    actual.numel()
+                );
+                mismatches += different;
+            }
+
+            if ctx.profiling() {
+                let kernels: Vec<_> = crate::metal::profile::take()
+                    .into_iter()
+                    .filter(|p| p.label == "qwen4_bf16_checkpoint_batch")
+                    .flat_map(|p| p.kernels)
+                    .map(|k| k.name)
+                    .collect();
+                let count = |name: &str| kernels.iter().filter(|&&k| k == name).count();
+                let wide = count("dflash2_g16_bf16");
+                let narrow = count("dflash2_g16_bf16_narrow");
+                eprintln!("rows={rows} wide={wide} narrow={narrow}");
+                assert!(!kernels.is_empty());
+                let layers =
+                    if rows > GEMV_MAX_ROWS_WIDE { cfg.num_hidden_layers } else { 0 };
+                assert_eq!((wide, narrow), (4 * layers, 2 * layers));
+            }
+        }
+        assert_eq!(mismatches, 0, "batched BF16 prediction values changed");
+        Ok(())
+    }
+
     #[test]
     fn batched_dflash2_matches_single_request_bit_for_bit_b2_and_b4() -> Result<()> {
         for is_causal in [true, false] {
