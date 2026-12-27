@@ -5192,6 +5192,13 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     // Finding E: self_gating_drafts must be false when drafting with MTP.
     assert!(!model.self_gating_drafts(&state, 3));
 
+    // Early cancellation must not consume the first MTP chunk.
+    let fed = model
+        .prefill_until(&ctx, &mut state, &mut scratch, &[1, 2], None, &|| true)
+        .expect("cancel MTP prefill before submission");
+    assert_eq!(fed, 0);
+    assert_eq!(state.pos(), 0);
+
     // Blocker A regression: warm_up sequence (prefill -> plain decode -> draft_initial).
     scratch.begin_request();
     model

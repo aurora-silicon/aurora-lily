@@ -1008,11 +1008,10 @@ impl LoadedGraph {
         Ok(())
     }
 
-    /// Runs trunk prefill and companion MTP catch-up over `tokens` in chunks
-    /// up to `exec.max_m()`, updating `state`, `spec_state.mtp`, and
-    /// `spec_state.draft_vocab`.
+    /// Run one chunk chosen by the graph engine. Only the caller polls
+    /// cancellation, so one permitted chunk always makes progress.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn prefill_mtp(
+    pub(crate) fn prefill_mtp_chunk(
         &self,
         ctx: &MetalContext,
         state: &mut UnifiedState,
@@ -1020,89 +1019,78 @@ impl LoadedGraph {
         logits_buf: &Tensor,
         spec_state: &mut GraphSpecState,
         spec_sc: &mut GraphSpecScratch,
-        tokens: &[u32],
-        stop: &dyn Fn() -> bool,
-    ) -> Result<usize> {
+        chunk: &[u32],
+    ) -> Result<()> {
+        let chunk_len = chunk.len();
+        debug_assert!((1..=exec.max_m()).contains(&chunk_len));
         let h = self.spec.dims.hidden_size;
         let has_mtp = self.mtp.is_some() && spec_state.mtp.is_some();
         let has_df2 = self.dflash2.is_some()
             && spec_state.dflash2.is_some()
             && spec_sc.dflash2.is_some();
-        let step_cap = exec.max_m().max(1);
-        let mut fed = 0usize;
-        while fed < tokens.len() {
-            if fed > 0 && stop() {
-                break;
-            }
-            let chunk_len = (tokens.len() - fed).min(step_cap);
-            let chunk = &tokens[fed..fed + chunk_len];
-            let pos0 = state.pos();
-            spec_state.note_input(pos0, chunk);
-            if has_mtp {
-                spec_state.ensure_capacity(ctx, self, pos0 + chunk_len, pos0)?;
-                let m = spec_state.mtp.as_ref().context("missing MTP state")?;
-                spec_sc.mtp_hbuf.view(0, &[h])?.write_bytes(m.pending_h.contents())?;
-                spec_sc
-                    .mtp_tokens_buf
-                    .view(0, &[chunk_len])?
-                    .write_bytes(bytemuck::cast_slice(chunk))?;
-            }
-            let df_aux = spec_sc
-                .dflash2
-                .as_ref()
-                .map(|dsc| (&dsc.aux_prefill, 0usize, chunk_len));
-            let mtp_hidden_out = has_mtp.then_some(&spec_sc.mtp_hidden_norm_bf16);
-            let mut pass = None;
-            let run = SessionRun { state: &*state, pos: pos0, len: chunk_len };
-            self.forward_layout_pass_inner(
-                ctx,
-                &mut pass,
-                None,
-                &[run],
-                exec,
-                None,
-                Some(chunk),
-                logits_buf,
-                LogitsMode::None,
-                None,
-                df_aux,
-                None,
-                mtp_hidden_out,
-            )?;
-            if has_df2 {
-                let p = open_pass(ctx, &mut pass)?;
-                self.materialize_dflash2_prefill(
-                    ctx, p, spec_state, spec_sc, pos0, chunk_len,
-                )?;
-            }
-            if has_mtp {
-                let tok_v = spec_sc.mtp_tokens_buf.view(0, &[chunk_len])?;
-                let ms = spec_state.mtp.as_ref().context("missing MTP state")?;
-                self.encode_mtp_prompt(
-                    ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0, chunk_len,
-                )?;
-            }
-            if let Some(p) = pass.take() {
-                p.commit_wait()?;
-            }
-            if let Some(ms) = &mut spec_state.mtp {
-                let last_bf =
-                    spec_sc.mtp_hidden_norm_bf16.view((chunk_len - 1) * h, &[h])?;
-                let last_f32: Vec<f32> =
-                    bytemuck::cast_slice::<u8, bf16>(last_bf.contents())
-                        .iter()
-                        .map(|v| v.to_f32())
-                        .collect();
-                ms.pending_h.write_bytes(bytemuck::cast_slice(&last_f32))?;
-                ms.pos = pos0 + chunk_len;
-            }
-            state.advance(chunk_len);
-            fed += chunk_len;
+        let pos0 = state.pos();
+        spec_state.note_input(pos0, chunk);
+        if has_mtp {
+            spec_state.ensure_capacity(ctx, self, pos0 + chunk_len, pos0)?;
+            let m = spec_state.mtp.as_ref().context("missing MTP state")?;
+            spec_sc.mtp_hbuf.view(0, &[h])?.write_bytes(m.pending_h.contents())?;
+            spec_sc
+                .mtp_tokens_buf
+                .view(0, &[chunk_len])?
+                .write_bytes(bytemuck::cast_slice(chunk))?;
         }
+        let df_aux =
+            spec_sc.dflash2.as_ref().map(|dsc| (&dsc.aux_prefill, 0usize, chunk_len));
+        let mtp_hidden_out = has_mtp.then_some(&spec_sc.mtp_hidden_norm_bf16);
+        let mut pass = None;
+        let run = SessionRun { state: &*state, pos: pos0, len: chunk_len };
+        self.forward_layout_pass_inner(
+            ctx,
+            &mut pass,
+            None,
+            &[run],
+            exec,
+            None,
+            Some(chunk),
+            logits_buf,
+            LogitsMode::None,
+            None,
+            df_aux,
+            None,
+            mtp_hidden_out,
+        )?;
+        if has_df2 {
+            let p = open_pass(ctx, &mut pass)?;
+            self.materialize_dflash2_prefill(
+                ctx, p, spec_state, spec_sc, pos0, chunk_len,
+            )?;
+        }
+        if has_mtp {
+            let tok_v = spec_sc.mtp_tokens_buf.view(0, &[chunk_len])?;
+            let ms = spec_state.mtp.as_ref().context("missing MTP state")?;
+            self.encode_mtp_prompt(
+                ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0, chunk_len,
+            )?;
+        }
+        if let Some(p) = pass.take() {
+            p.commit_wait()?;
+        }
+        if let Some(ms) = &mut spec_state.mtp {
+            let last_bf =
+                spec_sc.mtp_hidden_norm_bf16.view((chunk_len - 1) * h, &[h])?;
+            let last_f32: Vec<f32> =
+                bytemuck::cast_slice::<u8, bf16>(last_bf.contents())
+                    .iter()
+                    .map(|v| v.to_f32())
+                    .collect();
+            ms.pending_h.write_bytes(bytemuck::cast_slice(&last_f32))?;
+            ms.pos = pos0 + chunk_len;
+        }
+        state.advance(chunk_len);
         if let Some(h) = &mut spec_state.hybrid {
             h.reset_for_generation();
         }
-        Ok(fed)
+        Ok(())
     }
 
     pub(super) fn collect_mtp_proposals(

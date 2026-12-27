@@ -1725,131 +1725,100 @@ impl GraphModel {
                 let chunk_cap = self.prefill_chunk.min(exec.max_m());
                 let logits_view = core.logits.view(0, &[1, vocab])?;
                 if graph.has_mtp() {
-                    if let Some(d) = draw {
-                        let mut fed = 0usize;
-                        prefill::chunks(tokens, chunk_cap, stop, |chunk, last| {
-                            if !last {
-                                fed += graph.prefill_mtp(
-                                    ctx,
-                                    st,
-                                    exec,
-                                    &logits_view,
-                                    spec_state,
-                                    spec_sc,
-                                    chunk,
-                                    &|| false,
-                                )?;
-                                return Ok(());
-                            }
-                            let chunk_len = chunk.len();
-                            let pos0 = st.pos();
-                            let h = graph.spec.dims.hidden_size;
-                            spec_state.note_input(pos0, chunk);
-                            spec_state.ensure_capacity(
+                    // Poll once before every chunk, including the first one.
+                    // Only a final chunk with a draw needs the sampling pass.
+                    return prefill::chunks(tokens, chunk_cap, stop, |chunk, last| {
+                        let Some(d) = draw.filter(|_| last) else {
+                            return graph.prefill_mtp_chunk(
                                 ctx,
-                                graph,
-                                pos0 + chunk_len,
-                                pos0,
-                            )?;
-                            let m =
-                                spec_state.mtp_state().context("missing MTP state")?;
-                            spec_sc
-                                .mtp_hbuf()
-                                .view(0, &[h])?
-                                .write_bytes(m.pending_h.contents())?;
-                            let tok_v =
-                                spec_sc.mtp_tokens_buf().view(0, &[chunk_len])?;
-                            tok_v.write_bytes(bytemuck::cast_slice(chunk))?;
-                            let df_aux = spec_sc
-                                .dflash2_aux_prefill()
-                                .map(|t| (t, 0usize, chunk_len));
-                            let mut pass = None;
-                            let runs =
-                                [SessionRun { state: st, pos: pos0, len: chunk_len }];
-                            graph.forward_layout_pass_with_mtp(
-                                ctx,
-                                &mut pass,
-                                None,
-                                &runs,
+                                st,
                                 exec,
-                                None,
-                                Some(chunk),
                                 &logits_view,
-                                LogitsMode::Last,
-                                None,
-                                df_aux,
-                                None,
-                                Some(spec_sc.mtp_hidden_norm()),
-                            )?;
-                            if graph.has_dflash2() {
-                                let p = open_pass(ctx, &mut pass)?;
-                                graph.materialize_dflash2_prefill(
-                                    ctx, p, spec_state, spec_sc, pos0, chunk_len,
-                                )?;
-                            }
-                            let ms =
-                                spec_state.mtp_state().context("missing MTP state")?;
-                            graph.encode_mtp_prompt(
-                                ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0,
-                                chunk_len,
-                            )?;
-                            let p = open_pass(ctx, &mut pass)?;
-                            sample_f32(
-                                ctx,
-                                p,
-                                &core.logits,
-                                &core.sampler,
-                                d.params,
-                                d.step,
-                                &core.next_token.view(0, &[1])?,
-                            )?;
-                            flush_pass(&mut pass)?;
-                            if let Some(ms) = spec_state.mtp_state_mut() {
-                                let last_bf = spec_sc
-                                    .mtp_hidden_norm()
-                                    .view((chunk_len - 1) * h, &[h])?;
-                                let last_f32: Vec<f32> =
-                                    bytemuck::cast_slice::<u8, half::bf16>(
-                                        last_bf.contents(),
-                                    )
-                                    .iter()
-                                    .map(|v| v.to_f32())
-                                    .collect();
-                                ms.pending_h
-                                    .write_bytes(bytemuck::cast_slice(&last_f32))?;
-                                ms.pos = pos0 + chunk_len;
-                            }
-                            if let Some(hybrid) = spec_state.hybrid_mut() {
-                                hybrid.reset_for_generation();
-                            }
-                            st.advance(chunk_len);
-                            fed += chunk_len;
-                            Ok(())
-                        })?;
-                        return Ok(fed);
-                    }
-                    let mut fed = 0usize;
-                    while fed < tokens.len() {
-                        if fed > 0 && stop() {
-                            break;
-                        }
-                        let chunk_len = (tokens.len() - fed).min(chunk_cap);
-                        let n = graph.prefill_mtp(
+                                spec_state,
+                                spec_sc,
+                                chunk,
+                            );
+                        };
+                        let chunk_len = chunk.len();
+                        let pos0 = st.pos();
+                        let h = graph.spec.dims.hidden_size;
+                        spec_state.note_input(pos0, chunk);
+                        spec_state.ensure_capacity(
                             ctx,
-                            st,
-                            exec,
-                            &logits_view,
-                            spec_state,
-                            spec_sc,
-                            &tokens[fed..fed + chunk_len],
-                            stop,
+                            graph,
+                            pos0 + chunk_len,
+                            pos0,
                         )?;
-                        fed += n;
-                        if n < chunk_len {
-                            break;
+                        let m = spec_state.mtp_state().context("missing MTP state")?;
+                        spec_sc
+                            .mtp_hbuf()
+                            .view(0, &[h])?
+                            .write_bytes(m.pending_h.contents())?;
+                        let tok_v = spec_sc.mtp_tokens_buf().view(0, &[chunk_len])?;
+                        tok_v.write_bytes(bytemuck::cast_slice(chunk))?;
+                        let df_aux = spec_sc
+                            .dflash2_aux_prefill()
+                            .map(|t| (t, 0usize, chunk_len));
+                        let mut pass = None;
+                        let runs =
+                            [SessionRun { state: st, pos: pos0, len: chunk_len }];
+                        graph.forward_layout_pass_with_mtp(
+                            ctx,
+                            &mut pass,
+                            None,
+                            &runs,
+                            exec,
+                            None,
+                            Some(chunk),
+                            &logits_view,
+                            LogitsMode::Last,
+                            None,
+                            df_aux,
+                            None,
+                            Some(spec_sc.mtp_hidden_norm()),
+                        )?;
+                        if graph.has_dflash2() {
+                            let p = open_pass(ctx, &mut pass)?;
+                            graph.materialize_dflash2_prefill(
+                                ctx, p, spec_state, spec_sc, pos0, chunk_len,
+                            )?;
                         }
-                    }
-                    return Ok(fed);
+                        let ms = spec_state.mtp_state().context("missing MTP state")?;
+                        graph.encode_mtp_prompt(
+                            ctx, &mut pass, ms, exec, spec_sc, &tok_v, pos0, chunk_len,
+                        )?;
+                        let p = open_pass(ctx, &mut pass)?;
+                        sample_f32(
+                            ctx,
+                            p,
+                            &core.logits,
+                            &core.sampler,
+                            d.params,
+                            d.step,
+                            &core.next_token.view(0, &[1])?,
+                        )?;
+                        flush_pass(&mut pass)?;
+                        if let Some(ms) = spec_state.mtp_state_mut() {
+                            let last_bf = spec_sc
+                                .mtp_hidden_norm()
+                                .view((chunk_len - 1) * h, &[h])?;
+                            let last_f32: Vec<f32> =
+                                bytemuck::cast_slice::<u8, half::bf16>(
+                                    last_bf.contents(),
+                                )
+                                .iter()
+                                .map(|v| v.to_f32())
+                                .collect();
+                            ms.pending_h
+                                .write_bytes(bytemuck::cast_slice(&last_f32))?;
+                            ms.pos = pos0 + chunk_len;
+                        }
+                        if let Some(hybrid) = spec_state.hybrid_mut() {
+                            hybrid.reset_for_generation();
+                        }
+                        st.advance(chunk_len);
+                        Ok(())
+                    });
                 }
                 prefill::chunks(tokens, chunk_cap, stop, |part, last| {
                     let need_logits = last && draw.is_some();
