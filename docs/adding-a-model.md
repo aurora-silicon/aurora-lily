@@ -241,12 +241,16 @@ For a resident Qwen4 target with DFlash2, run the packed checkpoint test
 with `LILY_MODEL_DIR_FLASH` and `LILY_DFLASH2` set to their directories.
 Two sessions of different lengths each stop after their pending input.
 The next turn reuses the same scratch. Both scheduling entry points must
-produce identical proposals and target draws with the full budget.
+produce identical proposals and target draws with the full budget. Run
+with cost pruning on for two repeating sequences, then off for two
+irregular sequences that must fill every draft slot.
 
 ```sh
-LILY_BATCH_DFLASH2=1 LILY_DFLASH2_HYBRID=0 cargo test --profile release-test \
-  --locked --test test_engine_conformance -- --ignored --test-threads=1 \
-  --exact qwen4_packed_draft_replay
+for gate in 1 0; do
+  LILY_DRAFT_GATE=$gate LILY_BATCH_DFLASH2=1 LILY_DFLASH2_HYBRID=0 \
+    cargo test --profile release-test --locked --test test_engine_conformance \
+    -- --ignored --test-threads=1 --exact qwen4_packed_draft_replay || exit 1
+done
 ```
 
 ## Connect an assistant

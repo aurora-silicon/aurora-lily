@@ -566,8 +566,19 @@ impl<M: LanguageModel> Engine<'_, M> {
         let params = SamplingParams::greedy();
         let mut states = [model.new_state(ctx, 128)?, model.new_state(ctx, 128)?];
         let mut pending = [0; 2];
+        let gated = lily::spec::control::draft_gate_env();
         for (slot, state) in states.iter_mut().enumerate() {
-            pending[slot] = self.draw(state, &prompt(41 + slot * 12))?.token;
+            let mut tokens = prompt(41 + slot * 12);
+            if gated {
+                // A cost-aware drafter can skip an unpredictable continuation
+                // entirely. Give each session a distinct, repeating motif so
+                // both sessions actually have proposals to roll back.
+                let period = 5 + slot * 2;
+                for i in period..tokens.len() {
+                    tokens[i] = tokens[i % period];
+                }
+            }
+            pending[slot] = self.draw(state, &tokens)?.token;
         }
         let width = states.len();
         model.resize_session_slots(ctx, &mut self.scratch, width)?;
@@ -599,11 +610,15 @@ impl<M: LanguageModel> Engine<'_, M> {
                 model.draft_initial_batch(ctx, &mut self.scratch, &mut reqs)?
             }
             .context("packed DFlash2 did not run")?;
-            ensure!(
-                drafts.len() == width
-                    && drafts.iter().all(|d| !d.is_empty() && d.len() <= DRAFTS),
-                "invalid batched proposals"
-            );
+            assert_eq!(drafts.len(), width);
+            for (slot, proposal) in drafts.iter().enumerate() {
+                let minimum = if gated { 1 } else { DRAFTS };
+                ensure!(
+                    (minimum..=DRAFTS).contains(&proposal.len()),
+                    "step {step}, slot {slot} got {} proposals, expected {minimum}..={DRAFTS}",
+                    proposal.len()
+                );
+            }
             let mut blocks: Vec<_> = states
                 .iter_mut()
                 .enumerate()
