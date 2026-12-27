@@ -1707,3 +1707,41 @@ impl crate::machine::Source for Blank {
         Ok(Reading::default())
     }
 }
+
+/// Measure the idle recorder thread alone. This needs a Linux task clock
+/// and a real temporary store so that the recorder follows its normal loop.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "timing only"]
+fn idle_recorder_thread_cpu_time() {
+    let root = temp_root("idle-clock");
+    let path = root.join("lily.sqlite");
+    let board = Arc::new(Board::default());
+    let recorder = Recorder::start(Some(&path), &board, None);
+    let thread = || {
+        fs::read_dir("/proc/self/task").unwrap().flatten().find_map(|task| {
+            let name = fs::read_to_string(task.path().join("comm")).ok()?;
+            (name.trim() == "lily-recorder").then(|| task.path().join("schedstat"))
+        })
+    };
+    assert!(eventually(|| thread().is_some()));
+    let stats = thread().unwrap();
+    let elapsed_ns = || -> u64 {
+        fs::read_to_string(&stats)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    std::thread::sleep(Duration::from_millis(200));
+    let before = elapsed_ns();
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_secs(2));
+    let cpu = elapsed_ns() - before;
+    eprintln!("idle_recorder cpu_ns={cpu} elapsed_ns={}", start.elapsed().as_nanos());
+    recorder.finish(Duration::from_secs(5));
+    drop(board);
+    let _ = fs::remove_dir_all(&root);
+}
