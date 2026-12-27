@@ -2729,7 +2729,7 @@ fn mix_many_states_matches_cpu() {
     let queries = f32s(&mut rng, n_q * h, -0.5, 0.5);
     let tstates: Vec<Tensor> =
         states.iter().map(|s| Tensor::from_f32(&ctx, s, &[rows, h]).unwrap()).collect();
-    let mut ptrs = vec![0u64; 16];
+    let mut ptrs = [0u64; 16];
     for (i, t) in tstates.iter().enumerate() {
         ptrs[i] = t.buffer().address() + t.binding().1 as u64;
     }
@@ -3690,8 +3690,8 @@ fn moe_grouped_sgemm_matches_cpu_across_tile_sizes() {
     // (sg_tile_64 + 2-pair tail). The 16x 0.5 + 16x 0.001 pattern distinguishes
     // 16-element vs 32-element FP16 widening.
     let mut x_pat = vec![0.0f32; h];
-    for c in 0..h {
-        x_pat[c] = if (c % 32) < 16 { 0.5 } else { 0.001 };
+    for (c, value) in x_pat.iter_mut().enumerate() {
+        *value = if (c % 32) < 16 { 0.5 } else { 0.001 };
     }
     let gu_sc_p = vec![1.0f32; ne];
     let dn_sc_p = vec![1.0f32; ne];
@@ -3930,7 +3930,7 @@ fn moe_sgemm_register_experts_match_cpu_and_tile64_bit_exact() {
     {
         let off = 4 * bpr * bb;
         let blk = &mut raw_ovf[off..off + bb];
-        let d = half::f16::from_f32(0.333251953125).to_bits();
+        let d = half::f16::from_f32(0.333_251_95).to_bits();
         blk[0] = (d & 0xff) as u8;
         blk[1] = (d >> 8) as u8;
         blk[2] = 0x56; // element 0 = code 2 (+1), elements 1..3 = code 1 (0)
@@ -6526,8 +6526,7 @@ fn kv_prep_q8_matches_cpu_ref_and_handles_edge_cases() {
     let mut k_raw_v = vec![0.0f32; rows * c];
     let mut v_raw_v = vec![0.0f32; rows * c];
     for r in 1..rows {
-        for g in 0..(c / KV_Q8_GROUP) {
-            let sk = group_scales[g];
+        for (g, &sk) in group_scales[..c / KV_Q8_GROUP].iter().enumerate() {
             let sv = if g % 2 == 0 { 1e-3 } else { 2.0 };
             for i in 0..KV_Q8_GROUP {
                 let idx = r * c + g * KV_Q8_GROUP + i;

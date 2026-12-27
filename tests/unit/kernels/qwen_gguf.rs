@@ -665,10 +665,10 @@ fn mxfp4_matches_ggml_values() {
         (125, 0.125),
         (129, 2.0),
         (140, 4096.0),
-        (2, 1.17549435e-38),
-        (1, 5.87747175e-39),
-        (0, 2.93873588e-39),
-        (252, 2.12676479e37),
+        (2, 1.175_494_4e-38),
+        (1, 5.877_472e-39),
+        (0, 2.938_736e-39),
+        (252, 2.126_764_8e37),
     ];
     // Byte j holds code j (low nibble, value j) and code 15 - j (high
     // nibble, value j + 16).
@@ -2225,9 +2225,7 @@ fn sgemm_part_bf16_m8_range_fallback_preserves_bf16_range() {
         let w_q8 = QWeight::from_bytes(&ctx, &q8_bytes, GgmlType::Q8_0, k, n).unwrap();
         let x_tiny = 2.0f32.powi(-25);
         let mut x_mix = vec![1.0f32; m * k];
-        for j in 0..k {
-            x_mix[j] = x_tiny;
-        }
+        x_mix[..k].fill(x_tiny);
         let tx_mix = Tensor::from_f32_as_bf16(&ctx, &x_mix, &[m, k]).unwrap();
         let y_q8 = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
         run(&ctx, |p| sgemm_part(&ctx, p, &tx_mix, &w_q8, &y_q8, m, k, n, 0).unwrap());
@@ -2585,7 +2583,7 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
             // 256-wide quantized `up` dot before sigmoid.
             let gpu_act = td.to_f32().unwrap();
             let mut expect_mixed = vec![0f32; h];
-            for j in 0..h {
+            for (j, mixed) in expect_mixed.iter_mut().enumerate() {
                 let mut acc = 0f32;
                 for s in 0..g {
                     let idx = s * h + j;
@@ -2594,11 +2592,11 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
                     let gate = 1.0 / (1.0 + (-logit).exp());
                     acc += gate * round_bf16(hn[idx]);
                 }
-                expect_mixed[j] = round_bf16(acc / g as f32);
+                *mixed = round_bf16(acc / g as f32);
             }
             assert_close(&tm.to_f32().unwrap(), &expect_mixed, 1e-2, 2e-2);
-            single_mixed.extend_from_slice(&tm.raw_bytes());
-            single_inj.extend_from_slice(&ti.raw_bytes());
+            single_mixed.extend_from_slice(tm.raw_bytes());
+            single_inj.extend_from_slice(ti.raw_bytes());
         }
         // Verify m = 2..=max_m matches m = 1 bit-for-bit on every row.
         for m in 2..=max_m {
@@ -2684,7 +2682,7 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
     assert_close(&td2.to_f32().unwrap(), &act2, 1e-2, 2e-2);
     let gpu_act2 = td2.to_f32().unwrap();
     let mut expect_m2 = vec![0f32; h2];
-    for j in 0..h2 {
+    for (j, mixed) in expect_m2.iter_mut().enumerate() {
         let mut acc = 0f32;
         for s in 0..g2 {
             let idx = s * h2 + j;
@@ -2692,7 +2690,7 @@ fn hc_read_q8_0_matches_cpu_and_is_row_count_invariant() {
             let gate = 1.0 / (1.0 + (-logit).exp());
             acc += gate * round_bf16(hn2[idx]);
         }
-        expect_m2[j] = round_bf16(acc / g2 as f32);
+        *mixed = round_bf16(acc / g2 as f32);
     }
     assert_close(&tm2.to_f32().unwrap(), &expect_m2, 1e-2, 2e-2);
 }
@@ -3353,7 +3351,7 @@ fn g16_gemv_and_moe_decode_are_row_count_invariant() {
             let tx = tx_all.view(row * cols, &[cols]).unwrap();
             let ty_out = Tensor::zeros(&ctx, &[rows], DType::F32).unwrap();
             run(&ctx, |p| gemv(&ctx, p, &w, &tx, &ty_out, 1).unwrap());
-            single.extend_from_slice(&ty_out.raw_bytes());
+            single.extend_from_slice(ty_out.raw_bytes());
         }
         for m in 2..=4usize {
             let tx = tx_all.view(0, &[m * cols]).unwrap();
@@ -3392,7 +3390,7 @@ fn g16_gemv_and_moe_decode_are_row_count_invariant() {
                 moe_down(&ctx, p, &wd, ff, h, &ta, &ts, &tc, None, &out, 1, used)
                     .unwrap()
             });
-            single.extend_from_slice(&out.raw_bytes());
+            single.extend_from_slice(out.raw_bytes());
         }
         for m in 2..=4usize {
             let ta = tact_all.view(0, &[m * used * ff]).unwrap();
@@ -3490,7 +3488,7 @@ fn hc_read_bf16_matches_cpu_and_is_row_count_invariant() {
         assert_close(&ti.to_f32().unwrap(), &expect_inj, 1e-2, 2e-2);
         let gpu_act = td.to_f32().unwrap();
         let mut expect_mixed = vec![0f32; h];
-        for j in 0..h {
+        for (j, mixed) in expect_mixed.iter_mut().enumerate() {
             let mut acc = 0f32;
             for s in 0..g {
                 let idx = s * h + j;
@@ -3498,7 +3496,7 @@ fn hc_read_bf16_matches_cpu_and_is_row_count_invariant() {
                 let sig = 1.0 / (1.0 + (-logit).exp());
                 acc += sig * round_bf16(hn[idx]);
             }
-            expect_mixed[j] = round_bf16(acc / g as f32);
+            *mixed = round_bf16(acc / g as f32);
         }
         assert_close(&tm.to_f32().unwrap(), &expect_mixed, 1e-2, 2e-2);
         single_mixed.extend_from_slice(tm.raw_bytes());
@@ -3696,7 +3694,7 @@ fn hc_up_mix_prefill_m8_matches_cpu() {
 }
 
 /// Fused 8x8x8 BF16 cooperative-matrix prefill hyper-connection down-projection
-/// + scaled SiLU (`hc_down_silu_prefill_m8`, 32x128 tile) matches the f32 CPU
+/// and scaled SiLU (`hc_down_silu_prefill_m8`, 32x128 tile) matches the f32 CPU
 /// reference for Q8_0 and BF16 weights across ragged M and R shapes.
 #[cfg(target_os = "linux")]
 #[test]
@@ -4696,20 +4694,16 @@ fn moe_grouped_sgemm_m8_covers_all_types_skipped_expert_and_q8_overflow() {
     let w_up_m = make_bf16_w(&[(0, 512.0), (32, -512.0), (64, 1024.0)]);
     let mut x_m = vec![0.0f32; 32 * qk];
     for r in 0..32 {
-        x_m[r * qk + 0] = 1.0;
+        x_m[r * qk] = 1.0;
         x_m[r * qk + 1] = 2.0f32.powi(-30);
         x_m[r * qk + 32] = 1.0;
         x_m[r * qk + 64] = 2.0f32.powi(-30);
         x_m[r * qk + 96] = 2.0;
     }
     let tx_m = Tensor::from_f32_as_bf16(&ctx, &x_m, &[32 * qk]).unwrap();
-    let tsel_m = Tensor::from_bytes(
-        &ctx,
-        bytemuck::cast_slice(&vec![0u32; 32]),
-        &[32],
-        DType::U32,
-    )
-    .unwrap();
+    let tsel_m =
+        Tensor::from_bytes(&ctx, bytemuck::cast_slice(&[0u32; 32]), &[32], DType::U32)
+            .unwrap();
     let sc_m = MoeGroupScratch::new(&ctx, 32, 1, qn, qk).unwrap();
     run(&ctx, |p| {
         moe_grouped_sgemm_routed(
@@ -4793,7 +4787,7 @@ fn iq4_moe_decode_scales_before_product_without_overflow() {
 
     // IQ4_XS: 1 block of 136 bytes per row; sh = 0xAAAA sets ls[ib] = 32 (dl = 0)
     // for every sub-block; sl = 0x01 sets ls[0] = 33 (dl[0] = +d), q[0] = 15 (113).
-    let mut row_xs = vec![0u8; 136];
+    let mut row_xs = [0u8; 136];
     row_xs[0..2].copy_from_slice(&0x0400u16.to_le_bytes());
     row_xs[2..4].copy_from_slice(&0xaaaau16.to_le_bytes());
     row_xs[4] = 0x01; // ls[0] = 33 -> dl[0] = +d, ls[1..7] = 32 -> dl = 0
@@ -4801,7 +4795,7 @@ fn iq4_moe_decode_scales_before_product_without_overflow() {
     let raw_xs: Vec<u8> =
         std::iter::repeat_n(&row_xs[..], n).flatten().copied().collect();
 
-    let mut row_xs_one = vec![0u8; 136];
+    let mut row_xs_one = [0u8; 136];
     row_xs_one[0..2].copy_from_slice(&0x3c00u16.to_le_bytes());
     row_xs_one[2..4].copy_from_slice(&0xaaaau16.to_le_bytes());
     row_xs_one[4] = 0x10; // ls[1] = 33 -> dl[1] = +1.0, ls[0,2..7] = 32 -> dl = 0
@@ -5241,7 +5235,8 @@ fn g16_gemv_q8_r16_and_bf16_narrow_match_cpu_and_m1_to_m4_bitwise() {
 fn moe_group_sliced_matches_cpu_stable_sort_across_boundaries() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(0x24_65534);
-    let cases: &[(usize, usize, usize, bool, usize, Option<u32>)] = &[
+    type SlicedCase = (usize, usize, usize, bool, usize, Option<u32>);
+    let cases: &[SlicedCase] = &[
         (255, 256, 32, false, 1024, None), // below sliced threshold (fallback)
         (256, 256, 32, false, 1024, None), // exact sliced entry
         (4096, 256, 32, false, 1024, None), // 512p regime
@@ -5607,9 +5602,7 @@ fn moe_kquant_and_iq4_xs_stream_match_cpu_across_row_counts() {
         let wg = QWeight::from_bytes(&ctx, &raw_g, ty, k, ff).unwrap();
         let wu = QWeight::from_bytes(&ctx, &raw_u, ty, k, ff).unwrap();
         let mut x = vec![0.0f32; k];
-        for i in 0..8 {
-            x[i] = 2.0f32.powi(126);
-        }
+        x[..8].fill(2.0f32.powi(126));
         x[32] = 1.0;
         let tx = Tensor::from_f32_as_bf16(&ctx, &x, &[k]).unwrap();
         let sel = [0u32];
@@ -8411,12 +8404,12 @@ fn qg_cmat_bf16_matches_cpu_and_is_row_invariant_m1_to_m16() {
                 let stride = y_stride.unwrap_or(n);
                 let elem_bytes = if dt == DType::BF16 { 2 } else { 4 };
                 let got_all = y.raw_bytes();
-                for r in 0..m {
+                for (r, expected) in ref_bytes[s][..m].iter().enumerate() {
                     let off = r * stride * elem_bytes;
                     let got_row = &got_all[off..off + n * elem_bytes];
                     assert_eq!(
                         got_row,
-                        ref_bytes[s][r].as_slice(),
+                        expected.as_slice(),
                         "{} set={s} m={m} r={r} dt={dt:?}: not bit-exact with m=1",
                         case.label
                     );
@@ -8998,12 +8991,12 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
                 let stride = y_stride.unwrap_or(n);
                 let elem_bytes = if dt == DType::BF16 { 2 } else { 4 };
                 let got_all = y.raw_bytes();
-                for r in 0..m {
+                for (r, expected) in ref_bytes[s][..m].iter().enumerate() {
                     let off = r * stride * elem_bytes;
                     let got_row = &got_all[off..off + n * elem_bytes];
                     assert_eq!(
                         got_row,
-                        ref_bytes[s][r].as_slice(),
+                        expected.as_slice(),
                         "{} set={s} m={m} r={r} dt={dt:?}: not bit-exact with m=1",
                         case.label
                     );
@@ -9016,7 +9009,8 @@ fn qg_cmat_q8_0_matches_cpu_and_is_row_invariant_m1_to_m16() {
     // tiers: (512, 2048) spans n16_sk16 + n16_sk4.
     let (km, mm) = (128usize, 4usize);
     let (_, xm) = bf16_input(&ctx, &mut rng, mm * km);
-    for (label, na, nb) in [("sk16_sk4", 512usize, 2048usize)] {
+    {
+        let (label, na, nb) = ("sk16_sk4", 512usize, 2048usize);
         assert_ne!(
             cmat_q8_0_variant(&ctx, na),
             cmat_q8_0_variant(&ctx, nb),
@@ -12212,6 +12206,10 @@ fn min_median(mut v: Vec<f64>) -> (f64, f64) {
     (v[0], med)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the timing probe in shader binding and parameter order."
+)]
 fn hc_down_dispatch(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,

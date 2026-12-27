@@ -1036,7 +1036,8 @@ fn subgroup_sum_order_probe() {
         let folded: Vec<f32> = (0..h).map(|i| v[i] + v[i + h]).collect();
         butterfly(&folded)
     }
-    let candidates: [(&str, fn(&[f32]) -> f32); 4] = [
+    type Reduction = fn(&[f32]) -> f32;
+    let candidates: [(&str, Reduction); 4] = [
         ("ascending", |v| v.iter().fold(0.0, |a, b| a + b)),
         ("descending", |v| v.iter().rev().fold(0.0, |a, b| a + b)),
         ("adjacent pairs tree", tree),

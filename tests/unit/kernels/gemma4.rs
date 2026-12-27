@@ -1979,7 +1979,7 @@ fn producers_write_the_int8_quant_q8x_writes() {
         let ds = d1.to_f32().unwrap();
         let scales: Vec<f32> = ds[..m * k / 16].iter().step_by(2).copied().collect();
         assert!(scales.iter().any(|d| d.is_nan()), "{name}: no nonfinite block");
-        assert!(scales.iter().any(|&d| d == 0.0), "{name}: no zero block");
+        assert!(scales.contains(&0.0), "{name}: no zero block");
     }
     // The attention merge: heads of 16 x 256 a row.
     let (d, kvh, heads, pos) = (256, 8, 16, 700);
@@ -2037,7 +2037,7 @@ fn producers_write_the_int8_quant_q8x_writes() {
     let ds = d1.to_f32().unwrap();
     let scales: Vec<f32> = ds[..m * k / 16].iter().step_by(2).copied().collect();
     assert!(scales.iter().any(|d| d.is_nan()), "merge: no nonfinite block");
-    assert!(scales.iter().any(|&d| d == 0.0), "merge: no zero block");
+    assert!(scales.contains(&0.0), "merge: no zero block");
 }
 
 /// quant_q8x on edge blocks: codes in [-127, 127] with the sign of their

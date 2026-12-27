@@ -57,7 +57,7 @@ fn apply_gate_up_act(g: f32, u: f32, act: Fp4GateUpAct, limit: f32) -> f32 {
         }
         Fp4GateUpAct::Relu2Clamped16 => relu2_clamped16(g) * u,
         Fp4GateUpAct::GeluTanh => {
-            let k = 0.797_884_56_f32;
+            let k = 0.797_884_6_f32;
             0.5 * g * (1.0 + (k * (g + 0.044_715 * g * g * g)).tanh()) * u
         }
     }
@@ -180,9 +180,9 @@ fn gen_ggml_nvfp4(rng: &mut Rng, e: usize, n: usize, k: usize) -> Vec<u8> {
     let row_bytes = (k / 64) * 36;
     let mut data = vec![0u8; e * n * row_bytes];
     for blk in data.chunks_exact_mut(36) {
-        for s in 0..4 {
+        for scale in &mut blk[..4] {
             // Finite positive E4M3FN scales in a moderate range (0x20..0x48).
-            blk[s] = 0x20 + (rng.next_byte() % 0x28);
+            *scale = 0x20 + (rng.next_byte() % 0x28);
         }
         for b in &mut blk[4..] {
             *b = rng.next_byte();

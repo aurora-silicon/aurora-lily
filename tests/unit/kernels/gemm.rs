@@ -625,7 +625,7 @@ fn gemm_prefill_abba_timing() {
         loop {
             let timed = warm.elapsed() >= crate::kernels::qsa::tests::chain_warmup_ms();
             // ABBA: alternate arm order each round.
-            let order: Vec<usize> = if round % 2 == 0 {
+            let order: Vec<usize> = if round.is_multiple_of(2) {
                 (0..arms.len()).collect()
             } else {
                 (0..arms.len()).rev().collect()

@@ -5157,7 +5157,7 @@ fn sgemm_m8_preserves_fp16_precision_and_recovers_fp32_overflow() {
         let mut x_vals = vec![0.0f32; m * k];
         for r in 0..m {
             x_vals[r * k] = 1.0;
-            x_vals[r * k + 1] = -1.001953125;
+            x_vals[r * k + 1] = -1.001_953_1;
         }
         let x = tensor(&ctx, &x_vals);
         let y = zeros(&ctx, m * n);
@@ -6726,11 +6726,11 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                     gemv_cmat_q8_0_f32_sets(&ctx, p, &[(w, &y)], &tx, m).unwrap()
                 });
                 let raw = y.raw_bytes();
-                for r in 0..m {
+                for (r, expected) in ref_bytes[s][..m].iter().enumerate() {
                     let off = r * w.rows * 4;
                     assert_eq!(
                         &raw[off..off + w.rows * 4],
-                        ref_bytes[s][r].as_slice(),
+                        expected.as_slice(),
                         "K={cols} N={} m={m} r={r} raw_bytes != m=1",
                         w.rows
                     );
@@ -6755,11 +6755,11 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
             let gb = yg.raw_bytes();
             let sb = ys.raw_bytes();
             assert_eq!(gb, sb, "K={cols} mixed 4-set {s} grouped != standalone");
-            for r in 0..m {
+            for (r, expected) in ref_bytes[s][..m].iter().enumerate() {
                 let off = r * w.rows * 4;
                 assert_eq!(
                     &gb[off..off + w.rows * 4],
-                    ref_bytes[s][r].as_slice(),
+                    expected.as_slice(),
                     "K={cols} mixed 4-set {s} r={r} != m=1"
                 );
             }
@@ -6803,11 +6803,11 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                         .unwrap()
                 });
                 let raw = y.raw_bytes();
-                for r in 0..m {
+                for (r, expected) in m1_str[..m].iter().enumerate() {
                     let off = r * y_stride * 4;
                     assert_eq!(
                         &raw[off..off + w.rows * 4],
-                        m1_str[r].as_slice(),
+                        expected.as_slice(),
                         "strided K={cols} N={} pad={pad} m={m} r={r} != m=1",
                         w.rows
                     );
@@ -6857,11 +6857,11 @@ fn gemv_cmat_q8_0_f32_matches_cpu_and_is_row_invariant_m1_to_m16() {
                             .unwrap()
                     });
                     let raw = y.raw_bytes();
-                    for r in 0..m {
+                    for (r, expected) in ref_bytes[2][..m].iter().enumerate() {
                         let off = r * w_wide.rows * 4;
                         assert_eq!(
                             &raw[off..off + w_wide.rows * 4],
-                            ref_bytes[2][r].as_slice(),
+                            expected.as_slice(),
                             "mode={mode_name} m={m} r={r} != cmat_q8_0_f32"
                         );
                     }
@@ -6977,7 +6977,7 @@ fn gemv_cmat_q8_0_f32_timing() {
         for &m in &ms {
             let mut best = [f64::MAX; 5]; // [replaced_scalar, bf16_sk4, oz_sk8, f32_sk4, f32_sk8]
             for _round in 0..4 {
-                for mode_idx in 0..5 {
+                for (mode_idx, best_time) in best.iter_mut().enumerate() {
                     let pass = ctx.begin().unwrap();
                     for _ in 0..repeat {
                         match mode_idx {
@@ -7083,7 +7083,7 @@ fn gemv_cmat_q8_0_f32_timing() {
                     }
                     let t = std::time::Instant::now();
                     pass.commit_wait().unwrap();
-                    best[mode_idx] = best[mode_idx].min(t.elapsed().as_secs_f64());
+                    *best_time = best_time.min(t.elapsed().as_secs_f64());
                 }
             }
             let mode_us: [f64; 5] = std::array::from_fn(|i| {
@@ -8606,7 +8606,7 @@ fn gemv_q4_k_repacked_matches_cpu() {
                 w_rep = Some(repack_q4_k_nax_tile(&ctx, p, &w_raw).unwrap());
             });
             let w_rep = w_rep.unwrap();
-            rep_cpus.push(dequant_repacked_f16(&raw, &w_rep.t.raw_bytes(), rows, cols));
+            rep_cpus.push(dequant_repacked_f16(&raw, w_rep.t.raw_bytes(), rows, cols));
             rep_ws.push(w_rep);
         }
         for &m in &[1usize, 2, 6, 16] {

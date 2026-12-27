@@ -2009,7 +2009,7 @@ fn gdn_verify_regscan_matches_unfused_bit_for_bit() {
                 &u32_bytes(m),
                 &u32_bytes(h),
                 &u32_bytes(h / hk),
-                &u32_bytes(if m > 1 { m - 1 } else { 0 }),
+                &u32_bytes(m.saturating_sub(1)),
             ],
             Grid::Threadgroups { groups: (h, dim / 16, 1), threadgroup: (32, 4, 1) },
         )

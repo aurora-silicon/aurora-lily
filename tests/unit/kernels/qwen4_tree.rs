@@ -96,13 +96,12 @@ fn sample_branching_tree_12() -> VerifyTree {
 fn root_to_leaf_paths(tree: &VerifyTree) -> Vec<Vec<u32>> {
     let m = tree.len();
     let mut has_child = vec![false; m];
-    for (r, row) in tree.rows.iter().enumerate().skip(1) {
+    for row in tree.rows.iter().skip(1) {
         has_child[row.parent.unwrap_or(0) as usize] = true;
-        let _ = r;
     }
     let mut paths = Vec::new();
-    for leaf in 0..m {
-        if !has_child[leaf] {
+    for (leaf, &has_children) in has_child.iter().enumerate() {
+        if !has_children {
             paths.push(tree.path_to_root(leaf).expect("path to root"));
         }
     }
@@ -191,14 +190,14 @@ fn verify_dfs_schedule_simulation(
     assert!(visited.iter().all(|&v| v));
 
     // Verify every node's simulated state matches direct root-to-node replay.
-    for node in 0..sched.m {
+    for (node, &state) in final_state.iter().enumerate() {
         let path = tree.path_to_root(node).expect("path");
         let mut expected = 7u64;
         for &p in &path {
             expected = expected.wrapping_mul(31).wrapping_add(p as u64 + 1);
         }
         assert_eq!(
-            final_state[node], expected,
+            state, expected,
             "DFS checkpoint simulation mismatch at node {node}"
         );
     }
@@ -219,13 +218,9 @@ fn tree_schedule_dfs_branch_checkpointing_is_exact() {
     assert_eq!(verify_dfs_schedule_simulation(&star, 1), 1);
 
     // 7-branch caterpillar (16 nodes: spine 0->1->...->8, each of 0..7 also has a leaf).
-    let mut cat_parents = vec![0u32; 16];
-    for i in 1..=8 {
-        cat_parents[i] = (i - 1) as u32;
-    }
-    for i in 0..7 {
-        cat_parents[9 + i] = i as u32;
-    }
+    let mut cat_parents = vec![0u32];
+    cat_parents.extend(0..8);
+    cat_parents.extend(0..7);
     let caterpillar =
         VerifyTree::from_tokens_parents((0..16).collect(), cat_parents).expect("cat");
     assert_eq!(verify_dfs_schedule_simulation(&caterpillar, 1), 1);
@@ -243,14 +238,15 @@ fn ple_node_hists_match_serial_ngram_advance() {
     let tree = sample_branching_tree_16();
     let hist0 = [42u32, 99u32];
     let hists = TreeSchedule::ple_node_hists(&tree, hist0);
-    for node in 0..tree.len() {
+    assert_eq!(hists.len(), tree.len());
+    for (node, &hist) in hists.iter().enumerate() {
         let path = tree.path_to_root(node).expect("path");
         let prefix_tokens: Vec<u32> = path[..path.len() - 1]
             .iter()
             .map(|&n| tree.rows[n as usize].token)
             .collect();
         let expected = NgramHasher::advance(hist0, &prefix_tokens);
-        assert_eq!(hists[node], expected, "PLE hist mismatch at node {node}");
+        assert_eq!(hist, expected, "PLE hist mismatch at node {node}");
     }
 }
 

@@ -262,7 +262,8 @@ fn gemm_q8_grouped_matches_cpu() {
         }
     }
     let mut rng = StdRng::seed_from_u64(42);
-    let cases: [(&str, usize, usize, usize, Vec<usize>, bool); 8] = [
+    type GroupedCase = (&'static str, usize, usize, usize, Vec<usize>, bool);
+    let cases: [GroupedCase; 8] = [
         // All tile boundaries and sentinel padding with gs = 64.
         (
             "boundaries_gs64",
@@ -2255,7 +2256,8 @@ fn gemv_quant_sets_match_separate_bits() {
     let ctx = MetalContext::new().expect("metal context");
     let mut rng = StdRng::seed_from_u64(17);
     // (bits, N, f32 output) per set; K per case.
-    let cases: [(usize, &[(usize, usize, bool)]); 4] = [
+    type QuantSet = (usize, usize, bool);
+    let cases: [(usize, &[QuantSet]); 4] = [
         (2560, &[(8, 512, true), (8, 1280, false), (8, 1, true)]),
         (2560, &[(8, 1283, false), (8, 2049, false), (8, 7, true), (8, 33, false)]),
         (

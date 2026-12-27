@@ -1201,7 +1201,7 @@ fn gemm_skinny_q8_reg_rows_do_not_depend_on_the_dispatch() {
             }
             for (start, len) in slices {
                 // A bf16 scale view must start 4-byte aligned.
-                if (start * (k / GROUP_SIZE)) % 2 != 0 {
+                if !(start * (k / GROUP_SIZE)).is_multiple_of(2) {
                     continue;
                 }
                 let got = run(&ta, m, &quant_view_rows(&w, start, len), len);

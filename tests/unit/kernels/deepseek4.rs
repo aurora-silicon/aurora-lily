@@ -711,7 +711,7 @@ fn attention_case(
             })
             .collect();
         let run_rows: Vec<f32> = rows[pos0..].concat();
-        let n_comp = if ratio == 0 { 0 } else { total / ratio };
+        let n_comp = total.checked_div(ratio).unwrap_or(0);
         let comp: Vec<Vec<f32>> = (0..n_comp.max(1))
             .map(|_| {
                 f32s(&mut rng, 512, -1.0, 1.0).iter().map(|&v| round_f16(v)).collect()
@@ -766,13 +766,13 @@ fn attention_case(
             let p = pos0 + i;
             let mut vis: Vec<&[f32]> =
                 (p + 1 - (p + 1).min(128)..=p).map(|x| rows[x].as_slice()).collect();
-            if ratio != 0 {
+            if let Some(visible) = (p + 1).checked_div(ratio) {
                 if select {
                     for &cidx in &sel[i * k..i * k + counts[i] as usize] {
                         vis.push(&comp[cidx as usize]);
                     }
                 } else {
-                    for cc in comp.iter().take((p + 1) / ratio) {
+                    for cc in comp.iter().take(visible) {
                         vis.push(cc);
                     }
                 }

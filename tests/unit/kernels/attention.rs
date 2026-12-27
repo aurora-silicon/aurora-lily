@@ -3240,9 +3240,9 @@ fn nvfp4_exhaustive_decode_exact_in_bf16_and_nan_marker() {
     // every finite product has zero low 16 FP32 bits (exact in BF16).
     for byte in 0u8..=0x7Fu8 {
         let mut codes = [0u8; 8];
-        for j in 0..8 {
+        for (j, code) in codes.iter_mut().enumerate() {
             // Pack dim 2j = code 2j (low nibble), dim 2j+1 = code 2j+1 (high nibble).
-            codes[j] = (2 * j as u8) | (((2 * j + 1) as u8) << 4);
+            *code = (2 * j as u8) | (((2 * j + 1) as u8) << 4);
         }
         let f32s = nvfp4_dequantize_block_f32(&codes, byte);
         let bf16s = nvfp4_dequantize_block_bf16(&codes, byte);

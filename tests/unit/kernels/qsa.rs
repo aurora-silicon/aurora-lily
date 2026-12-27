@@ -1753,6 +1753,10 @@ fn cpu_select_expected(scores: &[f32], nb: usize, k_max: usize) -> Vec<u32> {
     sel
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Keep the selection buffers and dimensions in dispatch order."
+)]
 fn run_select_named(
     ctx: &MetalContext,
     name: &'static str,
@@ -2007,6 +2011,10 @@ fn scores_nax64_matches_cpu_and_nax16() {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The reference takes the same inputs and dimensions as the Q8 kernels."
+)]
 fn cpu_qsa_attention_q8(
     q: &[f32],
     k_deq: &[f32],
