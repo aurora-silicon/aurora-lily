@@ -81,7 +81,11 @@ fn substitution_repeats_across_bursts_until_the_target_disagrees() {
     copy.ingest(&source[56..=58]);
     copy.note_outcome_clamped(true, MAX_COPY, 2, 0.8, false);
     assert!(copy.edit.is_none());
-    copy.ingest(&source[59..73]);
+    // Advance the existing poor-copy cooldown on ordinary decode steps.
+    for token in &source[59..73] {
+        copy.ingest(std::slice::from_ref(token));
+        copy.note_outcome(false, 0);
+    }
     assert_eq!(copy.merge_with_alpha(&[1], 7, MAX_COPY, 0.8, false).0[0], source[73]);
 }
 
