@@ -411,6 +411,16 @@ impl<M: LanguageModel> Engine<'_, M> {
             for (written, bytes) in [(prefix.len(), &exact), (state.pos(), &longer)] {
                 let mut reader = bytes.as_slice();
                 let mut disk = model.new_state(ctx, 4)?;
+                if written > prefix.len() {
+                    // Even a discarded tail must be present in full. Reuse
+                    // the small destination for the subsequent valid read.
+                    let mut truncated = &bytes[..bytes.len() - 1];
+                    assert!(
+                        disk.read_prefix(ctx, written, prefix.len(), &mut truncated)
+                            .is_err(),
+                        "accepted truncated {written}-token layout"
+                    );
+                }
                 disk.read_prefix(ctx, written, prefix.len(), &mut reader)?;
                 assert!(reader.is_empty(), "unread tail of {written}-token layout");
                 disk.restore(ctx, &restored)?;

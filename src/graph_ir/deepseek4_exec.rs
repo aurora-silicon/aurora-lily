@@ -4375,9 +4375,16 @@ impl Ds4GraphState {
         visitor: &mut PrefixVisitor<'_>,
     ) -> Result<()> {
         ensure!(tokens <= written, "prefix tokens {tokens} exceeds written {written}");
+        // The writer may have had a larger session budget. Only retained
+        // rows occupy the local cache. PrefixVisitor consumes each file tail.
         ensure!(
-            written <= self.capacity,
-            "prefix written {written} exceeds capacity {}",
+            written <= self.cfg.context_length,
+            "prefix written {written} exceeds model context {}",
+            self.cfg.context_length
+        );
+        ensure!(
+            tokens <= self.capacity,
+            "prefix tokens {tokens} exceeds capacity {}",
             self.capacity
         );
         for (il, l) in self.layers.iter().enumerate() {
