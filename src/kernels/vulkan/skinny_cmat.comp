@@ -137,6 +137,18 @@ void cmat_reduce_sx(inout float sx0, inout float sx1) {
     sx1 += subgroupShuffleXor(sx1, 8u);
 }
 
+#ifdef CMAT_VERIFY_GS
+// Lanes 16 apart have identical K indices in A. Exchange their four
+// selected bfloats as two words, without a float conversion.
+bf16vec4 cmat_peer_row(bf16vec4 a) {
+    const uint lo = pack32(u16vec2(bfloat16BitsToUintEXT(a.x), bfloat16BitsToUintEXT(a.y)));
+    const uint hi = pack32(u16vec2(bfloat16BitsToUintEXT(a.z), bfloat16BitsToUintEXT(a.w)));
+    const uint x = subgroupShuffleXor(lo, 16u);
+    const uint y = subgroupShuffleXor(hi, 16u);
+    return bf16vec4(MAT_LO(x), MAT_HI(x), MAT_LO(y), MAT_HI(y));
+}
+#endif
+
 // Packs the selected even/odd bfloat16_t from a uvec4 word and widens it to
 // F32 via shift (exact for all BF16 values including signed zeros/subnormals).
 #define CMAT_UNPACK_A_WORD(dst_bf, dst_sx, word, odd16) \
@@ -311,8 +323,16 @@ void main() {
         // K64 path: 4 MMAs per 64-element chunk, GS / 64 chunks per group.
         const uint chunks_per_group = GS >> 6u;
         const uint kv_stride = K >> 3u;
+#ifdef CMAT_VERIFY_GS
+        // Only lanes 0..15 store results at M <= 8. Have lanes 16..31
+        // supply their odd rows while keeping every lane's weight indices.
+        // The unused outputs in rows 8..15 see the opposite row order.
+        const uint a_row = min((lane_row & 6u) + (lane_row >> 3u), M - 1u);
+        const uint a0_base = a_row * kv_stride + 4u * a_half;
+#else
         const uint a0_base = r0 * kv_stride + 4u * a_half;
         const uint a1_base = r1 * kv_stride + 4u * a_half;
+#endif
 #if CMAT_BITS == 8
         U32x2RO w64 = U32x2RO(codes_addr);
 #else
@@ -334,7 +354,7 @@ void main() {
 #endif
             for (uint ch = 0u; ch < chunks_per_group; ch++) {
                 const uint voff = g_voff + (ch << 3u);
-                // Batch 1 (8 loads <= 9): 4 weight loads + 4 r0 activation loads.
+                // Issue four weight and four activation loads together.
 #if CMAT_BITS == 8
                 uvec2 wv[4];
                 [[unroll]] for (uint c = 0u; c < 4u; c++) {
@@ -349,18 +369,20 @@ void main() {
                 bf16vec4 a0_0, a0_1, a0_2, a0_3;
                 cmat_load_a_k64_row(xa, a0_base, voff, odd16, a0_0, a0_1, a0_2, a0_3, sx0);
 
-                // Batch 2 reads r1. The verify variant always loads both
-                // clamped rows to keep the K loop free of branches.
+#ifdef CMAT_VERIFY_GS
+                const bf16vec4 a1_0 = cmat_peer_row(a0_0);
+                const bf16vec4 a1_1 = cmat_peer_row(a0_1);
+                const bf16vec4 a1_2 = cmat_peer_row(a0_2);
+                const bf16vec4 a1_3 = cmat_peer_row(a0_3);
+#else
                 bf16vec4 a1_0, a1_1, a1_2, a1_3;
-#ifndef CMAT_VERIFY_GS
                 if (M == 1u) {
                     a1_0 = a0_0; a1_1 = a0_1; a1_2 = a0_2; a1_3 = a0_3;
                     sx1 = sx0;
-                } else
-#endif
-                {
+                } else {
                     cmat_load_a_k64_row(xa, a1_base, voff, odd16, a1_0, a1_1, a1_2, a1_3, sx1);
                 }
+#endif
 
                 // Four exact BF16 16x16x16 MMAs from the loaded chunk.
                 {
@@ -421,14 +443,22 @@ void main() {
                 }
             }
 
-            // Batch 3 (8 loads <= 9): load scales and biases, overlapping with
+            // Load the eight scales and biases, overlapping with
             // the independent subgroupShuffleXor reduction of sx0/sx1.
             bfloat16_t sc_bf[4], bi_bf[4];
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
                 sc_bf[c] = scales.v[srow[c] + g];
                 bi_bf[c] = biases.v[srow[c] + g];
             }
+#ifdef CMAT_VERIFY_GS
+            // The reduction stays within each half. Exchange the complete
+            // sums once per group, even for the two K64 chunks of GS=128.
+            sx0 += subgroupShuffleXor(sx0, 1u);
+            sx0 += subgroupShuffleXor(sx0, 8u);
+            sx1 = subgroupShuffleXor(sx0, 16u);
+#else
             cmat_reduce_sx(sx0, sx1);
+#endif
             float sc[4], bi[4];
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
                 sc[c] = float(sc_bf[c]);

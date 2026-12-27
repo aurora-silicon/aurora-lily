@@ -2915,6 +2915,42 @@ fn gemm_skinny_cmat_verify_tile_route() {
     assert!(!cmat_verify_tile(4, 64, 8, 8, 16));
 }
 
+/// Compare every pair of activation rows with a full tile and a CPU dot.
+/// Nine groups give the first split a second iteration. Odd M also exercises
+/// the clamp when the peer would otherwise load a row past the allocation.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_cmat_q8_peer_rows() {
+    let ctx = MetalContext::new().expect("vulkan context");
+    if !ctx.matrix_units() {
+        eprintln!("skipping gemm_skinny_cmat_q8_peer_rows: no matrix units");
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(0xc3a7_0016);
+    for gs in [64usize, 128] {
+        let (k, n) = (gs * 9, 16);
+        let (w, dequant) = random_quant_cmat(&ctx, &mut rng, n, k, gs, 8);
+        let a = random_vec(&mut rng, 16 * k);
+        let expected = cpu_ref::gemm_nt(&cpu_ref::round_bf16(&a), &dequant, 16, k, n);
+        let run = |m: usize| {
+            let ta = Tensor::from_f32_as_bf16(&ctx, &a[..m * k], &[m, k]).expect("a");
+            let c = Tensor::zeros(&ctx, &[m, n], DType::F32).expect("c");
+            let pass = ctx.begin().expect("pass");
+            dispatch_cmat_sk(&ctx, &pass, &ta, &w, &c, (m, k, n), 8).expect("cmat");
+            pass.commit_wait().expect("commit");
+            c
+        };
+        let full = run(16);
+        for m in 1..=8 {
+            assert!(cmat_verify_tile(8, gs, 8, m, n));
+            let tile = run(m);
+            assert_eq!(tile.contents(), &full.contents()[..m * n * 4], "gs={gs} m={m}");
+            let got = tile.to_f32().expect("read");
+            cpu_ref::assert_close(&got, &expected[..m * n], ATOL_REG, RTOL_REG);
+        }
+    }
+}
+
 /// Strict raw-byte invariance across `m = 1, 2, 4, 5, 8, 9, 12, 16` for both
 /// `sk4` and `sk8`, Q8 and Q4, BF16 and F32 outputs, and `GS = 16, 32, 64, 128`.
 #[cfg(target_os = "linux")]
