@@ -445,6 +445,9 @@ recurrent-state checkpoints:
   `ExpertCache`) to `--disk-cache-dir` (default
   `$XDG_CACHE_HOME/lily/sessions`, `0700` dirs / `0600` files), bounded by
   `--disk-cache-bytes` (default `100G`) and `--disk-cache-ttl` (default `3d`).
+  If writing the next resident session displaces an earlier copy in
+  eviction order, idle writes pause until the next session release. A real
+  eviction still checks that its copy exists and spills it if needed.
   All 8 generation backends support disk restore for base text checkpoints.
 
 ### Durable prefix entries
