@@ -66,18 +66,6 @@
 
 #define GLM53_MMAX 4u
 
-// Sum over the `width` lanes of an aligned lane group (width a power of two
-// up to 32); every lane of the group gets the sum.
-float glm53_group_sum(float v, uint width) {
-    if (width >= 32u) return subgroupAdd(v);
-    if (width > 16u) v += subgroupShuffleXor(v, 16u);
-    if (width > 8u) v += subgroupShuffleXor(v, 8u);
-    if (width > 4u) v += subgroupShuffleXor(v, 4u);
-    if (width > 2u) v += subgroupShuffleXor(v, 2u);
-    if (width > 1u) v += subgroupShuffleXor(v, 1u);
-    return v;
-}
-
 // ---------------------------------------------------------------------------
 // GEMV over up to four weights of one type that share their input (one
 // dispatch for a dependency level's projections: dispatches of one level
@@ -211,6 +199,18 @@ float glm53_group_sum(float v, uint width) {
 #endif
 
 #include "glm53_quant.glsl"
+
+// Sum over the `width` lanes of an aligned lane group (width a power of two
+// up to 32); every lane of the group gets the sum.
+float glm53_group_sum(float v, uint width) {
+    if (width >= 32u) return subgroupAdd(v);
+    if (width > 16u) v += subgroupShuffleXor(v, 16u);
+    if (width > 8u) v += subgroupShuffleXor(v, 8u);
+    if (width > 4u) v += subgroupShuffleXor(v, 4u);
+    if (width > 2u) v += subgroupShuffleXor(v, 2u);
+    if (width > 1u) v += subgroupShuffleXor(v, 1u);
+    return v;
+}
 
 #ifdef GEMV_TYPE
 #if defined(KERNEL_glm53_gemv_q8_0_m1) || \

@@ -250,11 +250,13 @@ float iqr_add(float a, float b) {
     return r;
 }
 
+#ifdef IQR_IQ1_M
 // Fix which of the two scale products is rounded before the FMA.
 float iqr_scaled_pair(float d0, float s0, float d1, float s1) {
     precise float value = fma(d0, s0, d1 * s1);
     return value;
 }
+#endif
 
 float iqr_finish(IqrTask k, float acc, float xsum, float s0, float s1) {
 #if defined(IQR_IQ2_XXS)
