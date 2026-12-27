@@ -322,3 +322,20 @@ replay and rollback. See [the matrix](../tools/README.md#benchengine_matrixpy)
 for interleaved release comparisons. Separate prefill from decode and test
 both predictable and low-acceptance inputs. A synthetic benchmark cannot
 establish a universal draft depth.
+
+### Reusing a projection fast path
+
+For standard GGUF rows, pass the real weight sets and activation strides to
+`kernels::glm53::gemv_sets`. Matrix and G16 paths get first choice. The
+[remaining launch choices](../src/kernels/glm53/gemv_launch.rs) pair a
+shader with its output rows and thread count. A Q8 group of six may share
+two rows but cannot share four across a group boundary. DeepSeek requests
+`gemv_sets_r2` explicitly for its 1024-column case. The shared selector
+still checks the layout and falls back to ordinary paired loads when
+shader Int8 is unavailable.
+
+Check a new specialization at the last supported width and the first
+unsupported width, with padded and grouped inputs. Compare against both
+the CPU and the one-row path. Use the ignored `gemv_rows_timing` test
+with `LILY_GLM53_ROWS=1,4` and a fixed `LILY_GLM53_REPEAT` for interleaved
+trials, then check model-level output, acceptance and memory as above.
