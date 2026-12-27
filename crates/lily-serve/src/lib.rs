@@ -142,6 +142,15 @@ fn decode_checkpoint_interval(options: &ServeOptions) -> Option<usize> {
         Some(disk::PREFIX_BLOCK_TOKENS)
     }
 }
+
+/// A fixed expert reserve holds prompt snapshots only. GGUF context fits
+/// use the configured decode checkpoints even when experts stream from disk.
+fn checkpoint_plan(options: &ServeOptions, reserved: bool) -> (usize, Option<usize>) {
+    let interval = if reserved { None } else { decode_checkpoint_interval(options) };
+    let decode = if interval.is_some() { DECODE_CHECKPOINTS_PER_SESSION } else { 0 };
+    (options.checkpoints_per_session + decode, interval)
+}
+
 /// Completed requests `GET /v1/timings` remembers (a ring buffer; a client
 /// polls it right after its request, so a handful of entries is plenty).
 const TIMINGS_LOG_CAPACITY: usize = 32;
@@ -164,15 +173,6 @@ fn check_memory_options(
     max_batch: Option<usize>,
     model_floor: Option<usize>,
 ) -> Result<()> {
-    if let (Some(floor), Some(bytes)) = (model_floor, cache_bytes) {
-        ensure!(
-            bytes >= floor,
-            "--cache-bytes {:.2} GB: this model's sessions need at least {:.2} GB",
-            bytes as f64 / 1e9,
-            floor as f64 / 1e9
-        );
-        return Ok(());
-    }
     if small_machine {
         ensure!(
             matches!(kv_format, KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4),
@@ -184,6 +184,17 @@ fn check_memory_options(
                 "--max-batch {n}: the expert cache (small-machine mode) serves one request at a time"
             );
         }
+    }
+    // A model-specific floor replaces only the format floor. The expert
+    // cache restrictions above also apply to explicit eviction budgets.
+    if let (Some(floor), Some(bytes)) = (model_floor, cache_bytes) {
+        ensure!(
+            bytes >= floor,
+            "--cache-bytes {:.2} GB: this model's sessions need at least {:.2} GB",
+            bytes as f64 / 1e9,
+            floor as f64 / 1e9
+        );
+        return Ok(());
     }
     if let (KvFormat::Bf16, Some(bytes)) = (kv_format, cache_bytes) {
         ensure!(
@@ -1053,12 +1064,7 @@ impl<M: LanguageModel> Engine<M> {
             None => lily::engine::sidecar::LoopSidecarOptions::from_env()?,
         };
         let default_load_mtp = if loop_sidecar.is_some() { 0 } else { 2 };
-        let session_checkpoints = options.checkpoints_per_session
-            + if options.decode_checkpoint_tokens > 0 {
-                DECODE_CHECKPOINTS_PER_SESSION
-            } else {
-                0
-            };
+        let (requested_checkpoints, _) = checkpoint_plan(options, false);
         let model = lily::engine::load_for_inference::<M>(
             &mut ctx,
             model_dir,
@@ -1087,7 +1093,7 @@ impl<M: LanguageModel> Engine<M> {
                 }),
                 kv_format: options.kv_format.unwrap_or_default(),
                 cached_states: options.cached_states.unwrap_or_default(),
-                session_checkpoints: Some(session_checkpoints),
+                session_checkpoints: Some(requested_checkpoints),
                 repack_q8: options.repack_q8,
                 repack_q4k: options.repack_q4k,
                 lora: options.lora.clone(),
@@ -1210,6 +1216,8 @@ impl<M: LanguageModel> Engine<M> {
         warm_up(&ctx, &model, &mut scratch)?;
 
         let requested_batch = options.max_batch.unwrap_or(DEFAULT_MAX_BATCH);
+        let (session_checkpoints, decode_interval) =
+            checkpoint_plan(options, model.session_reserve().is_some());
         let plan = lily::engine::memory::ExecutionPlan::build(
             &ctx,
             &model,
@@ -1309,15 +1317,7 @@ impl<M: LanguageModel> Engine<M> {
             }
             sessions = sessions.with_acquire_reserve(reserve as usize);
         }
-        // The expert cache's plan reserved one session with exactly
-        // `CHECKPOINTS_PER_SESSION` snapshots; more would outgrow it.
-        if model.session_reserve().is_some() {
-            if options.decode_checkpoint_tokens > 0 {
-                eprintln!(
-                    "session cache: no decode checkpoints (the expert cache budgets one session with {CHECKPOINTS_PER_SESSION} checkpoints)"
-                );
-            }
-        } else if let Some(interval) = decode_checkpoint_interval(options) {
+        if let Some(interval) = decode_interval {
             if interval == disk::PREFIX_BLOCK_TOKENS {
                 sessions = sessions
                     .with_prefix_block_checkpoints(DECODE_CHECKPOINTS_PER_SESSION);
@@ -1340,6 +1340,10 @@ impl<M: LanguageModel> Engine<M> {
                         with.saturating_sub(without) as f64 / 1e6
                     ))
                     .unwrap_or_default()
+            );
+        } else if options.decode_checkpoint_tokens > 0 {
+            eprintln!(
+                "session cache: no decode checkpoints (the expert cache budgets one session with {CHECKPOINTS_PER_SESSION} checkpoints)"
             );
         }
         if let (Some(dir), true) =

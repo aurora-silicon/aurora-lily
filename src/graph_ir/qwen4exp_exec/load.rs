@@ -1911,7 +1911,8 @@ impl Qwen4ExpGraphExec {
             None
         };
 
-        let kv_format = kv_format_from_env()?.unwrap_or(options.kv_format);
+        let (kv_format, session_context) =
+            options.resolve_session_kv(kv_format_from_env()?);
         let cached_states = CachedStates::from_env()?.unwrap_or(options.cached_states);
         let expert_slots = std::env::var("LILY_EXPERT_SLOTS")
             .ok()
@@ -2105,7 +2106,7 @@ impl Qwen4ExpGraphExec {
             checkpoints,
         )?
         .saturating_add(dflash2_ring_bytes.saturating_mul(1 + checkpoints as u64));
-        let requested_session = match options.session_context {
+        let requested_session = match session_context {
             Some(sc) => Some(
                 compute_session_bytes_for(
                     &cfg,
@@ -2122,7 +2123,7 @@ impl Qwen4ExpGraphExec {
             None => None,
         };
         #[cfg(target_os = "linux")]
-        let requested_session_peak = match options.session_context {
+        let requested_session_peak = match session_context {
             Some(sc) => Some(
                 compute_session_peak(
                     &cfg,
@@ -2162,7 +2163,7 @@ impl Qwen4ExpGraphExec {
             && cfg.vocab_size == QWEN38_VOCAB
             && std::env::var("LILY_EMBED_PAGED").map_or(true, |v| v != "0");
 
-        let loop_kv_format = options.session_context.map_or(kv_format, |s| s.kv_format);
+        let loop_kv_format = session_context.map_or(kv_format, |s| s.kv_format);
         let loop_sidecar_reserve =
             loop_sidecar_budget_bytes(&cfg, loop_core, 512, loop_kv_format);
         let base_scratch_reserve = gguf_scratch_reserve(&cfg, ctx.matrix_units())
@@ -2953,7 +2954,8 @@ impl Qwen4ExpGraphExec {
             cfg.indexer.head_dim
         );
 
-        let kv_format = kv_format_from_env()?.unwrap_or(options.kv_format);
+        let (kv_format, session_context) =
+            options.resolve_session_kv(kv_format_from_env()?);
         let cached_states = CachedStates::from_env()?.unwrap_or(options.cached_states);
         let expert_slots = std::env::var("LILY_EXPERT_SLOTS")
             .ok()
@@ -3126,7 +3128,7 @@ impl Qwen4ExpGraphExec {
         )?;
 
         let drafts_under_cache = load_mtp;
-        let session = match options.session_context {
+        let session = match session_context {
             Some(s) => compute_session_bytes_for(
                 &cfg,
                 drafts_under_cache,
@@ -3137,7 +3139,7 @@ impl Qwen4ExpGraphExec {
             )?,
             None => 0,
         };
-        let fit_session = match options.session_context {
+        let fit_session = match session_context {
             Some(s) => {
                 session.max(crate::engine::memory::budget_floor(s.kv_format) as u64)
             }
@@ -3171,7 +3173,7 @@ impl Qwen4ExpGraphExec {
             )
         });
         let session_reserve =
-            (planned && expert_slots.is_some() && options.session_context.is_some())
+            (planned && expert_slots.is_some() && session_context.is_some())
                 .then_some(session);
         let expert_cache = match expert_slots {
             Some(n_slots) => {

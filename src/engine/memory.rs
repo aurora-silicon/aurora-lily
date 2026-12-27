@@ -316,6 +316,22 @@ pub struct SessionContext {
     pub kv_format: crate::kernels::attention::KvFormat,
 }
 
+impl super::LoadOptions {
+    /// An environment override changes both the live K/V allocation and
+    /// the expert planner's session reserve. Keep tools without a reserve
+    /// and explicit programmatic reservations unchanged when unset.
+    pub(crate) fn resolve_session_kv(
+        &self,
+        override_format: Option<KvFormat>,
+    ) -> (KvFormat, Option<SessionContext>) {
+        let Some(kv_format) = override_format else {
+            return (self.kv_format, self.session_context);
+        };
+        let session = self.session_context.map(|s| SessionContext { kv_format, ..s });
+        (kv_format, session)
+    }
+}
+
 /// The derived budget never goes below this with bf16 K/V caches (two full
 /// 131k contexts of the Qwen3.8 caches), whatever the arithmetic says; an
 /// explicit `--cache-bytes` below it refuses to start with bf16.

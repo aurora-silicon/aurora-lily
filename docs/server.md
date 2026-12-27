@@ -431,9 +431,15 @@ entries in it and their files. Anything else in that directory is not
 touched, and a directory that is a link or another account's is left as it
 is (with a line in the log when it is the format's own).
 
+On Qwen4, `LILY_KV_CACHE` overrides `--kv-cache` for the live K/V caches and
+the memory reserved for them. The native affine expert plan reserves room
+for three prompt checkpoints and disables decode checkpoints. The startup
+session estimate counts only the checkpoints the store is configured to
+keep. GGUF context fitting includes decode checkpoints when enabled.
+
 With the Qwen4 expert cache enabled (see
-[low-ram-experts.md](low-ram-experts.md)) the caches are q8 and requests
-are served one at a time: `--kv-cache bf16` or `--max-batch` above 1
+[low-ram-experts.md](low-ram-experts.md)) the caches default to q8 and
+requests are served one at a time: `--kv-cache bf16` or `--max-batch` above 1
 refuses to start there. Its default budget is the one full `--max-seq`
 session the plan reserved (2.7 GB at 131 072 tokens), not the floor
 above. While active sessions sit below peak KV or vision reservation, the

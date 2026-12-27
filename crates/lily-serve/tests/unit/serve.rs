@@ -171,6 +171,11 @@ fn memory_options_the_configuration_cannot_honour_fail_the_start() {
     assert!(check(Nvfp4, true, Some(GB), Some(1)).is_ok());
     assert!(check(Bf16, true, None, None).is_err());
     assert!(check(Q8, true, None, Some(2)).is_err());
+    // Qwen4 supplies its own cache floor even when experts stream. Passing
+    // --cache-bytes must not opt out of its KV and batch restrictions.
+    assert!(check_memory_options(Q8, true, Some(GB), Some(1), Some(GB)).is_ok());
+    assert!(check_memory_options(Q8, true, Some(GB), Some(2), Some(GB)).is_err());
+    assert!(check_memory_options(Bf16, true, Some(GB), Some(1), Some(GB)).is_err());
     // The resident model.
     assert!(check(Q8, false, Some(700 << 20), Some(4)).is_ok());
     assert!(check(Bf16, false, None, Some(4)).is_ok());
@@ -1648,6 +1653,21 @@ fn decode_checkpoint_interval_uses_64_token_blocks_by_default_and_honors_explici
         machine_stats: machine::MachineStats::Off,
         api_key: None,
     };
+
+    // A native expert reserve always covers three prompt checkpoints,
+    // but the store may keep fewer and never adds decode snapshots there.
+    for prompt in [1, CHECKPOINTS_PER_SESSION] {
+        let mut opts = make_opts(2048, None);
+        opts.checkpoints_per_session = prompt;
+        assert_eq!(
+            checkpoint_plan(&opts, false),
+            (prompt + DECODE_CHECKPOINTS_PER_SESSION, Some(disk::PREFIX_BLOCK_TOKENS))
+        );
+        assert_eq!(checkpoint_plan(&opts, true), (prompt, None));
+        opts.decode_checkpoint_tokens = 0;
+        assert_eq!(checkpoint_plan(&opts, false), (prompt, None));
+        assert_eq!(checkpoint_plan(&opts, true), (prompt, None));
+    }
 
     // Disabled when 0.
     assert_eq!(decode_checkpoint_interval(&make_opts(0, None)), None);

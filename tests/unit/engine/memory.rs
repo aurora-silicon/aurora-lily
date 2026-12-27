@@ -24,6 +24,28 @@ fn fixture() -> (Limits, ExecutionRequest) {
 }
 
 #[test]
+fn kv_override_applies_to_the_live_cache_and_expert_reserve() {
+    use crate::engine::LoadOptions;
+    use crate::kernels::attention::KvFormat::{Q4, Q8};
+
+    for (cli, env) in [(Q4, Q8), (Q8, Q4)] {
+        let sc = SessionContext { max_seq: 16_384, checkpoints: 3, kv_format: cli };
+        let mut opts = LoadOptions {
+            kv_format: cli,
+            session_context: Some(sc),
+            ..Default::default()
+        };
+        assert_eq!(opts.resolve_session_kv(None), (cli, Some(sc)));
+        assert_eq!(
+            opts.resolve_session_kv(Some(env)),
+            (env, Some(SessionContext { kv_format: env, ..sc }))
+        );
+        opts.session_context = None;
+        assert_eq!(opts.resolve_session_kv(Some(env)), (env, None));
+    }
+}
+
+#[test]
 fn measure_scratch_and_non_vulkan_storage_once() {
     let (limits, req) = fixture();
     let plan = limits.plan(&req, 12 * GB, 2 * GB);
