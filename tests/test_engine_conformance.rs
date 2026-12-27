@@ -522,3 +522,125 @@ impl<M: LanguageModel> Engine<'_, M> {
         Ok(draws)
     }
 }
+
+/// Exercise the real target-owned draft buffers, including the metadata
+/// retained between verify and finish. Both scheduler entry points should
+/// give the same results when every row fits its budget.
+#[test]
+#[ignore = "requires LILY_MODEL_DIR_FLASH, LILY_DFLASH2 and batched DFlash2"]
+fn qwen4_packed_draft_replay() -> Result<()> {
+    let _guard = GPU.lock().unwrap_or_else(|err| err.into_inner());
+    lily::instance::acquire()?;
+    let path =
+        std::env::var_os("LILY_MODEL_DIR_FLASH").context("set LILY_MODEL_DIR_FLASH")?;
+    let path = Path::new(&path);
+    check_family(
+        "LILY_MODEL_DIR_FLASH",
+        &lily::registry::checkpoint_architecture(path)?,
+    )?;
+    let ctx = MetalContext::new()?;
+    let options = LoadOptions {
+        mtp_drafts: DRAFTS,
+        dflash2: Some(
+            std::env::var_os("LILY_DFLASH2").context("set LILY_DFLASH2")?.into(),
+        ),
+        vision: VisionMode::Off,
+        ..Default::default()
+    };
+    let model =
+        <lily::graph_ir::GraphModel as LanguageModel>::load(&ctx, path, &options)?;
+    let scratch = model.new_scratch_with_capacity(&ctx, 512)?;
+    let mut engine = Engine { ctx: &ctx, model: &model, scratch };
+    let plain = engine.packed_draft(false)?;
+    let budgeted = engine.packed_draft(true)?;
+    assert_eq!(plain, budgeted, "full row budget changed packed replay");
+    Ok(())
+}
+
+impl<M: LanguageModel> Engine<'_, M> {
+    fn packed_draft(&mut self, budgeted: bool) -> Result<Vec<u32>> {
+        use lily::engine::{BatchRow, DraftRequest, VerifyBlock};
+
+        let model = self.model;
+        let ctx = self.ctx;
+        let params = SamplingParams::greedy();
+        let mut states = [model.new_state(ctx, 128)?, model.new_state(ctx, 128)?];
+        let mut pending = [0; 2];
+        for (slot, state) in states.iter_mut().enumerate() {
+            pending[slot] = self.draw(state, &prompt(41 + slot * 12))?.token;
+        }
+        let width = states.len();
+        model.resize_session_slots(ctx, &mut self.scratch, width)?;
+        let rows = model.max_verify_batch_rows(&self.scratch);
+        ensure!(rows >= width * (1 + DRAFTS), "need six packed rows, got {rows}");
+        let mut trace = Vec::new();
+        for step in 1..=2 {
+            let mut reqs: Vec<_> = states
+                .iter_mut()
+                .enumerate()
+                .map(|(slot, state)| DraftRequest {
+                    state,
+                    slot,
+                    first: pending[slot],
+                    drafts: DRAFTS,
+                    params,
+                    step0: step,
+                })
+                .collect();
+            let drafts = if budgeted {
+                model.draft_initial_batch_budgeted(
+                    ctx,
+                    &mut self.scratch,
+                    &mut reqs,
+                    rows - width,
+                    width,
+                )?
+            } else {
+                model.draft_initial_batch(ctx, &mut self.scratch, &mut reqs)?
+            }
+            .context("packed DFlash2 did not run")?;
+            ensure!(
+                drafts.len() == width
+                    && drafts.iter().all(|d| !d.is_empty() && d.len() <= DRAFTS),
+                "invalid batched proposals"
+            );
+            let mut blocks: Vec<_> = states
+                .iter_mut()
+                .enumerate()
+                .map(|(slot, state)| VerifyBlock {
+                    row: BatchRow {
+                        state,
+                        slot,
+                        token: pending[slot],
+                        draw: Draw { params: &params, step },
+                    },
+                    drafts: &drafts[slot],
+                })
+                .collect();
+            let draws = model.verify_batch(ctx, &mut self.scratch, &mut blocks)?;
+            let mut offset = 0;
+            for (slot, block) in blocks.iter_mut().enumerate() {
+                let end = offset + block.drafts.len() + 1;
+                let group = &draws[offset..end];
+                // Stop after the pending input even when proposals match.
+                // The next turn must start from this cut for each session.
+                model.finish_verify_block(
+                    ctx,
+                    &mut self.scratch,
+                    block,
+                    offset,
+                    group,
+                    1,
+                )?;
+                assert_eq!(block.row.state.pos(), 41 + slot * 12 + step);
+                pending[slot] = group[0];
+                trace.push(block.drafts.len() as u32);
+                trace.extend_from_slice(block.drafts);
+                trace.extend_from_slice(group);
+                offset = end;
+            }
+            assert_eq!(draws.len(), offset);
+        }
+        Ok(trace)
+    }
+}
