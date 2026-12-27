@@ -3237,9 +3237,9 @@ fn g16_verify_grouped_moe_is_bit_exact_with_ungrouped() {
                     "verify grouped {gu_ty:?}/{down_ty:?} m={m} vs m=1 ungrouped"
                 ),
             );
-            if m == 4
-                && matches!(gu_ty, GgmlType::Iq1M | GgmlType::Iq2S | GgmlType::Iq2Xs)
-            {
+            let two_scales =
+                |ty| matches!(ty, GgmlType::Iq1M | GgmlType::Iq2S | GgmlType::Iq2Xs);
+            if m == 4 && (two_scales(gu_ty) || two_scales(down_ty)) {
                 // Expert 3 occurs in all four rows. Check both projections
                 // independently of decode, including the two conditional rows.
                 let rows = |ty: GgmlType, raw: &[u8], count: usize| {
