@@ -2190,6 +2190,8 @@ pub(crate) fn glimmer_head(
     m: usize,
     mode: GemvMode,
 ) -> Result<()> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = scratch;
     let sets = [head];
     #[cfg(target_os = "linux")]
     if try_glimmer_verify(ctx, pass, &sets, x, scratch, m, mode)? {
