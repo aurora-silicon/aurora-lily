@@ -67,8 +67,12 @@ Key shared subsystems for model executors:
 
 - **Projections, MoE, and ANE (`src/kernels/`, `src/ane/`):**
   `kernels::projection::ProjectionRows` selects small-row GEMV vs prompt GEMM
-  at the graph's threshold; `kernels::grouped_moe` handles grouped expert
-  dispatch. `src/ane/ffn*` (`ane_ffn`) manages ANE program loading, memory
+  at the graph's threshold. [GGUF launch selection](../src/kernels/glm53/gemv_launch.rs)
+  keeps fallback shader names and workgroup sizes together. GLM's
+  [delta attention](../src/kernels/glm53/kda.rs) and
+  [latent attention](../src/kernels/glm53/dsa.rs) own their respective
+  state updates and synchronization. `kernels::grouped_moe` handles grouped
+  expert dispatch. `src/ane/ffn*` (`ane_ffn`) manages ANE program loading, memory
   admission, shared external `dma-buf` surface pools, and simultaneous
   ANE+GPU split prefill (`LILY_ANE_GPU_SPLIT`, falling back to legacy
   `LILY_ANE_FFN_SPLIT`): per-chip calibrated auto shares
