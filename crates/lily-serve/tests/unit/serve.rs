@@ -189,15 +189,20 @@ fn memory_options_the_configuration_cannot_honour_fail_the_start() {
 
 #[test]
 fn effective_context_takes_the_smallest_of_flag_kernel_and_checkpoint() {
-    use lily::kernels::attention::MAX_SEQ;
-    let limit = effective_max_seq::<lily::graph_ir::GraphModel>;
+    use lily::graph_ir::GraphModel;
+    let limit = effective_max_seq::<GraphModel>;
+    // Glimmer supports 1M tokens. GraphModel advertises that ceiling and
+    // reports the tighter window of a loaded checkpoint separately.
+    const GRAPH_LIMIT: usize = 1 << 20;
+    assert_eq!(GraphModel::KERNEL_CONTEXT, GRAPH_LIMIT);
     assert_eq!(limit(131_072, 262_144), 131_072);
-    assert_eq!(limit(300_000, 262_144), MAX_SEQ.min(262_144));
+    assert_eq!(limit(300_000, 262_144), 262_144);
     assert_eq!(limit(131_072, 65_536), 65_536);
-    assert_eq!(limit(usize::MAX, 1 << 20), MAX_SEQ.min(1 << 20));
+    assert_eq!(limit(usize::MAX, GRAPH_LIMIT), GRAPH_LIMIT);
+    assert_eq!(limit(usize::MAX, GRAPH_LIMIT + 1), GRAPH_LIMIT);
     // An undeclared window (0) only leaves the kernel limit.
     assert_eq!(limit(131_072, 0), 131_072);
-    assert_eq!(limit(usize::MAX, 0), MAX_SEQ);
+    assert_eq!(limit(usize::MAX, 0), GRAPH_LIMIT);
 }
 
 #[test]
