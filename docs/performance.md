@@ -8,6 +8,43 @@ For current per-machine throughput tables across all twelve model families
 (M5 Max, M4 Air, M1 Air/Max), see [README.md](../README.md#speed) and the
 per-model guides in `docs/`.
 
+## Regression profiles
+
+[The GPU profiles](../tools/bench/profiles.py) freeze the workload, not a
+throughput target. They describe available checkpoint sizes on four lab
+boards. Runtime dispatch must still use actual device capabilities. Inputs
+come from public source at `b17bc21eec33dec326da8b4dc82f3535f2f9afe0`.
+Keep this commit available when using a shallow checkout. The tests pin the
+input hashes so changing the runner cannot silently change its own benchmark.
+
+| What could regress | Profiles and checkpoints | Evidence to require |
+|---|---|---|
+| KV sizing or expert eviction | Both Airs, `dense-q4` (Qwen3.5 4B Q4_K), `inkling-iq2` (Mini IQ2_XXS), `qwen4-iq1` (35B IQ1_M) | Check session bytes, rotation reserve and fitted expert slots alongside peak memory. Compare with the same memory cap. |
+| Gated attention reduction order | Air Inkling, Max `inkling-q4` (Mini Q4_K_M), Max and Ultra `glimmer-q4` (1.5 30B Q4_K) with `glimmer-dflash2` | Check implicit sink and relative bias against CPU, then packed vs serial verification across a split boundary. Run both 16K inputs on Max. |
+| Quantized projection selection | Max `glm-q2` (5.3 Flash), `deepseek-iq2` (V4 Flash IQ2_XXS), `gemma-q5` (4 26B A4B Q5_K_M) | Reject shared rows that cross a weight group. Exercise the non-Int8 fallback and DeepSeek's explicit paired route. |
+| Rollback or batching | Both M5s `qwen4-oq8e` (35B oQ8e MTP), Ultra `mistral-nano` (95B A7B preview) | Check acceptance per invocation and interrupted replay. Run Qwen4 packed DFlash2 conformance separately with the gate on and off. |
+
+The [executor cleanup](https://github.com/aurora-silicon/aurora-lily/pull/384)
+compared that base with `d7f30774710f56539b69a1e198e4b79b615e667c` on
+2026-12-27. On Max the two 16K inputs accepted 104/352 and 114/172 drafts
+respectively. A single input would miss that difference in verification
+work. These are historical observations, never acceptance targets for new
+weights or a new revision.
+
+Keep one unscored warmup pair and at least four alternating measured pairs.
+Compare every output and accepted/proposed count including warmup within
+each workload and machine. Check capabilities, prefill and decode separately.
+Investigate even small consistent losses with reversed order and more pairs.
+Discard interrupted runs, including failed fan refreshes. For sustained
+16K Max runs the original comparison cooled for 22 seconds before each
+process outside timing. Retain normal fan and thermal checks. GPU profiles
+disable ANE and adaptive depth for repeatability. Add targeted ANE, HTTP,
+embedding or other path checks whenever a change affects those paths.
+
+When adding a specialization, record its selector, consumer profiles,
+boundary test, fallback, exact comparison revisions and reason to revisit
+it here. Keep private prompts, generated plans and machine logs out of git.
+
 ## Method
 
 - **Interleaving (ABAB / ABBA).** Never compare a single run against an
