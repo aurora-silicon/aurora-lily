@@ -3386,14 +3386,10 @@ fn find_free_l2_offset(occupied: &[L2Range], bytes: usize) -> Option<usize> {
     }
     cands.sort_unstable();
     cands.dedup();
-    for off in cands {
-        if off + aligned <= L2_CAPACITY_BYTES
+    cands.into_iter().find(|&off| {
+        off + aligned <= L2_CAPACITY_BYTES
             && occupied.iter().all(|r| r.hi() <= off || off + aligned <= r.base)
-        {
-            return Some(off);
-        }
-    }
-    None
+    })
 }
 
 fn place_temp_l2_buffers(occupied: &[L2Range], sizes: &[usize]) -> Option<Vec<usize>> {
@@ -3702,8 +3698,7 @@ fn choose_pe2_tiling_with_l2(
     c: usize,
     h: usize,
     w: usize,
-    src1_is_l2: bool,
-    src2_is_l2: bool,
+    [src1_is_l2, src2_is_l2]: [bool; 2],
     res_is_l2: bool,
     occupied: &[L2Range],
 ) -> Result<Pe2L2Plan> {
@@ -3852,17 +3847,14 @@ where
 {
     let mut tbl = vec![vec![false; n]; n];
     for m in 0..n {
-        for k in 0..m {
-            let mut ok = step(k, m);
-            if !ok {
-                for j in (k + 1)..m {
-                    if step(j, m) && tbl[j][k] {
-                        ok = true;
-                        break;
-                    }
-                }
-            }
-            tbl[m][k] = ok;
+        let (prior, rest) = tbl.split_at_mut(m);
+        for (k, reachable) in rest[0][..m].iter_mut().enumerate() {
+            *reachable = step(k, m)
+                || prior
+                    .iter()
+                    .enumerate()
+                    .skip(k + 1)
+                    .any(|(j, row)| step(j, m) && row[k]);
         }
     }
     tbl
@@ -3879,21 +3871,16 @@ fn src1_dram_reads_from_write(tj: &PreTask, ti: &PreTask) -> bool {
     })
 }
 
-fn latest_engine_arrays(tasks: &[PreTask]) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
-    let n = tasks.len();
-    let mut latest_ne = Vec::with_capacity(n);
-    let mut latest_pe = Vec::with_capacity(n);
-    let mut last_ne = None;
+fn latest_pe_indices(tasks: &[PreTask]) -> Vec<Option<usize>> {
+    let mut latest_pe = Vec::with_capacity(tasks.len());
     let mut last_pe = None;
     for (i, t) in tasks.iter().enumerate() {
-        latest_ne.push(last_ne);
         latest_pe.push(last_pe);
-        match t.engine {
-            Engine::Ne => last_ne = Some(i),
-            Engine::Pe => last_pe = Some(i),
+        if t.engine == Engine::Pe {
+            last_pe = Some(i);
         }
     }
-    (latest_ne, latest_pe)
+    latest_pe
 }
 
 /// Independent transitive-closure happens-before reachability tables matching
@@ -3907,10 +3894,10 @@ fn latest_engine_arrays(tasks: &[PreTask]) -> (Vec<Option<usize>>, Vec<Option<us
 /// L2 reads on M4/M5 silicon.
 fn build_hb_tables(
     tasks: &[PreTask],
+    latest_pe: &[Option<usize>],
     syncs: &[TaskSync],
-) -> (Vec<Vec<bool>>, Vec<Vec<bool>>, Vec<Option<usize>>, Vec<Option<usize>>) {
+) -> (Vec<Vec<bool>>, Vec<Vec<bool>>) {
     let n = tasks.len();
-    let (latest_ne, latest_pe) = latest_engine_arrays(tasks);
 
     let hb_step = |j: usize, i: usize| -> bool {
         if !(j < i && i < n) {
@@ -3933,7 +3920,7 @@ fn build_hb_tables(
 
     let hb_tbl = reach_table(n, hb_step);
     let hbl_tbl = reach_table(n, hbl_step);
-    (hb_tbl, hbl_tbl, latest_ne, latest_pe)
+    (hb_tbl, hbl_tbl)
 }
 
 /// Fast O(N^2) transitive-closure rebuild of `(hb_tbl, hbl_tbl)` matching
@@ -4343,7 +4330,7 @@ fn compute_synchronization(tasks: &[PreTask]) -> Vec<TaskSync> {
         }
     }
 
-    let (_, latest_pe) = latest_engine_arrays(tasks);
+    let latest_pe = latest_pe_indices(tasks);
     let (mut hb_tbl, mut hbl_tbl) = rebuild_hb_tables_fast(tasks, &latest_pe, &syncs);
 
     let max_iters = 8 * n + 2;
@@ -4557,7 +4544,7 @@ fn compute_synchronization(tasks: &[PreTask]) -> Vec<TaskSync> {
 fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
     let n = tasks.len();
     ensure!(
-        n >= 1 && n <= MAX_SPLIT_TASKS,
+        (1..=MAX_SPLIT_TASKS).contains(&n),
         "task count {n} outside 1..={MAX_SPLIT_TASKS}"
     );
 
@@ -4666,26 +4653,25 @@ fn verify_program_hazards(tasks: &[PreTask], syncs: &[TaskSync]) -> Result<()> {
         })?;
         live_intervals.push((rp, rlo, rhi, last_c));
     }
-    if n > 1 {
-        for i in 0..(n - 1) {
-            let mut exp_mask = 0u32;
-            for &(rp, rlo, rhi, last_c) in &live_intervals {
-                if rp <= i && i <= last_c {
-                    exp_mask |= l2_block_mask(rlo, rhi);
-                }
+    for (i, task) in tasks[..n - 1].iter().enumerate() {
+        let mut exp_mask = 0u32;
+        for &(rp, rlo, rhi, last_c) in &live_intervals {
+            if rp <= i && i <= last_c {
+                exp_mask |= l2_block_mask(rlo, rhi);
             }
-            ensure!(
-                tasks[i].live_l2_mask == exp_mask,
-                "S5 liveL2Mask mismatch on task {i}: got {:#x}, expected {:#x}",
-                tasks[i].live_l2_mask,
-                exp_mask
-            );
         }
+        ensure!(
+            task.live_l2_mask == exp_mask,
+            "S5 liveL2Mask mismatch on task {i}: got {:#x}, expected {:#x}",
+            task.live_l2_mask,
+            exp_mask
+        );
     }
     ensure!(tasks[n - 1].live_l2_mask == 0, "S5 liveL2Mask must be 0 on final task");
 
     // Phase 2: pairwise inter-task L2 & DRAM hazard verification.
-    let (hb_tbl, hbl_tbl, _latest_ne, latest_pe) = build_hb_tables(tasks, syncs);
+    let latest_pe = latest_pe_indices(tasks);
+    let (hb_tbl, hbl_tbl) = build_hb_tables(tasks, &latest_pe, syncs);
     for i in 1..n {
         let ti = &tasks[i];
         let si = &syncs[i];
@@ -6346,21 +6332,27 @@ fn rotate_disjoint_ne_conv_runs(
     }
 }
 
-fn finalize_subgraph(
-    target: AneTarget,
+#[derive(Clone, Copy)]
+struct SubgraphShape {
     m: usize,
     in_channels: usize,
     mid_channels: usize,
     out_channels: usize,
+}
+
+fn finalize_subgraph(
+    target: AneTarget,
+    shape: SubgraphShape,
     quant: LinearQuant,
     scratch_bytes: usize,
     mut peak_l2: usize,
     kern_buf: &[u8],
     mut pre_tasks: Vec<PreTask>,
 ) -> Result<CompiledSubgraph> {
+    let SubgraphShape { m, in_channels, mid_channels, out_channels } = shape;
     let n = pre_tasks.len();
     ensure!(
-        n >= 1 && n <= MAX_SPLIT_TASKS,
+        (1..=MAX_SPLIT_TASKS).contains(&n),
         "subgraph task count {n} outside 1..={MAX_SPLIT_TASKS}"
     );
 
@@ -6394,9 +6386,9 @@ fn finalize_subgraph(
             }
         }
     }
-    for i in 0..n {
+    for (i, task) in pre_tasks.iter_mut().enumerate() {
         if i + 1 == n {
-            pre_tasks[i].live_l2_mask = 0;
+            task.live_l2_mask = 0;
         } else {
             let mut mask = 0u32;
             for &(rp, rlo, rhi, last_c) in &res_l2_spans {
@@ -6407,7 +6399,7 @@ fn finalize_subgraph(
                     mask |= l2_block_mask(rlo, rhi);
                 }
             }
-            pre_tasks[i].live_l2_mask = mask;
+            task.live_l2_mask = mask;
         }
     }
 
@@ -6455,14 +6447,13 @@ fn finalize_subgraph(
 /// while staying within the 255-task hardware kernel-stage limit.
 fn choose_swiglu_ff_slices(
     target: AneTarget,
-    m: usize,
-    hidden: usize,
-    ff: usize,
+    shape: SubgraphShape,
     gate: WeightMatrix<'_>,
     up: WeightMatrix<'_>,
     tasks_per_slice: usize,
     down_tasks: usize,
 ) -> Result<(Vec<usize>, bool)> {
+    let SubgraphShape { m, in_channels: hidden, mid_channels: ff, .. } = shape;
     let fuse_lut_bytes =
         if gate.quant() == LinearQuant::Fp16 { LUT_TABLE_BYTES } else { 0 };
     let max_single = ff.min(target.profile().conv1x1_max_cout(4, 4));
@@ -6501,7 +6492,7 @@ fn choose_swiglu_ff_slices(
             choose_ne_act_tiling_with_l2(target, dc, 1, m, true, true, &occ_all).is_ok()
         };
         let pe_ok =
-            choose_pe2_tiling_with_l2(target, dc, 1, m, true, true, false, &occ_all)
+            choose_pe2_tiling_with_l2(target, dc, 1, m, [true, true], false, &occ_all)
                 .is_ok();
         gate_ok && up_ok && lut_ok && pe_ok
     };
@@ -6611,11 +6602,15 @@ fn compile_gated_ffn(
 
     let down_slices =
         choose_output_slices(target, 1, m, ff, hidden, |dc| down.chunk_sizing(dc, 0))?;
+    let shape = SubgraphShape {
+        m,
+        in_channels: hidden,
+        mid_channels: ff,
+        out_channels: hidden,
+    };
     let (ff_slices, ping_pong) = choose_swiglu_ff_slices(
         target,
-        m,
-        hidden,
-        ff,
+        shape,
         gate,
         up,
         tasks_per_slice,
@@ -6818,8 +6813,7 @@ fn compile_gated_ffn(
             dc,
             1,
             m,
-            true,
-            true,
+            [true, true],
             false,
             &reserved_l2,
         )?;
@@ -6917,10 +6911,7 @@ fn compile_gated_ffn(
 
     finalize_subgraph(
         target,
-        m,
-        hidden,
-        ff,
-        hidden,
+        shape,
         quant,
         scratch_bytes,
         peak_l2,
@@ -7062,10 +7053,12 @@ pub fn compile_gelu_mlp(
 
     finalize_subgraph(
         target,
-        m,
-        in_c,
-        mid_c,
-        out_c,
+        SubgraphShape {
+            m,
+            in_channels: in_c,
+            mid_channels: mid_c,
+            out_channels: out_c,
+        },
         quant,
         scratch_bytes,
         peak_l2,

@@ -547,7 +547,7 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
         assert_eq!(rec, end);
 
         // DMA image & bounds checks (ane_hx_dma_image_check / enabled_check / fits)
-        for i in 23..197 {
+        for (i, &word) in img.iter().enumerate().skip(23) {
             let addr = if i < 104 {
                 0x4d00 + (i - 23) as u32 * 4
             } else if i < 125 {
@@ -555,7 +555,7 @@ fn validate_hwx_like_kernel(hwx: &[u8], expected_target: AneTarget) {
             } else {
                 0x5500 + (i - 125) as u32 * 4
             };
-            if img[i] != 0 {
+            if word != 0 {
                 assert!(dma_modelled(addr), "unmodelled DMA reg {addr:#x} non-zero");
             }
         }
@@ -1170,7 +1170,8 @@ fn linear_task_haz_emits_depkind1_dist0() {
         let codes = vec![1i8; sh.cout * sh.cin];
         let scales = vec![0.02f32; sh.cout];
         let packed_q =
-            pack_quant_kernel(target, sh, t_q, fmt, &codes, &scales, None, None).unwrap();
+            pack_quant_kernel(target, sh, t_q, fmt, &codes, &scales, None, None)
+                .unwrap();
         let td_q_first_haz =
             lower_linear_task_quant(target, sh, t_q, &packed_q, 0, 2, 0, 0, true)
                 .unwrap();
@@ -2117,9 +2118,9 @@ fn shared_ffn_fp16_down_bank_rotation_eliminates_w5() {
 
         let syncs = compute_synchronization(&tasks);
         verify_program_hazards(&tasks, &syncs).unwrap();
-        for ti in 1..5 {
-            assert!(!syncs[ti].src1_wait_ne5);
-            assert_eq!(syncs[ti].src1_dep_kind, 0);
+        for sync in &syncs[1..5] {
+            assert!(!sync.src1_wait_ne5);
+            assert_eq!(sync.src1_dep_kind, 0);
         }
     }
 }

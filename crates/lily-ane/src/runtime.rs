@@ -2098,7 +2098,8 @@ pub fn sync_file_is_signaled(fd: &OwnedFd) -> bool {
         // SAFETY: valid `pollfd` pointing to open sync_file fd.
         let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
         if rc < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
                 continue;
             }
             return false;
