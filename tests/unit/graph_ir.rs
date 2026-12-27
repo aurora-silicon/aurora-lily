@@ -5606,7 +5606,13 @@ fn graph_model_gguf_dispatch_validation_sidecar_and_mmproj_errors() {
     )
     .expect("write invalid lily-graph.json");
     let sidecar_opts = LoadOptions {
-        loop_sidecar: Some(tmp.path().join("unused.sidecar")),
+        loop_sidecar: Some(crate::engine::sidecar::LoopSidecarOptions {
+            path: tmp.path().join("unused.sidecar"),
+            num_passes: None,
+            adaptive: None,
+            tau_p1: None,
+            tau_p2: None,
+        }),
         ..LoadOptions::default()
     };
     let err = match GraphModel::load_locked(&ctx, tmp.path(), &sidecar_opts, || Ok(()))
