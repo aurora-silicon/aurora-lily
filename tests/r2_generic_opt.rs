@@ -8,6 +8,9 @@
 //!   `Q4_K`, `Q6_K`, `IQ4_NL`).
 #![cfg(target_os = "linux")]
 
+#[path = "support/splash.rs"]
+mod splash;
+
 use std::time::Instant;
 
 use half::{bf16, f16};
@@ -418,15 +421,33 @@ fn gemma4_moe_grouped_vectorized_decoders_match_cpu() {
         (GgmlType::Iq4Nl, GgmlType::Q5K),
     ];
 
+    // These aligned, row-major fixtures can select INT8 independently for
+    // gate/up and down. IQ4_NL still uses BF16 on either side of a mixed pair.
+    let int8 = ctx.matrix16_int8()
+        && std::env::var_os("LILY_INT8_MOE").is_none_or(|v| v != "0");
+    let weights = |ty, raw: &[u8], i8: bool| {
+        let mut w = decode_all(ty, raw);
+        if !i8 {
+            w.iter_mut().for_each(|v| *v = round_bf16(*v));
+        }
+        w
+    };
+    let activation = |row: &[f32], i8: bool| {
+        if i8 {
+            splash::splash_dequant_row(row)
+        } else {
+            row.iter().copied().map(round_bf16).collect()
+        }
+    };
     for (gt, dt) in pairs {
         let gu_raw = random_blocks(&mut rng, gt, ne * 2 * ff * hid);
         let dn_raw = random_blocks(&mut rng, dt, ne * hid * ff);
         let gu = QWeight::from_bytes(&ctx, &gu_raw, gt, hid, ne * 2 * ff).expect("gu");
         let dn = QWeight::from_bytes(&ctx, &dn_raw, dt, ff, ne * hid).expect("dn");
-        let guw: Vec<f32> =
-            decode_all(gt, &gu_raw).into_iter().map(round_bf16).collect();
-        let dnw: Vec<f32> =
-            decode_all(dt, &dn_raw).into_iter().map(round_bf16).collect();
+        let gu_i8 = int8 && gt != GgmlType::Iq4Nl;
+        let dn_i8 = int8 && dt != GgmlType::Iq4Nl;
+        let guw = weights(gt, &gu_raw, gu_i8);
+        let dnw = weights(dt, &dn_raw, dn_i8);
 
         let x = f32s(&mut rng, m * hid, -1.0, 1.0);
         let sel: Vec<u32> =
@@ -455,8 +476,7 @@ fn gemma4_moe_grouped_vectorized_decoders_match_cpu() {
         assert!(counts.iter().all(|&c| c > 64), "{counts:?}");
 
         for i in 0..m {
-            let xb: Vec<f32> =
-                x[i * hid..(i + 1) * hid].iter().map(|&v| round_bf16(v)).collect();
+            let xb = activation(&x[i * hid..(i + 1) * hid], gu_i8);
             let (mut want, mut bound) = (vec![0.0f32; hid], vec![0.0f32; hid]);
             for s in 0..used {
                 let e = sel[i * used + s] as usize;
@@ -465,9 +485,10 @@ fn gemma4_moe_grouped_vectorized_decoders_match_cpu() {
                     .map(|j| {
                         let g = dot(&w[j * hid..(j + 1) * hid], &xb);
                         let u = dot(&w[(ff + j) * hid..(ff + j + 1) * hid], &xb);
-                        round_bf16(wts[i * used + s] * (gelu_tanh(g) * u))
+                        wts[i * used + s] * (gelu_tanh(g) * u)
                     })
                     .collect();
+                let v = activation(&v, dn_i8);
                 for r in 0..hid {
                     let d = &dnw[(e * hid + r) * ff..(e * hid + r + 1) * ff];
                     want[r] += dot(d, &v);

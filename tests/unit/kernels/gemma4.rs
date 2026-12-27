@@ -3341,42 +3341,14 @@ fn moe_down_iq4_nl_xh_multirow_timing() {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "../../support/splash.rs"]
+mod splash;
+
+#[cfg(target_os = "linux")]
 mod i8_nax_tests {
     use super::*;
 
-    const I8A_MIN_AMAX: f32 = f32::from_bits(0x0d80_0000);
-
-    fn splash_quant_group32(src: &[f32]) -> ([i8; 32], f32, f32) {
-        assert_eq!(src.len(), 32);
-        if src.iter().any(|v| !v.is_finite()) {
-            return ([0i8; 32], f32::NAN, f32::NAN);
-        }
-        let amax = src.iter().map(|v| v.abs()).fold(0.0f32, f32::max);
-        if amax <= I8A_MIN_AMAX || amax.is_nan() {
-            return ([0i8; 32], 0.0, 0.0);
-        }
-        let sx = amax / 127.0;
-        let inv = 127.0 / amax;
-        let mut codes = [0i8; 32];
-        let mut qsum = 0i32;
-        for i in 0..32 {
-            let q = (src[i] * inv).clamp(-127.0, 127.0).round_ties_even() as i32;
-            codes[i] = q as i8;
-            qsum += q;
-        }
-        (codes, sx, qsum as f32)
-    }
-
-    fn splash_dequant_row(row: &[f32]) -> Vec<f32> {
-        let mut out = Vec::with_capacity(row.len());
-        for g in row.chunks_exact(32) {
-            let (q, sx, _) = splash_quant_group32(g);
-            for c in q {
-                out.push(sx * c as f32);
-            }
-        }
-        out
-    }
+    use super::splash::{splash_dequant_row, splash_quant_group32};
 
     fn unpack_mat_i8_g32(raw: &[u8], m: usize, k: usize) -> (Vec<i8>, Vec<(f32, f32)>) {
         let k32 = k / 32;
