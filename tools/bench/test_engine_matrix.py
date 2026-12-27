@@ -157,7 +157,8 @@ class EngineMatrixTests(unittest.TestCase):
             alias = Path(directory) / "alias"
             alias.symlink_to(prompt)
             self.args.prompt_text = alias
-            redacted = matrix._redact(f"{prompt} digest=2fd422189d0b00aa", self.args)
+            redacted = matrix._redact(f"{alias} {prompt} digest=2fd422189d0b00aa", self.args)
+            self.assertNotIn(str(alias), redacted)
             self.assertNotIn("secret-prompt", redacted)
             self.assertNotIn("2fd422189d0b00aa", redacted)
 

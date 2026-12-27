@@ -54,7 +54,7 @@ def _prompt_kind(args):
 def _redact(text, args):
     text = STDERR_DIGEST_RE.sub("digest=<redacted>", text)
     prompt = args.prompt_text
-    if prompt is not None:
+    if prompt is not None and str(prompt):
         for path in sorted({str(prompt), str(Path(prompt).resolve())}, key=len, reverse=True):
             text = text.replace(path, "<prompt-text>")
     return text
