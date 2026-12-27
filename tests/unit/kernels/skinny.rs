@@ -2684,6 +2684,111 @@ fn random_quant_cmat(
     (w, dequant)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_q8_lane_store_route() {
+    for name in [Q8_REG_FNS_I8[0], Q8_REG_FNS_I8[4], Q8_REG_FNS[2]] {
+        assert_eq!(q8_lane_store_kernel(name, 5, None), name);
+    }
+    let name = Q8_REG_FNS_I8[2];
+    assert_eq!(q8_lane_store_kernel(name, 4, None), name);
+    let inject = Q8_HC_INJECT_FNS_I8[2];
+    assert_eq!(q8_lane_store_kernel(inject, 4, Some(4)), inject);
+    assert_eq!(q8_lane_store_kernel(inject, 5, Some(3)), inject);
+    let single = Q8_HC_INJECT_FNS_R1_I8[2];
+    assert_eq!(q8_lane_store_kernel(single, 5, Some(4)), single);
+}
+
+/// Dispatch both shaders explicitly so the test also covers the opt-in
+/// variant when its environment switch is unset. An odd N leaves the
+/// second store of the last pair inactive in all four HC groups.
+#[cfg(target_os = "linux")]
+#[test]
+fn gemm_skinny_q8_lane_store_bits() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    if !ctx.shader_int8() {
+        eprintln!("skipping Q8 lane stores without shaderInt8");
+        return Ok(());
+    }
+    let mut rng = StdRng::seed_from_u64(0x5158_1a4e);
+    for (n, k, gs) in [(17, 512, 64), (64, 2048, 128), (65, 4096, 64)] {
+        let (w, dequant) = random_quant_cmat(&ctx, &mut rng, n, k, gs, 8);
+        let ls = crate::kernels::quant::rows_layout(&w).0;
+        assert_eq!(ls, 5);
+        for m in 2..=4 {
+            let av = cpu_ref::round_bf16(&random_vec(&mut rng, m * k));
+            let a = Tensor::from_f32_as_bf16(&ctx, &av, &[m, k])?;
+            let branch = cpu_ref::gemm_nt(&av, &dequant, m, k, n);
+            let iv = cpu_ref::round_bf16(&random_vec(&mut rng, m * 4));
+            let inj = Tensor::from_f32_as_bf16(&ctx, &iv, &[m, 4])?;
+            let hv = cpu_ref::round_bf16(&random_vec(&mut rng, m * 4 * n));
+            let mut injected = hv.clone();
+            for (stream, &logit) in iv.iter().enumerate() {
+                let weight = 2.0 / (1.0 + (-logit * 0.25).exp());
+                for j in 0..n {
+                    let bv = bf16::from_f32(branch[stream / 4 * n + j]).to_f32();
+                    injected[stream * n + j] += bv * weight;
+                }
+            }
+            for (name, rows, dtype, groups) in [
+                (Q8_REG_FNS_R1_I8[m - 1], 1, DType::BF16, None),
+                (Q8_REG_FNS_I8[m - 1], 2, DType::BF16, None),
+                (Q8_REG_FNS_F32_I8[m - 1], 2, DType::F32, None),
+                (Q8_HC_INJECT_FNS_I8[m - 2], 2, DType::BF16, Some(4)),
+            ] {
+                let candidate = q8_lane_store_kernel(name, ls, groups);
+                assert_ne!(name, candidate);
+                let run = |kernel: &'static str| -> Result<Tensor> {
+                    let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
+                    let out = if groups.is_some() {
+                        Tensor::from_f32_as_bf16(&ctx, &hv, &[m, 4 * n])?
+                    } else {
+                        Tensor::zeros(&ctx, &[m, n], dtype)?
+                    };
+                    let mut buffers = vec![
+                        w.codes.binding(),
+                        w.scales.binding(),
+                        w.biases.binding(),
+                        a.binding(),
+                        out.binding(),
+                    ];
+                    let params = [
+                        u32_bytes(k),
+                        u32_bytes(n),
+                        u32_bytes(gs),
+                        u32_bytes(ls),
+                        u32_bytes(4),
+                        0.25f32.to_ne_bytes(),
+                    ];
+                    if groups.is_some() {
+                        buffers.push(inj.binding());
+                    }
+                    let count = if groups.is_some() { 6 } else { 4 };
+                    let params = params.each_ref().map(|p| p.as_slice());
+                    let pass = ctx.begin()?;
+                    pass.dispatch_at(
+                        &pipeline,
+                        &buffers,
+                        &params[..count],
+                        skinny_rows_grid(&ctx, m, n, ls, rows),
+                    )?;
+                    pass.commit_wait()?;
+                    Ok(out)
+                };
+                let want = run(name)?;
+                let got = run(candidate)?;
+                assert_eq!(got.contents(), want.contents(), "{candidate} n={n} k={k}");
+                if groups.is_some() {
+                    cpu_ref::assert_close(&got.to_f32()?, &injected, ATOL, RTOL);
+                } else {
+                    cpu_ref::assert_close(&got.to_f32()?, &branch, ATOL_REG, RTOL_REG);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Exactness check for the Linux NAX cooperative-matrix skinny kernels across
 /// Q8/Q4, BF16/F32 outputs, `sk4`/`sk8`, `GS = 16, 32, 64, 128`, non-16 tail
 /// widths `N = 1, 17, 63, 130, 1024`, `K = 64, 256, 2048, 4096`, negative and

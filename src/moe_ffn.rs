@@ -1165,10 +1165,9 @@ impl PrefillMoeScratch {
     }
 
     /// Per-chunk views (`S = m·top_k` slot rows, the chunk's own row-tile
-    /// capacity bound). The block-map views are sized to the chunk's bound so
-    /// `moe_build_blocks` (grid = view capacity) rewrites exactly the entries
-    /// the grouped GEMMs read — stale tiles a larger previous chunk wrote
-    /// past this extent are unreachable.
+    /// capacity bound). `moe_build_blocks` rewrites the whole view. Wider
+    /// execution tiles consume a shorter prefix, so stale tiles from a larger
+    /// previous chunk stay unreachable.
     pub fn chunk(&self, m: usize) -> Result<Self> {
         let e = self.counts.numel();
         let k = self.indices.shape()[1];
@@ -1812,26 +1811,6 @@ pub(crate) fn prefill_moe(
         }
     };
 
-    moe::fill_zero_u32(ctx, pass, &ms.counts)?;
-    moe::fill_zero_u32(ctx, pass, &ms.cursors)?;
-    pass.level_barrier(&[&ms.counts, &ms.cursors])?;
-    moe::moe_sort_slots(
-        ctx,
-        pass,
-        &moe::MoeSortBuffers {
-            indices: &ms.indices,
-            counts: &ms.counts,
-            cursors: &ms.cursors,
-            offsets: &ms.offsets,
-            tile_offsets: &ms.tile_offsets,
-            ids_sorted: &ms.ids_sorted,
-            slot_of: &ms.slot_of,
-        },
-        e,
-        top_k,
-        tile.rows(),
-    )?;
-    pass.level_barrier(&[&ms.ids_sorted, &ms.offsets, &ms.tile_offsets, &ms.slot_of])?;
     #[cfg(target_os = "linux")]
     let use_i8_grouped = h.is_multiple_of(64)
         && inter.is_multiple_of(64)
@@ -1852,6 +1831,46 @@ pub(crate) fn prefill_moe(
         });
     #[cfg(not(target_os = "linux"))]
     let use_i8_grouped = false;
+
+    // Choose the activation format on the shipped route first. Asking for
+    // INT8 eligibility on T64 instead would switch Q8 to BF16 by default.
+    // Widen the scan, both maps and all their consumers together so each
+    // expert's successive 32-row tiles can share one weight load. On short
+    // chunks too few rows land on each expert to amortize a wider tile.
+    #[cfg(target_os = "linux")]
+    let tile = if use_i8_grouped
+        && tile == quant::MoeTile::T32Sg4
+        && m >= 1024
+        && ctx.matrix16_int8()
+        && quant::grouped_i8_gu_fused_enabled()
+        && moe_w.expert_gate.affine()?.bits == 8
+        && moe_w.expert_up.affine()?.bits == 8
+        && moe_w.expert_down.affine()?.bits == 8
+    {
+        quant::MoeTile::T64Sg4
+    } else {
+        tile
+    };
+    moe::fill_zero_u32(ctx, pass, &ms.counts)?;
+    moe::fill_zero_u32(ctx, pass, &ms.cursors)?;
+    pass.level_barrier(&[&ms.counts, &ms.cursors])?;
+    moe::moe_sort_slots(
+        ctx,
+        pass,
+        &moe::MoeSortBuffers {
+            indices: &ms.indices,
+            counts: &ms.counts,
+            cursors: &ms.cursors,
+            offsets: &ms.offsets,
+            tile_offsets: &ms.tile_offsets,
+            ids_sorted: &ms.ids_sorted,
+            slot_of: &ms.slot_of,
+        },
+        e,
+        top_k,
+        tile.rows(),
+    )?;
+    pass.level_barrier(&[&ms.ids_sorted, &ms.offsets, &ms.tile_offsets, &ms.slot_of])?;
 
     #[cfg(target_os = "linux")]
     if use_i8_grouped {
@@ -1893,8 +1912,12 @@ pub(crate) fn prefill_moe(
     )?;
     pass.level_barrier(&[&ms.gx, &ms.blocks_gu, &ms.blocks_dn])?;
 
-    let nb_gu = ms.tile_capacity * (inter / 64);
-    let nb_dn = ms.tile_capacity * (h / 64);
+    // The original chunk view bounds the widened map. Skip dispatching
+    // workgroups for the extra sentinel blocks at the end of that view.
+    let cap = s_slots.div_ceil(tile.rows()) + e.min(s_slots);
+    debug_assert!(cap <= ms.tile_capacity);
+    let nb_gu = cap * (inter / 64);
+    let nb_dn = cap * (h / 64);
     #[cfg(target_os = "linux")]
     if use_i8_grouped {
         let gate_w = moe_w.expert_gate.affine()?;

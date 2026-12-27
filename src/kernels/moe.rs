@@ -832,6 +832,13 @@ pub fn moe_smallm_down_combine_hc_inject_supported(
     shape_ok && quant_ok
 }
 
+/// The four pairs of scale shuffles cover exactly eight full rows. The
+/// final subgroup writes all eight columns of each of four streams.
+#[cfg(target_os = "linux")]
+fn q8_down_512_shape(k: usize, gs: usize, h: usize, top_k: usize, g: usize) -> bool {
+    (k, gs, top_k, g) == (512, 64, 8, 4) && h.is_multiple_of(VULKAN_SMALLM_DOWN_ROWS)
+}
+
 /// Fused small-M MoE down projection + combine + gated shared add +
 /// `hc_inject_bf16` epilogue, bit-identical to [`moe_smallm_down_combine`]
 /// followed by `hc_inject_bf16`.
@@ -903,6 +910,11 @@ pub fn moe_smallm_down_combine_hc_inject(
     let inv_g = 1.0f32 / g as f32;
     let name = match (w.bits, large_stack(w), ctx.shader_int8(), k_in <= 512) {
         (8, true, true, true) => "moe_smallm_q8_down_combine_hc_inject_large_k512_i8",
+        (8, false, true, true)
+            if q8_down_512_shape(k_in, w.group_size, h, top_k, g) =>
+        {
+            "moe_smallm_q8_down_combine_hc_inject_k512_g64_i8"
+        }
         (8, false, true, true) => "moe_smallm_q8_down_combine_hc_inject_k512_i8",
         (8, true, true, false) => "moe_smallm_q8_down_combine_hc_inject_large_i8",
         (8, false, true, false) => "moe_smallm_q8_down_combine_hc_inject_i8",

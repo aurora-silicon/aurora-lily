@@ -789,6 +789,48 @@ fn skinny_rows_grid(
     }
 }
 
+/// With 32 lanes per set, all lanes receive the same subgroup sum. Use
+/// distinct lanes for stores only in the supported shaderInt8 kernels.
+/// Keeping the original name as the fallback preserves explicit selections
+/// of the scalar kernels, including those in the timing probes.
+#[cfg(target_os = "linux")]
+fn q8_lane_store_kernel(
+    name: &'static str,
+    lanes_log2: usize,
+    hc_groups: Option<usize>,
+) -> &'static str {
+    if lanes_log2 != 5 {
+        return name;
+    }
+    match (hc_groups, name) {
+        (None, "gemm_skinny_q8_bf16_reg_m2_r1_i8") => {
+            "gemm_skinny_q8_bf16_reg_m2_r1_lane_i8"
+        }
+        (None, "gemm_skinny_q8_bf16_reg_m3_r1_i8") => {
+            "gemm_skinny_q8_bf16_reg_m3_r1_lane_i8"
+        }
+        (None, "gemm_skinny_q8_bf16_reg_m4_r1_i8") => {
+            "gemm_skinny_q8_bf16_reg_m4_r1_lane_i8"
+        }
+        (None, "gemm_skinny_q8_bf16_reg_m2_i8") => "gemm_skinny_q8_bf16_reg_m2_lane_i8",
+        (None, "gemm_skinny_q8_bf16_reg_m3_i8") => "gemm_skinny_q8_bf16_reg_m3_lane_i8",
+        (None, "gemm_skinny_q8_bf16_reg_m4_i8") => "gemm_skinny_q8_bf16_reg_m4_lane_i8",
+        (None, "gemm_skinny_q8_f32_reg_m2_i8") => "gemm_skinny_q8_f32_reg_m2_lane_i8",
+        (None, "gemm_skinny_q8_f32_reg_m3_i8") => "gemm_skinny_q8_f32_reg_m3_lane_i8",
+        (None, "gemm_skinny_q8_f32_reg_m4_i8") => "gemm_skinny_q8_f32_reg_m4_lane_i8",
+        (Some(4), "gemm_skinny_q8_hc_inject_m2_i8") => {
+            "gemm_skinny_q8_hc_inject_m2_lane_i8"
+        }
+        (Some(4), "gemm_skinny_q8_hc_inject_m3_i8") => {
+            "gemm_skinny_q8_hc_inject_m3_lane_i8"
+        }
+        (Some(4), "gemm_skinny_q8_hc_inject_m4_i8") => {
+            "gemm_skinny_q8_hc_inject_m4_lane_i8"
+        }
+        _ => name,
+    }
+}
+
 /// Vulkan: the raw-code projection body (`vulkan/quant_rows.glsl`), with its
 /// params and grid. The f32 kernels (the LM head) exist at two rows per lane
 /// only.
@@ -815,6 +857,7 @@ fn dispatch_q8_reg(
     } else {
         names[m - 1]
     };
+    let name = q8_lane_store_kernel(name, lanes_log2, None);
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -1228,6 +1271,7 @@ pub fn gemm_skinny_quant_hc_inject(
         (false, true) => Q8_HC_INJECT_FNS_R1[m - 2],
         (false, false) => Q8_HC_INJECT_FNS[m - 2],
     };
+    let name = q8_lane_store_kernel(name, lanes_log2, Some(g));
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,

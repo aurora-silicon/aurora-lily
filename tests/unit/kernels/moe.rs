@@ -615,6 +615,9 @@ fn router_pipeline_matches_host() {
                 (12usize, 8usize, 2usize, "random"),
                 (7, 256, 8, "random"),
                 (33, 8, 2, "all_to_one"),
+                // A T64 scan in the T32 scratch view exercises the wider
+                // Q8 prefill route, including skew and partial final tiles.
+                (513, 16, 2, "all_to_one"),
                 (5, 64, 4, "ties"),
                 (3, 16, 8, "e_gt_s"),
                 // The model's expert count: two experts per scan thread.
@@ -655,7 +658,8 @@ fn router_pipeline_matches_host() {
             Tensor::zeros(&ctx, &[e + 1], DType::U32).expect("tile offsets");
         let t_sorted = Tensor::zeros(&ctx, &[s_total], DType::U32).expect("sorted");
         let t_slot_of = Tensor::zeros(&ctx, &[m, k], DType::U32).expect("slot_of");
-        let cap = s_total.div_ceil(tile_m) + e.min(s_total);
+        let view_tile = if m == 513 { tile_m.min(32) } else { tile_m };
+        let cap = s_total.div_ceil(view_tile) + e.min(s_total);
         let n_per = 128usize;
         let t_blocks =
             Tensor::zeros(&ctx, &[cap * (n_per / 64) * 4], DType::U32).expect("bl");
@@ -757,6 +761,7 @@ fn router_pipeline_matches_host() {
         let blocks = t_blocks.to_u32().expect("blocks read");
         let n_tiles = n_per / 64;
         let total_tiles = toffsets[e] as usize;
+        assert!(total_tiles <= s_total.div_ceil(tile_m) + e.min(s_total));
         for t_i in 0..cap {
             for n_i in 0..n_tiles {
                 let b = &blocks[(t_i * n_tiles + n_i) * 4..][..4];
@@ -3613,6 +3618,28 @@ fn smallm_q8_and_chunked_match_cpu_and_row_invariant() {
     cpu_ref::assert_close(&got_w, &want_w, (3e-2f32).max(2e-2 * w_scale), 2e-2);
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn moe_q8_down_512_shape_boundaries() {
+    assert!(q8_down_512_shape(512, 64, 2048, 8, 4));
+    assert!(q8_down_512_shape(512, 64, 8, 8, 4));
+    for k in [448, 576] {
+        assert!(!q8_down_512_shape(k, 64, 2048, 8, 4));
+    }
+    for gs in [32, 128] {
+        assert!(!q8_down_512_shape(512, gs, 2048, 8, 4));
+    }
+    for h in [2046, 2050] {
+        assert!(!q8_down_512_shape(512, 64, h, 8, 4));
+    }
+    for slots in [7, 9] {
+        assert!(!q8_down_512_shape(512, 64, 2048, slots, 4));
+    }
+    for streams in [3, 5] {
+        assert!(!q8_down_512_shape(512, 64, 2048, 8, streams));
+    }
+}
+
 /// Checks `moe_smallm_q8_down_combine_hc_inject` (default and `_large`)
 /// against standalone `moe_smallm_down_combine` + `hc_inject_bf16` bit-for-bit
 /// at Qwen4 `I = 512` and `I = 640`, partial `H = 260`, `gs = 64, 96`, and
@@ -3622,11 +3649,16 @@ fn smallm_q8_and_chunked_match_cpu_and_row_invariant() {
 fn moe_q8_down_combine_hc_inject_matches_unfused_bits() {
     let ctx = MetalContext::new().expect("context");
     let mut rng = StdRng::seed_from_u64(0x0868_6369);
-    let (e, g) = (16usize, 4usize);
-    for &(inter, h, top_k, gs) in &[
-        (512usize, 256usize, 8usize, 64usize),
-        (576usize, 260usize, 4usize, 96usize),
-        (640usize, 256usize, 8usize, 64usize),
+    let e = 16usize;
+    for &(inter, h, top_k, gs, g) in &[
+        (512usize, 256usize, 8usize, 64usize, 4usize),
+        (576, 260, 4, 96, 4),
+        (640, 256, 8, 64, 4),
+        (512, 258, 8, 64, 4),
+        (512, 256, 7, 64, 4),
+        (512, 256, 8, 64, 3),
+        (448, 256, 8, 64, 4),
+        (512, 256, 8, 128, 4),
     ] {
         let down = random_q8_stack(&ctx, &mut rng, e * h, inter, gs);
         for m in 2..=8 {
@@ -3706,42 +3738,52 @@ fn moe_q8_down_combine_hc_inject_matches_unfused_bits() {
                 top_k,
             )
             .expect("q8 fused inject");
-            let p_lg = ctx
-                .pipeline(
-                    "moe_smallm_q8_down_combine_hc_inject_large",
-                    SOURCE,
-                    MslVersion::V3_1,
+            let dispatch = |name: &'static str, hyper: &Tensor| {
+                let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1).unwrap();
+                let inv_g = 1.0f32 / g as f32;
+                pass.dispatch_at(
+                    &pipeline,
+                    &[
+                        down.w.codes.binding(),
+                        down.w.scales.binding(),
+                        down.w.biases.binding(),
+                        ea.binding(),
+                        inp.indices.binding(),
+                        inp.scores.binding(),
+                        inp.shared_out.binding(),
+                        inp.shared_gate.binding(),
+                        hyper.binding(),
+                        inj.binding(),
+                    ],
+                    &[
+                        &u32_bytes(inter),
+                        &u32_bytes(gs),
+                        &u32_bytes(h),
+                        &u32_bytes(top_k),
+                        &u32_bytes(g),
+                        &inv_g.to_ne_bytes(),
+                    ],
+                    Grid::Threadgroups {
+                        groups: (h.div_ceil(VULKAN_SMALLM_DOWN_ROWS), m, 1),
+                        threadgroup: (32 * top_k, 1, 1),
+                    },
                 )
-                .unwrap();
-            let inv_g = 1.0f32 / g as f32;
-            pass.dispatch_at(
-                &p_lg,
-                &[
-                    down.w.codes.binding(),
-                    down.w.scales.binding(),
-                    down.w.biases.binding(),
-                    ea.binding(),
-                    inp.indices.binding(),
-                    inp.scores.binding(),
-                    inp.shared_out.binding(),
-                    inp.shared_gate.binding(),
-                    hyper_lg.binding(),
-                    inj.binding(),
-                ],
-                &[
-                    &u32_bytes(inter),
-                    &u32_bytes(gs),
-                    &u32_bytes(h),
-                    &u32_bytes(top_k),
-                    &u32_bytes(g),
-                    &inv_g.to_ne_bytes(),
-                ],
-                Grid::Threadgroups {
-                    groups: (h.div_ceil(VULKAN_SMALLM_DOWN_ROWS), m, 1),
-                    threadgroup: (32 * top_k, 1, 1),
-                },
-            )
-            .expect("q8 fused inject large");
+                .expect("q8 fused inject variant");
+            };
+            dispatch("moe_smallm_q8_down_combine_hc_inject_large", &hyper_lg);
+            // Dispatch the candidate directly even with the tuning flag off.
+            let trial = (ctx.shader_int8()
+                && inter == 512
+                && h == 256
+                && gs == 64
+                && top_k == 8
+                && g == 4)
+                .then(|| {
+                    let t = Tensor::from_f32_as_bf16(&ctx, &hv, &[m, g * h])
+                        .expect("trial");
+                    dispatch("moe_smallm_q8_down_combine_hc_inject_k512_g64_i8", &t);
+                    t
+                });
             pass.commit_wait().expect("commit");
             assert_eq!(
                 hyper_got.contents(),
@@ -3753,6 +3795,33 @@ fn moe_q8_down_combine_hc_inject_matches_unfused_bits() {
                 hyper_ref.contents(),
                 "q8 hc_inject_large mismatch I={inter} H={h} gs={gs} m={m}"
             );
+            if let Some(t) = trial {
+                assert_eq!(t.contents(), hyper_ref.contents(), "Q8 down 512 m={m}");
+                let want = ref_q8_down_combine(
+                    &down,
+                    h,
+                    &ea.to_f32().unwrap(),
+                    &inp.indices.to_u32().unwrap(),
+                    &inp.scores.to_f32().unwrap(),
+                    Some(&inp.shared_out.to_f32().unwrap()),
+                    Some(&inp.shared_gate.to_f32().unwrap()),
+                    top_k,
+                );
+                let expected = cpu_ref::hc_inject(
+                    &cpu_ref::round_bf16(&hv),
+                    &want,
+                    &inj.to_f32().unwrap(),
+                    h,
+                    g,
+                );
+                let scale = want.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+                cpu_ref::assert_close(
+                    &t.to_f32().unwrap(),
+                    &expected,
+                    (3e-2f32).max(2e-2 * scale),
+                    2e-2,
+                );
+            }
         }
     }
 }

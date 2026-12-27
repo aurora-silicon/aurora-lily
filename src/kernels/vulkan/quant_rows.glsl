@@ -124,7 +124,11 @@ void main() {
     uint64_t codes = arg(0), scales_at = arg(1), biases_at = arg(2), c = arg(4);
     U32x4RO a = U32x4RO(arg(3));
     uint K = arg_u32_ro(QR_PARAMS), N = arg_u32_ro(QR_PARAMS + 1), GS = arg_u32_ro(QR_PARAMS + 2);
+#ifdef QR_LANE_STORE
+    const uint ls = 5u;
+#else
     uint ls = arg_u32_ro(QR_PARAMS + 3);
+#endif
     uint lane = thread_index_in_simdgroup;
     uint set_in_sg = lane >> ls, sublane = lane & ((1u << ls) - 1u);
     uint sg = threadgroup_position_in_grid.x * (threads_per_threadgroup.x / 32) + simdgroup_index_in_threadgroup;
@@ -252,6 +256,38 @@ void main() {
         }
     }
 
+#ifdef QR_LANE_STORE
+    // One set fills the subgroup. Every lane sees each full reduction, so
+    // assign one store to each participating lane. For HC the four groups
+    // take consecutive pairs of lanes per activation row (at most 4*4*2).
+#ifdef QR_HC_INJECT
+    uint slot = (lane >> 3u) * 2u + (lane & 1u);
+#else
+    uint slot = lane;
+#endif
+    float result = 0.0;
+    [[unroll]] for (uint r = 0u; r < QR_RR; ++r) {
+        [[unroll]] for (uint i = 0u; i < QR_MB; ++i) {
+            float sum = subgroupAdd(acc[r][i]);
+            if (slot == i * QR_RR + r) result = sum;
+        }
+    }
+    uint row = row0 + slot % QR_RR;
+    if (slot < QR_MB * QR_RR && row < N) {
+#ifdef QR_HC_INJECT
+        uint stream = lane >> 1u; // i * 4 + g
+        float logit = float(BF16RO(arg(5)).v[stream]) * arg_f32_ro(QR_PARAMS + 5);
+        float weight = 2.0 / (1.0 + exp(-logit));
+        float bv = float(bfloat16_t(result));
+        uint64_t hp = c + uint64_t(2) * (uint64_t(stream) * N + row);
+        BF16(hp).v[0] = bfloat16_t(fma(bv, weight, float(BF16(hp).v[0])));
+#elif defined(QR_F32)
+        F32(c + uint64_t(slot / QR_RR) * 4u * N).v[row] = result;
+#else
+        BF16(c + uint64_t(slot / QR_RR) * 2u * N).v[row] = bfloat16_t(result);
+#endif
+    }
+#else
     // Each set's lanes summed apart (-0.0 adds nothing), its first lane
     // storing.
     for (uint t = 0; t < (32u >> ls); ++t) {
@@ -286,4 +322,5 @@ void main() {
             }
         }
     }
+#endif
 }

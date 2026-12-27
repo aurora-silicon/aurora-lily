@@ -216,6 +216,27 @@ pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// Apply each token's branch to every hyper-connection stream, rounding
+/// after injection. The caller supplies BF16-rounded activations and logits.
+#[cfg(target_os = "linux")]
+pub fn hc_inject(
+    hyper: &[f32],
+    branch: &[f32],
+    inj: &[f32],
+    h: usize,
+    g: usize,
+) -> Vec<f32> {
+    let mut out = hyper.to_vec();
+    for (stream, dst) in out.chunks_exact_mut(h).enumerate() {
+        let weight = 2.0 * sigmoid(inj[stream] / g as f32);
+        let start = stream / g * h;
+        for (v, &b) in dst.iter_mut().zip(&branch[start..start + h]) {
+            *v = bf16::from_f32(b.mul_add(weight, *v)).to_f32();
+        }
+    }
+    out
+}
+
 /// [`gated_rmsnorm`] with an arbitrary gate activation (Qwen3.8-Flash-Next
 /// gates with a plain sigmoid).
 pub fn gated_rmsnorm_with(

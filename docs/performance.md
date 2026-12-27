@@ -115,6 +115,21 @@ BF16, F32 and fused hyper-connection outputs. Wider batches and partial column t
 general kernel. The `gemm_skinny_cmat_m_invariance_bits` test compares the
 same rows with a full 16-row dispatch.
 
+The register kernels distribute stores across lanes for two to four
+activation rows when a full subgroup works on each weight row. The result
+keeps the same subgroup sum. Look for `_lane_i8` in the verify profile.
+Fused hyper-connection injection needs four streams and two weight rows
+per lane. The fused MoE down projection also shares scale and bias loads
+for K = 512, groups of 64 weights, eight routed slots, four streams and
+full eight-column tiles with 32-bit weight offsets.
+
+For prefill, a chunk with at least 1024 rows on the fused grouped INT8
+path can use 64-row tiles in place of 32-row tiles when the gate, up and
+down projections are all affine Q8. The scan and both block maps use the
+same height as the GEMMs. A taller tile reuses expert weights across
+more rows. Smaller chunks stay on 32-row tiles to avoid idle lanes
+when each expert receives only a few rows.
+
 ## Against llama.cpp's Vulkan backend, per kernel
 
 Measured 2026-11-16 on a 16-inch M1 Max (16-core G13 GPU, Aurora Linux, Mesa

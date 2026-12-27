@@ -982,6 +982,7 @@ fn gemm_quant_grouped_gu_i8_matches_unfused_bit_exact() {
         (128, 128, &[0, 11, 21, 32]),
         (128, 128, &[0, 1, 7, 19, 31, 64, 97, 128, 165]),
         (256, 128, &[0, 5, 17, 33, 64, 129, 256, 520]),
+        (2048, 512, &[0, 33, 64, 65]),
     ];
     for &(k, inter, counts) in shape_cases {
         let e = counts.len();
@@ -1008,6 +1009,7 @@ fn gemm_quant_grouped_gu_i8_matches_unfused_bit_exact() {
                 )
             };
 
+            let mut t32 = None;
             for tile in [MoeTile::T32Sg4, MoeTile::T64Sg4] {
                 let blocks_gu = build_blocks(counts, inter, tile);
                 let blocks_dn = build_blocks(counts, k, tile);
@@ -1082,6 +1084,17 @@ fn gemm_quant_grouped_gu_i8_matches_unfused_bit_exact() {
                     ed_ref.contents(),
                     "bit mismatch in Down MoE output: bits={bits} tile={tile:?} k={k} inter={inter} s={s}"
                 );
+                // The unfused reference above also changes tile height.
+                // Compare both fused routes directly on identical inputs.
+                if let Some((gu, down)) = &t32 {
+                    assert_eq!(&ea_fused.contents()[..payload], gu);
+                    assert_eq!(ed_fused.contents(), down);
+                } else {
+                    t32 = Some((
+                        ea_fused.contents()[..payload].to_vec(),
+                        ed_fused.contents().to_vec(),
+                    ));
+                }
             }
         }
     }
