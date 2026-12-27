@@ -5799,9 +5799,10 @@ fn tiled_q4_k_kv_matches_cpu_and_grouped_bits() {
     let b = out();
     let baseline = std::array::from_fn::<_, 4, _>(|i| (weights[i], &a[i]));
     let tiled = std::array::from_fn::<_, 4, _>(|i| (weights[i], &b[i]));
+    let xb = Tensor::zeros(&ctx, &[16 * cols], DType::BF16).unwrap();
     run(&ctx, |p| {
         let declines = |sets: &[(&QWeight, &Tensor)], rows| {
-            assert!(!try_tiled_q4_k_kv(&ctx, p, sets, &x, rows).unwrap());
+            assert!(!try_tiled_q4_k_kv(&ctx, p, sets, &x, rows, Some(&xb)).unwrap());
         };
         for rows in [8, 10, 12, 14, 15, 17] {
             declines(&tiled, rows);
@@ -5821,13 +5822,13 @@ fn tiled_q4_k_kv_matches_cpu_and_grouped_bits() {
         let short = b[2].view(0, &[m * v.rows - 1]).unwrap();
         let mut truncated = tiled;
         truncated[2].1 = &short;
-        assert!(try_tiled_q4_k_kv(&ctx, p, &truncated, &x, m).is_err());
+        assert!(try_tiled_q4_k_kv(&ctx, p, &truncated, &x, m, Some(&xb)).is_err());
     });
     assert!(b.iter().all(|y| y.to_f32().unwrap().iter().all(|&v| v == TAIL)));
     let policy = ProjectionRows { len: m, gemv_limit: m };
     let p = ctx.begin_concurrent().unwrap();
     policy.project(&ctx, &p, &baseline, &x, None, GemvMode::WideVerify).unwrap();
-    assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m).unwrap());
+    assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m, None).unwrap());
     p.commit_wait().unwrap();
     let check_bits = || {
         for (i, (before, after)) in a.iter().zip(&b).enumerate() {
@@ -5849,6 +5850,20 @@ fn tiled_q4_k_kv_matches_cpu_and_grouped_bits() {
             input.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
         want.resize(m * w.rows + 16, TAIL);
         assert_close(&y.to_f32().unwrap(), &want, 2e-4, 5e-5);
+    }
+
+    // A short pack buffer must leave the two direct loads intact. Reuse
+    // the same outputs with fresh sentinels so a skipped write cannot pass.
+    let short = xb.view(0, &[16 * cols - 1]).unwrap();
+    for pack in [&short, &xb] {
+        for y in &b {
+            y.write_bytes(bytemuck::cast_slice(&vec![TAIL; y.numel()])).unwrap();
+        }
+        let p = ctx.begin_concurrent().unwrap();
+        assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m, Some(pack)).unwrap());
+        p.commit_wait().unwrap();
+        check_bits();
+        assert_eq!(xb.raw_bytes().iter().any(|&v| v != 0), pack.numel() == 16 * cols);
     }
 
     // Add the first F32 input column once on both sides of the split.
@@ -5873,7 +5888,7 @@ fn tiled_q4_k_kv_matches_cpu_and_grouped_bits() {
     let tiled = std::array::from_fn::<_, 4, _>(|i| (weights[i], &b[i]));
     let p = ctx.begin_concurrent().unwrap();
     policy.project(&ctx, &p, &baseline, &x, None, GemvMode::WideVerify).unwrap();
-    assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m).unwrap());
+    assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m, Some(&xb)).unwrap());
     apply_lora_qweight_sets(&ctx, &p, &tiled, &x, m).unwrap();
     p.commit_wait().unwrap();
     check_bits();
@@ -5881,6 +5896,50 @@ fn tiled_q4_k_kv_matches_cpu_and_grouped_bits() {
         for (idx, &actual) in y.to_f32().unwrap()[..m * w.rows].iter().enumerate() {
             let want = base[idx] + input[idx / w.rows * cols];
             assert_eq!(actual.to_bits(), want.to_bits());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_tree_head_matches_wide_verify_bits() {
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 128
+        || !cmat_q4_k_dispatch_enabled()
+    {
+        return;
+    }
+    // Use the real vocabulary and a single superblock per logit. The
+    // grouped projection test covers all 26 superblocks of the full width.
+    let rows = crate::glimmer::VOCAB;
+    let cols = 256;
+    let ty = GgmlType::Q4K;
+    let mut rng = StdRng::seed_from_u64(2026122702);
+    let raw = random_blocks(&mut rng, ty, rows * cols);
+    let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+    let cpu = bf16_mat(ty, &raw[..16 * w.row_bytes], 16, cols);
+    let input = f32s(&mut rng, 16 * cols, -0.125, 0.125);
+    let x = tensor(&ctx, &input);
+    for m in [8, 9, 12, 16] {
+        let xb = Tensor::zeros(&ctx, &[16 * cols], DType::BF16).unwrap();
+        let direct = zeros(&ctx, m * rows);
+        let packed = tensor(&ctx, &vec![1234.5; m * rows]);
+        let p = ctx.begin_concurrent().unwrap();
+        GemvMode::WideVerify.sets_chunked(&ctx, &p, &[(&w, &direct)], &x, m).unwrap();
+        glimmer_tree_head(&ctx, &p, &w, &x, &packed, m, Some(&xb)).unwrap();
+        p.commit_wait().unwrap();
+        assert_eq!(xb.raw_bytes().iter().any(|&v| v != 0), m > 8);
+        assert!(direct.raw_bytes() == packed.raw_bytes(), "head logits at m={m}");
+        if m > 8 {
+            for (row, logits) in input
+                .chunks_exact(cols)
+                .zip(packed.to_f32().unwrap().chunks_exact(rows))
+            {
+                let rounded: Vec<_> =
+                    row.iter().map(|&v| half::bf16::from_f32(v).to_f32()).collect();
+                assert_close(&logits[..16], &cpu.mv(&rounded), 1e-3, 1e-3);
+            }
         }
     }
 }

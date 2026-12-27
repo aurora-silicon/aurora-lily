@@ -2095,7 +2095,7 @@ fn check_cmat_quant_sets(
 /// The ordinary Glimmer Q/K/V/gate group splits into a direct Q/gate
 /// dispatch and two scalar K/V dispatches of just 32 subgroups each at
 /// m = 16. Tile both scalar projections over activation pairs in one grid.
-/// Keep their original F32 inputs and the direct path for Q and gate.
+/// Only Q and gate use the optional BF16 scratch. K and V always read x.
 /// Vulkan device setup guarantees a fixed 32-lane subgroup for each
 /// workgroup here. The 512 independent subgroups reread weights more
 /// often but avoid splitting the dot products or using extra scratch.
@@ -2106,6 +2106,7 @@ pub(crate) fn try_tiled_q4_k_kv(
     sets: &[(&QWeight, &Tensor)],
     x: &Tensor,
     m: usize,
+    q_gate_scratch: Option<&Tensor>,
 ) -> Result<bool> {
     let &[q, (k, ky), (v, vy), gate] = sets else { return Ok(false) };
     let cols = q.0.cols;
@@ -2131,8 +2132,15 @@ pub(crate) fn try_tiled_q4_k_kv(
     let layout = GemvLayout { x_group: q.0.rows, x_row_stride: cols, y_row_stride: 0 };
     check_cmat_quant_sets(ctx, GgmlType::Q4K, sets, x, m, layout)?;
     let kv = ctx.pipeline("g16_gemv_q4_k_kv_r2_m2", SOURCE, MslVersion::V3_1)?;
-    let direct = cmat_quant_kernel(GgmlType::Q4K)?;
-    gemv_cmat_quant_group(ctx, pass, direct, &[q, gate], x, m, layout)?;
+    let wide = [q, gate];
+    let packed = match q_gate_scratch {
+        Some(s) => try_packed_q4_k_verify(ctx, pass, &wide, x, s, m)?,
+        None => false,
+    };
+    if !packed {
+        let direct = cmat_quant_kernel(GgmlType::Q4K)?;
+        gemv_cmat_quant_group(ctx, pass, direct, &wide, x, m, layout)?;
+    }
     pass.dispatch_at(
         &kv,
         &[x.binding(), k.t.binding(), v.t.binding(), ky.binding(), vy.binding()],
@@ -2140,6 +2148,28 @@ pub(crate) fn try_tiled_q4_k_kv(
         Grid::Threadgroups { groups: (256 / 8, m / 2, 2), threadgroup: (32, 1, 1) },
     )?;
     Ok(true)
+}
+
+/// Both Glimmer tree heads project the base weight without a LoRA pass.
+/// Leave the output barrier to the caller so the assistant can still
+/// schedule its independent hidden projection alongside these logits.
+#[cfg(target_os = "linux")]
+pub(crate) fn glimmer_tree_head(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    weight: &QWeight,
+    x: &Tensor,
+    logits: &Tensor,
+    m: usize,
+    scratch: Option<&Tensor>,
+) -> Result<()> {
+    let sets = [(weight, logits)];
+    if let Some(s) = scratch
+        && try_packed_q4_k_verify(ctx, pass, &sets, x, s, m)?
+    {
+        return Ok(());
+    }
+    GemvMode::WideVerify.sets_chunked(ctx, pass, &sets, x, m)
 }
 
 /// Pack the same BF16 matrix operand once for all output tiles of a wide

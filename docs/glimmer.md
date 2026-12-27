@@ -105,18 +105,20 @@ turn and end of text stop generation. Raw completions keep the wire format.
   Setting `LILY_GLIMMER_GQA16=0` or `LILY_G16_KERNELS=0` falls both linear
   and tree global attention back to the split-K kernel.
 
-* Glimmer packs each activation once for Q4_K cooperative-matrix projections
-  with 9 to 16 tree rows when every matrix qualifies. Packing reuses
-  prefill scratch and preserves the BF16 rounding of direct loads.
-  Set `LILY_GLIMMER_PACK_VERIFY=0` for direct loads.
+* With 9 to 16 tree rows, Glimmer packs Q4_K activations once for
+  cooperative-matrix projections, including the target and assistant
+  vocabulary heads. Every matrix in a group must qualify. Packing reuses
+  prefill scratch with the same BF16 rounding as direct loads.
+  `LILY_GLIMMER_PACK_VERIFY=0` restores direct loads for these projections
+  and leaves the F32 K/V tile enabled.
 * With 16 tree rows and row-major Q4_K attention weights, Glimmer tiles
   the two 256-row K and V projections together in one dispatch. Each
   subgroup handles two tree nodes at a time with the same F32 reduction
-  as scalar decode. Q and gate still use direct cooperative-matrix loads.
-  This requires the wide Q4_K and cooperative-matrix kernels. Set
-  `LILY_GLIMMER_TILE_KV=0` to restore the two eight-node K/V dispatches
-  independently of activation packing. Smaller trees, mixed quantization
-  within the attention group and repacked weights keep their usual paths.
+  as scalar decode. This separates Q and gate so they can share one
+  packed input. It requires the wide Q4_K and cooperative-matrix kernels.
+  `LILY_GLIMMER_TILE_KV=0` restores the original Q/K/V/gate dispatches
+  and disables Q/gate packing. Smaller trees, mixed quantization within
+  the attention group and repacked weights keep their usual paths.
 
 ## Check the port
 
@@ -125,7 +127,7 @@ checks GGUF metadata, escaped user text and every effort level. The
 second compares batched and serial decoding with DFlash2 across ring wrap.
 
 ```sh
-cargo test --locked --lib glimmer
+cargo test --locked --lib -- glimmer tiled_q4_k_kv packed_q4_k_verify --test-threads=1
 LILY_GLIMMER_GGUF="$model" cargo test --locked --lib -- \
   --ignored glimmer_published_checkpoint --test-threads=1
 LILY_GLIMMER_GGUF="$model" LILY_DFLASH2="$dir/assistant" \

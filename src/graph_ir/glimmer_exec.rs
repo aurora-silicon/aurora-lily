@@ -3454,8 +3454,10 @@ impl GlimmerGraphExec {
         );
         let mode = GemvMode::WideVerify;
         let knobs = crate::env_tuning::knobs();
+        let q_gate_scratch = knobs.glimmer_pack_verify.then_some(&sc.xb);
         let project = |x: &Tensor, sets: &[(&QWeight, &Tensor)]| -> Result<()> {
-            if (knobs.glimmer_tile_kv && glm53::try_tiled_q4_k_kv(ctx, p, sets, x, m)?)
+            if (knobs.glimmer_tile_kv
+                && glm53::try_tiled_q4_k_kv(ctx, p, sets, x, m, q_gate_scratch)?)
                 || (knobs.glimmer_pack_verify
                     && glm53::try_packed_q4_k_verify(ctx, p, sets, x, &sc.xb, m)?)
             {
@@ -3583,7 +3585,15 @@ impl GlimmerGraphExec {
                 )?;
             }
         }
-        mode.sets_chunked(ctx, p, &[(&self.output, &sc.verify_logits)], &sc.h, m)?;
+        glm53::glimmer_tree_head(
+            ctx,
+            p,
+            &self.output,
+            &sc.h,
+            &sc.verify_logits,
+            m,
+            knobs.glimmer_pack_verify.then_some(&sc.xb),
+        )?;
         p.memory_barrier()?;
         self.apply_logits(ctx, p, &sc.verify_logits, m)
     }
@@ -3686,12 +3696,16 @@ impl GlimmerGraphExec {
         df::cast_bf16_to_f32(ctx, p, &pred, &sc.x, depth * self.h)?;
         p.memory_barrier()?;
         let logits = ds.pred_logits.view(0, &[depth * self.vocab_size])?;
-        GemvMode::WideVerify.sets_chunked(
+        // The draft body and tail use sc.dequant, leaving sc.xb available.
+        // The tail orders the logits and its own hidden projection before top-k.
+        glm53::glimmer_tree_head(
             ctx,
             p,
-            &[(&self.output, &logits)],
+            &self.output,
             &sc.x,
+            &logits,
             depth,
+            crate::env_tuning::knobs().glimmer_pack_verify.then_some(&sc.xb),
         )?;
         d.encode_draft_tree_tail(
             ctx,
