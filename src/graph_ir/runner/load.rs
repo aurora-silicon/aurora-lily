@@ -666,15 +666,6 @@ impl LoadedGraph {
                             }
                             loaded_tiled_key_heads = true;
                         }
-                        gdn_scratch_cfg.record(
-                            qkv_dim,
-                            v_dim,
-                            *k_heads,
-                            *v_heads,
-                            *head_dim,
-                            *conv_kernel,
-                            loaded_tiled_key_heads,
-                        );
                         let gdn = build_loaded_gdn(
                             ctx,
                             qkv,
@@ -695,6 +686,7 @@ impl LoadedGraph {
                             *ssm_a_is_neg_exp,
                             loaded_tiled_key_heads,
                         )?;
+                        gdn_scratch_cfg.record(&gdn);
                         LoadedOp::GdnBlock {
                             gdn_index,
                             input: input.clone(),
@@ -1858,15 +1850,6 @@ impl LoadedGraph {
                         let gdn_index = gdn_shapes.len();
                         gdn_shapes.push((qkv_dim, *conv_kernel, *v_heads, *head_dim));
                         has_gdn = true;
-                        gdn_scratch_cfg.record(
-                            qkv_dim,
-                            v_dim,
-                            *k_heads,
-                            *v_heads,
-                            *head_dim,
-                            *conv_kernel,
-                            *tiled_key_heads,
-                        );
                         let mut qkv_q = load_gguf_qweight(
                             gguf,
                             &mapped,
@@ -1993,6 +1976,7 @@ impl LoadedGraph {
                             *ssm_a_is_neg_exp,
                             *tiled_key_heads,
                         )?;
+                        gdn_scratch_cfg.record(&gdn);
                         LoadedOp::GdnBlock {
                             gdn_index,
                             input: input.clone(),

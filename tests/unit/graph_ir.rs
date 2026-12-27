@@ -4143,6 +4143,8 @@ fn tiled_gdn_gpu_prefill_and_decode_match_cpu_reference() {
     let gpu_prefill = runner.prefill(&seq[..6]).expect("gpu tiled gdn prefill 6");
     let cpu_prefill = cpu_forward(&seq[..6], &mut state_p, &mut conv_p);
     assert_logits_close("tiled_gdn_prefill6_vs_cpu", &gpu_prefill, &cpu_prefill);
+    // All four projections are GGUF. Only the BF16 placeholder is needed.
+    assert_eq!(runner.tiled_proj_scratch_elems(), Some(1));
 
     let mut gpu_prefill_decodes = Vec::with_capacity(2);
     for (step, &tok) in seq[6..].iter().enumerate() {

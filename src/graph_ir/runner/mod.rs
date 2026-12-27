@@ -675,31 +675,31 @@ struct GdnScratchCfg {
     max_v_dim: usize,
     max_v_heads: usize,
     max_k_heads: usize,
+    max_proj_bf16: usize,
 }
 
 impl GdnScratchCfg {
-    #[allow(clippy::too_many_arguments)]
-    fn record(
-        &mut self,
-        qkv_dim: usize,
-        v_dim: usize,
-        k_heads: usize,
-        v_heads: usize,
-        head_dim: usize,
-        conv_kernel: usize,
-        tiled_key_heads: bool,
-    ) {
-        if head_dim == qwen36::GDN_DIM && conv_kernel == 4 {
-            if tiled_key_heads {
-                self.has_tiled = true;
-            } else {
-                self.has_grouped = true;
-            }
-            self.max_qkv_dim = self.max_qkv_dim.max(qkv_dim);
-            self.max_v_dim = self.max_v_dim.max(v_dim);
-            self.max_v_heads = self.max_v_heads.max(v_heads);
-            self.max_k_heads = self.max_k_heads.max(k_heads);
+    fn record(&mut self, gdn: &LoadedGdn) {
+        if gdn.head_dim != qwen36::GDN_DIM || gdn.conv_kernel != 4 {
+            return;
         }
+        if gdn.tiled_key_heads {
+            self.has_tiled = true;
+            // Only affine inputs can take the BF16 staging route in
+            // dispatch_gdn_f32_proj. Each cast releases the shared buffer.
+            for w in [&gdn.qkv, &gdn.gate, &gdn.alpha, &gdn.beta] {
+                if matches!(w, LinearWeights::Affine(_)) {
+                    self.max_proj_bf16 = self.max_proj_bf16.max(w.out_features());
+                }
+            }
+        } else {
+            self.has_grouped = true;
+        }
+        let qkv_dim = (2 * gdn.k_heads + gdn.v_heads) * gdn.head_dim;
+        self.max_qkv_dim = self.max_qkv_dim.max(qkv_dim);
+        self.max_v_dim = self.max_v_dim.max(gdn.v_heads * gdn.head_dim);
+        self.max_v_heads = self.max_v_heads.max(gdn.v_heads);
+        self.max_k_heads = self.max_k_heads.max(gdn.k_heads);
     }
 }
 
@@ -839,10 +839,7 @@ impl GdnScratch {
                 y_bf16: Tensor::zeros(ctx, &[max_m, cfg.max_v_dim], DType::BF16)?,
                 proj_bf16: Tensor::zeros(
                     ctx,
-                    &[
-                        max_m,
-                        cfg.max_qkv_dim.max(cfg.max_v_dim).max(cfg.max_v_heads).max(1),
-                    ],
+                    &[(max_m * cfg.max_proj_bf16).max(1)],
                     DType::BF16,
                 )?,
                 gchunk,
@@ -2348,6 +2345,11 @@ impl GraphRunner {
     /// Number of recurrent Gated DeltaNet states allocated by this runner.
     pub fn gdn_layer_count(&self) -> usize {
         self.graph.gdn_shapes.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn tiled_proj_scratch_elems(&self) -> Option<usize> {
+        Some(self.exec.gdn.as_ref()?.tiled.as_ref()?.proj_bf16.numel())
     }
 
     /// Configured KV-cache capacity.
