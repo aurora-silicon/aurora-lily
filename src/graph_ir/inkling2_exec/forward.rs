@@ -2337,12 +2337,7 @@ impl Inkling2GraphExec {
                 (&sc.exp_ids, 0)
             };
             if fused_router_bucket {
-                let gx_down =
-                    if matches!(layer.down_exps.ty, GgmlType::Nvfp4 | GgmlType::Q8_0) {
-                        h.div_ceil(32)
-                    } else {
-                        h.div_ceil(64)
-                    };
+                let gx_down = ik::down_m4_groups(layer.down_exps.ty, h);
                 ik::router_bucket_ex(
                     ctx,
                     cp,

@@ -6906,6 +6906,13 @@ pub fn moe_down_m4(
     )
 }
 
+/// Direct launches and the router's indirect command must cover the same
+/// number of down-projection channels, including the last partial group.
+pub(crate) fn down_m4_groups(ty: GgmlType, h: usize) -> usize {
+    let channels = if matches!(ty, GgmlType::Nvfp4 | GgmlType::Q8_0) { 32 } else { 64 };
+    h.div_ceil(channels)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn moe_down_m4_ex(
     ctx: &MetalContext,
@@ -6921,11 +6928,7 @@ pub fn moe_down_m4_ex(
     h: usize,
 ) -> Result<()> {
     let p = ctx.pipeline(moe_down_m4_name(w.ty)?, SOURCE, MslVersion::V3_1)?;
-    let gx = if matches!(w.ty, GgmlType::Nvfp4 | GgmlType::Q8_0) {
-        h.div_ceil(32)
-    } else {
-        h.div_ceil(64)
-    };
+    let gx = down_m4_groups(w.ty, h);
     let bufs = [
         situ_out.binding(),
         w.t.binding(),

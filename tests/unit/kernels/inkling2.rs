@@ -3146,7 +3146,10 @@ fn router_bucket_indirect_matches_direct_dispatch() {
             n_exp,
             top_k,
             1.0,
-            Some((ff.div_ceil(32), h.div_ceil(32))),
+            Some((
+                GateGrid::new(q_gu_aos.ty, ff, false).groups,
+                down_m4_groups(q_dn_aos.ty, h),
+            )),
         )
         .unwrap();
         p.memory_barrier_indirect().unwrap();
@@ -5729,7 +5732,7 @@ fn check_session_tiles(ctx: &MetalContext, ty: GgmlType) -> Result<()> {
         experts,
         k,
         8.0,
-        Some((grid.groups, h.div_ceil(32))),
+        Some((grid.groups, down_m4_groups(ty, h))),
     )?;
     pass.memory_barrier_indirect()?;
     moe_gate_up_situ_ex(
