@@ -328,6 +328,34 @@ fn gemv_matches_cpu_for_every_type_and_row_count() {
     }
 }
 
+/// Read each signed magnitude in isolation so cancellation cannot hide a
+/// swapped half or an incorrect parity bit in the IQ2_XXS sign expansion.
+#[test]
+fn gemv_iq2_xxs_all_sign_codes_match_cpu() {
+    let ctx = ctx();
+    let ty = GgmlType::Iq2Xxs;
+    let (rows, cols) = (128, ty.block_values());
+    let mut raw = vec![0u8; rows * ty.block_bytes()];
+    for (signs, block) in raw.chunks_exact_mut(ty.block_bytes()).enumerate() {
+        block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+        // The first group has four grid indices followed by four seven-bit
+        // sign codes and a four-bit scale. Probe the first index and code.
+        block[2] = (2 * signs + 1) as u8;
+        block[6] = signs as u8;
+    }
+    let w = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
+    let cpu = mat(ty, &raw, rows, cols);
+    let mut x = vec![0.0; 8 * cols];
+    for i in 0..8 {
+        x[i * cols + i] = 1.0;
+    }
+    let tx = tensor(&ctx, &x);
+    let y = zeros(&ctx, 8 * rows);
+    run(&ctx, |p| gemv(&ctx, p, &w, &tx, &y, 8).unwrap());
+    let expected: Vec<_> = x.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+    assert_eq!(y.to_f32().unwrap(), expected);
+}
+
 #[test]
 fn gemv_bf16_r2_and_q4_0_r4_match_cpu() {
     let ctx = ctx();

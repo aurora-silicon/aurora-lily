@@ -183,7 +183,13 @@ void glm53_decode_iq2_xxs(uint64_t row, uint t, out float w[32]) {
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint g = (indices >> (8u * l)) & 0xffu;
         const uint s7 = (aux >> (7u * l)) & 127u;
-        const uvec4 code = glm53_iq2xxs_grid_h[g] ^ glm53_iq2xxs_signs_h[s7];
+        // A second sign lookup cost 13% on the M1 Air (2026-12-27) at
+        // one row (2048 x 2304). Put signs 0..3 in bits 12..15 and 4..6
+        // in 28..30, then supply sign 7 from parity. Shift each pair into
+        // the two vacant sign bits of the positive half magnitudes.
+        const uint signs = bitfieldInsert(s7 * 0x01001000u, uint(bitCount(s7)), 31, 1);
+        const uvec4 mask = uvec4(0x10001000u, 0x20002000u, 0x40004000u, 0x80008000u);
+        const uvec4 code = glm53_iq2xxs_grid_h[g] + ((uvec4(signs) & mask) << uvec4(3u, 2u, 1u, 0u));
         [[unroll]] for (uint k = 0u; k < 4u; k++) {
             const vec2 pair = unpackHalf2x16(code[k]);
             w[8u * l + k] = GLM53_WEIGHT(scale, pair.x);
