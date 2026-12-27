@@ -57,9 +57,10 @@ use crate::engine::{
     expect_layout_end, rows, scheduling,
 };
 use crate::experts::expert_cache::plan::{self, SlabPlan};
-use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
+use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder};
 use crate::experts::expert_store::GgufExpertStore;
 use crate::gguf::{GgmlType, Gguf, Mapped, TensorInfo};
+use crate::graph_ir::engine::ExecutorMemory;
 use crate::graph_ir::fit::{fit_with_ane_fallback, select_prefill_rows_for_limit};
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
@@ -1121,6 +1122,75 @@ pub(crate) struct Inkling2GraphExec {
     kv_format: KvFormat,
 }
 
+impl ExecutorMemory for Inkling2GraphExec {
+    /// Global-layer K+V bytes per token (in [`Self::kv_format`]) across all
+    /// global visit slots plus DSpark's F16 KV when loaded.
+    fn bytes_per_token(&self) -> usize {
+        let (target, _) = global_kv_bytes_for_cfg(&self.cfg, self.kv_format);
+        let dspark = self.dspark.as_ref().map_or(0, |ds| {
+            ds.cfg.n_layer * 2 * 2 * ds.cfg.n_head_kv * ds.cfg.head_dim
+        });
+        target as usize + dspark
+    }
+
+    /// Effective memory limit, if configured or auto-selected.
+    fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    /// Owned `Rc` handles to every mapped GPU weight buffer, including any
+    /// quantized draft head and DFlash2 buffers (for
+    /// `MemoryPolicy::weight_buffers`).
+    fn weight_buffer_handles(&self) -> Vec<Buffer> {
+        let mut bufs = self.mapped.buffers();
+        if let Some((_, buf)) = &self.draft_output {
+            bufs.push(buf.clone());
+        }
+        if let Some(df) = &self.dflash2 {
+            bufs.extend(df.buffers.iter().cloned());
+        }
+        bufs
+    }
+
+    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
+    /// snapshots.
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
+        let rows = capacity_cap(capacity).max(64);
+        let live = rows as u64 * self.bytes_per_token() as u64
+            + self.live_recurrent_bytes(rows) as u64;
+        live + self.snapshot_bytes(capacity) as u64 * checkpoints as u64
+    }
+
+    /// Resolved attention K/V cache format.
+    fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    /// Display name for the resolved attention K/V cache format (`"q8"` or
+    /// `"f16"`).
+    fn kv_format_name(&self) -> &'static str {
+        match self.kv_format {
+            KvFormat::Q8 => "q8",
+            KvFormat::Bf16 | KvFormat::Q4 | KvFormat::Nvfp4 => "f16",
+        }
+    }
+
+    /// Extra resident bytes outside Vulkan allocations (for
+    /// `MemoryPolicy::extra_resident_bytes`).
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+
+    /// Session reserve required under a fitted memory limit.
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    fn expert_cache(&self) -> Option<&ExpertCache> {
+        self.expert_cache.as_ref()
+    }
+}
+
 impl Inkling2GraphExec {
     /// Attaches a 2-tensor GGUF [`ExpertCache`] and binds every physical
     /// layer's `gate_up_exps` / `down_exps` views and `slot_of` lookup table
@@ -1140,18 +1210,6 @@ impl Inkling2GraphExec {
         };
         self.expert_cache = Some(cache);
         Ok(())
-    }
-
-    /// Live SSD expert cache statistics when streaming routed experts.
-    #[allow(dead_code)]
-    pub(crate) fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
-        self.expert_cache.as_ref().map(|cache| cache.link().stats())
-    }
-
-    /// Total GPU slab slots held by the SSD expert cache when active.
-    #[allow(dead_code)]
-    pub(crate) fn expert_cache_slots(&self) -> Option<usize> {
-        self.expert_cache.as_ref().map(ExpertCache::n_slots)
     }
 
     /// Loaded `inkling2v` vision tower, if present.
@@ -1212,25 +1270,6 @@ impl Inkling2GraphExec {
         #[cfg(not(target_os = "linux"))]
         let text = 0;
         text.saturating_add(vision)
-    }
-
-    /// Extra resident bytes outside Vulkan allocations (for
-    /// `MemoryPolicy::extra_resident_bytes`).
-    #[allow(dead_code)]
-    pub(crate) fn extra_resident_bytes(&self) -> usize {
-        self.ane_non_vulkan_bytes()
-    }
-
-    /// Effective memory limit, if configured or auto-selected.
-    #[allow(dead_code)]
-    pub(crate) fn memory_limit(&self) -> Option<u64> {
-        self.memory_limit
-    }
-
-    /// Session reserve required under a fitted memory limit.
-    #[allow(dead_code)]
-    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
-        self.acquire_reserve
     }
 
     /// Output projection for speculative drafting (quantized copy when
@@ -1347,20 +1386,6 @@ impl Inkling2GraphExec {
         target.max(dspark)
     }
 
-    /// Resolved attention K/V cache format.
-    pub(crate) fn kv_format(&self) -> KvFormat {
-        self.kv_format
-    }
-
-    /// Display name for the resolved attention K/V cache format (`"q8"` or
-    /// `"f16"`).
-    pub(crate) fn kv_format_name(&self) -> &'static str {
-        match self.kv_format {
-            KvFormat::Q8 => "q8",
-            KvFormat::Bf16 | KvFormat::Q4 | KvFormat::Nvfp4 => "f16",
-        }
-    }
-
     /// Allocates a new session state sized for `capacity` tokens.
     pub(crate) fn new_state(
         &self,
@@ -1422,39 +1447,6 @@ impl Inkling2GraphExec {
     #[allow(dead_code)]
     pub(crate) fn weight_buffers(&self) -> Vec<&GpuBuffer> {
         self.mapped.buffers.iter().map(Rc::as_ref).collect()
-    }
-
-    /// Owned `Rc` handles to every mapped GPU weight buffer, including any
-    /// quantized draft head and DFlash2 buffers (for
-    /// `MemoryPolicy::weight_buffers`).
-    pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        let mut bufs = self.mapped.buffers();
-        if let Some((_, buf)) = &self.draft_output {
-            bufs.push(buf.clone());
-        }
-        if let Some(df) = &self.dflash2 {
-            bufs.extend(df.buffers.iter().cloned());
-        }
-        bufs
-    }
-
-    /// Global-layer K+V bytes per token (in [`Self::kv_format`]) across all
-    /// global visit slots plus DSpark's F16 KV when loaded.
-    pub(crate) fn bytes_per_token(&self) -> usize {
-        let (target, _) = global_kv_bytes_for_cfg(&self.cfg, self.kv_format);
-        let dspark = self.dspark.as_ref().map_or(0, |ds| {
-            ds.cfg.n_layer * 2 * 2 * ds.cfg.n_head_kv * ds.cfg.head_dim
-        });
-        target as usize + dspark
-    }
-
-    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
-    /// snapshots.
-    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        let rows = capacity_cap(capacity).max(64);
-        let live = rows as u64 * self.bytes_per_token() as u64
-            + self.live_recurrent_bytes(rows) as u64;
-        (live + self.snapshot_bytes(capacity) as u64 * checkpoints as u64) as usize
     }
 
     /// Peak GPU bytes while a session grows to `capacity` tokens with

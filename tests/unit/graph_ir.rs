@@ -3136,6 +3136,20 @@ fn graph_model_persistence_roundtrip_gdn_hybrid() {
     let gdn_conv_bf16_bytes = qkv_dim * 3 * DType::BF16.size() as u64;
     let gdn_per_copy = gdn_state_bytes + gdn_conv_f32_bytes + gdn_conv_bf16_bytes;
     let kv_bytes_per_tok = 2 * nkv * hd * DType::BF16.size() as u64;
+    // The generic runner charges only growing KV in its floor. GDN copies
+    // and snapshots belong to the session estimate below.
+    assert_eq!(model.bytes_per_token() as u64, kv_bytes_per_tok);
+    assert_eq!(
+        model.cache_budget_floor(),
+        Some((256 * kv_bytes_per_tok as usize).max(1 << 20))
+    );
+    assert_eq!(model.expert_cache_slots(), None);
+    assert!(model.expert_cache_stats().is_none());
+    assert!(!model.uses_single_session_expert_plan());
+    assert_eq!(model.ngram_table_bytes(), None);
+    assert_eq!(model.paged_storage_bytes(), 0);
+    assert!(model.paged_table().is_none());
+    assert_eq!(model.warm_storage(false).expect("no storage"), 0);
 
     let mut state = model.new_state(&ctx, cap).expect("new_state");
     assert_eq!(state.bytes() as u64, cap as u64 * kv_bytes_per_tok + gdn_per_copy);

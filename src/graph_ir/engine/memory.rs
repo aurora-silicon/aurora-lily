@@ -1,38 +1,97 @@
-//! Memory accounting, KV cache format reporting, and weight-buffer residency
-//! policy for [`GraphModel`].
+//! Executors describe their own session layout and any optional storage.
+//! The adapter reports these resources without guessing from a model ID.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
 
 use crate::engine::MemoryPolicy;
+use crate::engine::ngram::{NgramTable, PagedTable};
+use crate::experts::expert_cache::ExpertCache;
 use crate::kernels::attention::KvFormat;
 use crate::metal::Buffer;
 
 use super::{GraphBackend, GraphModel};
 
+/// Session sizing is mandatory even for dense models. A fixed precision
+/// executor must name its actual format for diagnostics, independently
+/// of the common attention kernels' format selector.
+pub(in crate::graph_ir) trait ExecutorMemory {
+    fn bytes_per_token(&self) -> usize;
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64;
+    fn memory_limit(&self) -> Option<u64>;
+    fn weight_buffer_handles(&self) -> Vec<Buffer>;
+    fn kv_format_name(&self) -> &'static str;
+
+    fn kv_format(&self) -> KvFormat {
+        KvFormat::Bf16
+    }
+
+    /// Match the short-session admission probe unless the model needs a
+    /// different minimum (e.g. a fixed ring or multiple recurrent copies).
+    fn cache_budget_floor(&self) -> usize {
+        self.session_bytes(256, 0) as usize
+    }
+
+    fn expert_cache(&self) -> Option<&ExpertCache> {
+        None
+    }
+
+    /// A cache alone does not imply that loading reserved exactly one session.
+    fn uses_single_session_expert_plan(&self) -> bool {
+        false
+    }
+
+    fn ngram_table(&self) -> Option<&NgramTable> {
+        None
+    }
+
+    fn planned_memory(&self) -> Option<u64> {
+        None
+    }
+
+    fn session_reserve(&self) -> Option<u64> {
+        None
+    }
+
+    fn acquire_reserve(&self) -> Option<u64> {
+        None
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        0
+    }
+}
+
+impl GraphModel {
+    fn expert_cache(&self) -> Option<&ExpertCache> {
+        dispatch_backend!(&self.backend, |exec| exec.expert_cache())
+    }
+
+    fn ngram_table(&self) -> Option<&NgramTable> {
+        dispatch_backend!(&self.backend, |exec| exec.ngram_table())
+    }
+
+    fn paged_ngram_table(&self) -> Option<&Arc<PagedTable>> {
+        match self.ngram_table()? {
+            NgramTable::Paged(table) => Some(table),
+            NgramTable::Resident(_) => None,
+        }
+    }
+}
+
 impl MemoryPolicy for GraphModel {
     fn uses_single_session_expert_plan(&self) -> bool {
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.uses_single_session_expert_plan(),
-            _ => false,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.uses_single_session_expert_plan())
     }
 
     fn expert_cache_stats(&self) -> Option<crate::experts::ExpertCacheStats> {
-        match &self.backend {
-            GraphBackend::Gemma4(exec) => exec.expert_cache_stats(),
-            GraphBackend::Qwen4Exp(exec) => exec.expert_cache_stats(),
-            GraphBackend::Inkling2(exec) => exec.expert_cache_stats(),
-            _ => None,
-        }
+        self.expert_cache().map(|cache| cache.link().stats())
     }
 
     fn expert_cache_slots(&self) -> Option<usize> {
-        match &self.backend {
-            GraphBackend::Gemma4(exec) => exec.expert_cache_slots(),
-            GraphBackend::Qwen4Exp(exec) => exec.expert_cache_slots(),
-            GraphBackend::Inkling2(exec) => exec.expert_cache_slots(),
-            _ => None,
-        }
+        self.expert_cache().map(ExpertCache::n_slots)
     }
 
     fn prefill_chunk_tokens(&self) -> Option<usize> {
@@ -40,51 +99,28 @@ impl MemoryPolicy for GraphModel {
     }
 
     fn ngram_table_bytes(&self) -> Option<u64> {
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.ngram_table_bytes(),
-            _ => None,
-        }
+        self.ngram_table().map(NgramTable::storage_bytes)
     }
 
     fn warm_storage(&self, lock: bool) -> Result<u64> {
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.warm_storage(lock),
-            _ => Ok(0),
-        }
+        let Some(table) = self.paged_ngram_table() else { return Ok(0) };
+        Ok(table.preload(lock, &AtomicBool::new(false))?.resident)
     }
 
-    fn paged_table(&self) -> Option<std::sync::Arc<crate::engine::ngram::PagedTable>> {
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.paged_table(),
-            _ => None,
-        }
+    fn paged_table(&self) -> Option<Arc<PagedTable>> {
+        self.paged_ngram_table().cloned()
     }
 
     fn paged_storage_bytes(&self) -> usize {
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.paged_storage_bytes(),
-            _ => 0,
-        }
+        self.paged_ngram_table().map_or(0, |table| table.bytes() as usize)
     }
 
     fn extra_resident_bytes(&self) -> usize {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.ane_non_vulkan_bytes(),
-            GraphBackend::Gemma4(exec) => exec.extra_resident_bytes(),
-            GraphBackend::Glimmer(exec) => exec.extra_resident_bytes(),
-            GraphBackend::Qwen4Exp(exec) => exec.ane_non_vulkan_bytes(),
-            GraphBackend::Inkling2(exec) => exec.extra_resident_bytes(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.extra_resident_bytes(),
-            _ => 0,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.extra_resident_bytes())
     }
 
     fn planned_memory(&self) -> Option<u64> {
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.planned_memory(),
-            _ => None,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.planned_memory())
     }
 
     fn memory_limit(&self) -> Option<u64> {
@@ -92,104 +128,38 @@ impl MemoryPolicy for GraphModel {
     }
 
     fn session_reserve(&self) -> Option<u64> {
-        match &self.backend {
-            GraphBackend::Qwen4Exp(exec) => exec.session_reserve(),
-            _ => None,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.session_reserve())
     }
 
     fn acquire_reserve(&self) -> Option<u64> {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.acquire_reserve(),
-            GraphBackend::Gemma4(exec) => exec.acquire_reserve(),
-            GraphBackend::Glimmer(exec) => exec.acquire_reserve(),
-            GraphBackend::Glm53(exec) => exec.acquire_reserve(),
-            GraphBackend::Ds4(exec) => exec.acquire_reserve(),
-            GraphBackend::Qwen4Exp(exec) => exec.acquire_reserve(),
-            GraphBackend::Inkling2(exec) => exec.acquire_reserve(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(_) => None,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.acquire_reserve())
     }
 
     fn bytes_per_token(&self) -> usize {
-        dispatch_backend!(
-            &self.backend,
-            generic: |graph| graph
-                .kv_shapes
-                .iter()
-                .map(|&(kvh, hd)| 2 * kvh * graph.kv_format.row_bytes(hd))
-                .sum(),
-            other: |exec| exec.bytes_per_token()
-        )
+        dispatch_backend!(&self.backend, |exec| exec.bytes_per_token())
     }
 
     fn kv_format(&self) -> KvFormat {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.kv_format,
-            GraphBackend::Qwen4Exp(exec) => exec.kv_format(),
-            GraphBackend::Inkling2(exec) => exec.kv_format(),
-            _ => KvFormat::Bf16,
-        }
+        dispatch_backend!(&self.backend, |exec| exec.kv_format())
     }
 
     fn kv_format_name(&self) -> &'static str {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.kv_format.name(),
-            GraphBackend::Gemma4(_) => "f16",
-            GraphBackend::Glimmer(exec) => exec.kv_format_name(),
-            GraphBackend::Glm53(_) => "f16",
-            GraphBackend::Ds4(_) => "f16",
-            GraphBackend::Qwen4Exp(exec) => exec.kv_format().name(),
-            GraphBackend::Inkling2(exec) => exec.kv_format_name(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.kv_format_name(),
-        }
+        dispatch_backend!(&self.backend, |exec| exec.kv_format_name())
     }
 
     fn cache_budget_floor(&self) -> Option<usize> {
-        match &self.backend {
-            GraphBackend::Generic(_) => {
-                Some(self.bytes_per_token().saturating_mul(256).max(1 << 20))
-            }
-            GraphBackend::Gemma4(exec) => Some(exec.cache_budget_floor().max(1 << 20)),
-            GraphBackend::Glimmer(exec) => {
-                Some(exec.session_bytes(256, 0).max(1 << 20))
-            }
-            GraphBackend::Glm53(exec) => Some(exec.session_bytes(256, 0).max(1 << 20)),
-            GraphBackend::Ds4(exec) => Some(exec.session_bytes(256, 0).max(1 << 20)),
-            GraphBackend::Qwen4Exp(exec) => {
-                Some(exec.session_bytes(256, 0).max(1 << 20))
-            }
-            GraphBackend::Inkling2(exec) => {
-                Some(exec.session_bytes(256, 0).max(1 << 20))
-            }
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => {
-                Some(exec.cache_budget_floor().max(1 << 20))
-            }
-        }
+        Some(
+            dispatch_backend!(&self.backend, |exec| exec.cache_budget_floor())
+                .max(1 << 20),
+        )
     }
 
     fn weight_buffers(&self) -> Vec<Buffer> {
-        match &self.backend {
-            GraphBackend::Generic(graph) => graph.weight_buffers(),
-            GraphBackend::Gemma4(exec) => exec.weight_buffer_handles(),
-            GraphBackend::Glimmer(exec) => exec.owned_weight_buffers(),
-            GraphBackend::Glm53(exec) => exec.weight_buffer_handles(),
-            GraphBackend::Ds4(exec) => exec.weight_buffer_handles(),
-            GraphBackend::Qwen4Exp(exec) => exec.weight_buffer_handles(),
-            GraphBackend::Inkling2(exec) => exec.weight_buffer_handles(),
-            #[cfg(target_os = "linux")]
-            GraphBackend::Mistral5(exec) => exec.weight_buffer_handles(),
-        }
+        dispatch_backend!(&self.backend, |exec| exec.weight_buffer_handles())
     }
 
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
-        dispatch_backend!(
-            &self.backend,
-            generic: |graph| Some(graph.session_bytes_for(capacity, checkpoints)),
-            other: |exec| Some(exec.session_bytes(capacity, checkpoints) as u64)
-        )
+        Some(dispatch_backend!(&self.backend, |exec| exec
+            .session_bytes(capacity, checkpoints)))
     }
 }

@@ -964,6 +964,17 @@ pub enum NgramTable {
 }
 
 impl NgramTable {
+    /// Backing size for diagnostics. Only paged storage is charged outside
+    /// the resident GPU weights.
+    pub(crate) fn storage_bytes(&self) -> u64 {
+        match self {
+            Self::Paged(table) => table.bytes(),
+            Self::Resident(t) => {
+                (t.codes.byte_len() + t.scales.byte_len() + t.biases.byte_len()) as u64
+            }
+        }
+    }
+
     pub fn is_paged(&self) -> bool {
         matches!(self, Self::Paged(_))
     }

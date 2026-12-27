@@ -32,6 +32,14 @@ through the [adapter](../src/graph_ir/engine.rs).
    calls it with the capped context size. Keep optional buffers with their
    owner, as Qwen4 does for DFlash2. Glimmer uses a fixed batch allocation
    and can ignore the size.
+
+   Implement [`ExecutorMemory`](../src/graph_ir/engine/memory.rs) beside the
+   executor. Report growth per token, session bytes including checkpoints,
+   the configured limit, weight buffers and the actual KV label. Return
+   the live expert cache to opt into slot and statistics reporting. Only
+   opt into single-session admission if loading used that reservation.
+   Override the default 256-token floor for fixed costs such as Gemma's
+   sliding rings or Mistral's two recurrent copies and 4K KV.
 4. Trace one real request through [prefill](../src/graph_ir/engine/prefill.rs),
    [decode](../src/graph_ir/engine/decode.rs) and
    [speculation](../src/graph_ir/engine/speculation.rs). Check where inputs

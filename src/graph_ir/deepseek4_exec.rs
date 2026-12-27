@@ -43,6 +43,7 @@ use crate::engine::{
 };
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::glm53::mlx::{MlxReader, dir_checkpoint_id, quant_spec, read_raw_bytes};
+use crate::graph_ir::engine::ExecutorMemory;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
     GraphOp, ModelGraphSpec, expand_layer_template, strip_weight_suffix,
@@ -1087,6 +1088,60 @@ pub(crate) struct Ds4GraphExec {
     max_seq: usize,
 }
 
+impl ExecutorMemory for Ds4GraphExec {
+    /// Compressed F16 KV and indexer cache bytes added per token.
+    fn bytes_per_token(&self) -> usize {
+        (0..self.cfg.n_layer)
+            .map(|il| match self.cfg.ratio(il) {
+                0 => 0,
+                r => {
+                    self.cfg.head_dim * 2 / r
+                        + if self.cfg.has_indexer(il) {
+                            self.cfg.indexer_dim * 2 / r
+                        } else {
+                            0
+                        }
+                }
+            })
+            .sum()
+    }
+
+    /// Fitted memory limit in bytes, when loaded with `options.memory_limit`.
+    fn memory_limit(&self) -> Option<u64> {
+        self.fit.map(|f| f.limit)
+    }
+
+    /// Owned `Rc` handles to every mapped or uploaded GPU weight buffer (for
+    /// `MemoryPolicy::weight_buffers`).
+    fn weight_buffer_handles(&self) -> Vec<Buffer> {
+        let mut out = match &self.mapped {
+            Some(m) => m.buffers(),
+            None => self.extra_buffers.clone(),
+        };
+        if let Some(ds) = &self.dspark {
+            out.extend(ds.weight_buffers());
+        }
+        out
+    }
+
+    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
+    /// snapshots (including DSpark support rings when loaded).
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
+        let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
+        session_size(&self.cfg, capacity, checkpoints, support).unwrap_or(0)
+    }
+
+    fn kv_format_name(&self) -> &'static str {
+        "f16"
+    }
+
+    /// Reserved session bytes from `SessionFit`, when loaded with
+    /// `options.memory_limit`.
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.fit.map(|f| f.reserve)
+    }
+}
+
 impl Ds4GraphExec {
     /// Opens and zero-copy maps a DeepSeek V4 Flash GGUF using the validated
     /// [`ModelGraphSpec`]'s tensor names and dimensions.
@@ -1796,17 +1851,6 @@ impl Ds4GraphExec {
         self.fit.map_or(self.max_seq, |f| f.context)
     }
 
-    /// Fitted memory limit in bytes, when loaded with `options.memory_limit`.
-    pub(crate) fn memory_limit(&self) -> Option<u64> {
-        self.fit.map(|f| f.limit)
-    }
-
-    /// Reserved session bytes from `SessionFit`, when loaded with
-    /// `options.memory_limit`.
-    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
-        self.fit.map(|f| f.reserve)
-    }
-
     /// Stop / EOS token IDs.
     pub(crate) fn eos_token_ids(&self) -> Vec<u32> {
         self.stop_ids.clone()
@@ -2212,43 +2256,6 @@ impl Ds4GraphExec {
             out.extend(ds.mapped.buffers.iter().map(Rc::as_ref));
         }
         out
-    }
-
-    /// Owned `Rc` handles to every mapped or uploaded GPU weight buffer (for
-    /// `MemoryPolicy::weight_buffers`).
-    pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        let mut out = match &self.mapped {
-            Some(m) => m.buffers(),
-            None => self.extra_buffers.clone(),
-        };
-        if let Some(ds) = &self.dspark {
-            out.extend(ds.weight_buffers());
-        }
-        out
-    }
-
-    /// Compressed F16 KV and indexer cache bytes added per token.
-    pub(crate) fn bytes_per_token(&self) -> usize {
-        (0..self.cfg.n_layer)
-            .map(|il| match self.cfg.ratio(il) {
-                0 => 0,
-                r => {
-                    self.cfg.head_dim * 2 / r
-                        + if self.cfg.has_indexer(il) {
-                            self.cfg.indexer_dim * 2 / r
-                        } else {
-                            0
-                        }
-                }
-            })
-            .sum()
-    }
-
-    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
-    /// snapshots (including DSpark support rings when loaded).
-    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
-        session_size(&self.cfg, capacity, checkpoints, support).unwrap_or(0) as usize
     }
 
     /// Peak GPU bytes while a session grows to `capacity` tokens with

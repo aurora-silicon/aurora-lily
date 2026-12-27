@@ -8,6 +8,7 @@ use crate::engine::{
     RowsInFlight, RowsStepTiming, Scheduling, VerifyBlock, rows,
 };
 use crate::graph_ir::deepseek4_exec::Ds4GraphState;
+use crate::graph_ir::engine::ExecutorMemory;
 use crate::graph_ir::gemma4_exec::Gemma4GraphState;
 use crate::graph_ir::glimmer_exec::GlimmerGraphState;
 #[cfg(target_os = "linux")]

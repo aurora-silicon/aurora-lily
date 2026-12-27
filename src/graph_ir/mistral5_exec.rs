@@ -60,6 +60,7 @@ use crate::engine::{
     rows::{self, Layout},
     scheduling,
 };
+use crate::graph_ir::engine::ExecutorMemory;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::ModelGraphSpec;
 use crate::kernels::fp4_moe::{
@@ -2847,6 +2848,47 @@ pub(crate) struct Mistral5GraphExec {
     format: String,
 }
 
+impl ExecutorMemory for Mistral5GraphExec {
+    /// Sparse F32 K/V/indexer-K bytes per token across the 8 sparse layers
+    /// (plus the MTP draft layer when loaded).
+    fn bytes_per_token(&self) -> usize {
+        TOKEN_BYTES + usize::from(self.w.mtp.is_some()) * LAYER_BYTES
+    }
+
+    /// Explicit process memory limit supplied via [`LoadOptions`], if any.
+    fn memory_limit(&self) -> Option<u64> {
+        self.limit
+    }
+
+    /// Owned `Rc` handles to every resident GPU weight buffer.
+    fn weight_buffer_handles(&self) -> Vec<Buffer> {
+        self.buffers.clone()
+    }
+
+    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
+    /// recurrent snapshots.
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
+        capacity.saturating_mul(self.bytes_per_token()).saturating_add(
+            1usize.saturating_add(checkpoints).saturating_mul(self.state_words() * 4),
+        ) as u64
+    }
+
+    /// Cache budget floor for one session (two recurrent copies plus 4K KV).
+    fn cache_budget_floor(&self) -> usize {
+        2 * self.state_words() * 4 + 4096 * self.bytes_per_token()
+    }
+
+    /// Name of the KV cache precision (`"f32"`).
+    fn kv_format_name(&self) -> &'static str {
+        "f32"
+    }
+
+    /// Kernel-side ANE bytes not accounted inside Vulkan allocations.
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane.as_ref().map_or(0, |a| a.non_vulkan)
+    }
+}
+
 impl Mistral5GraphExec {
     /// Opens and loads a Mistral 5 Nano checkpoint directory using the
     /// validated [`ModelGraphSpec`] and default [`LoadOptions`].
@@ -3077,18 +3119,6 @@ impl Mistral5GraphExec {
         self.prefill_rows
     }
 
-    /// Kernel-side ANE bytes not accounted inside Vulkan allocations.
-    #[allow(dead_code)]
-    pub(crate) fn extra_resident_bytes(&self) -> usize {
-        self.ane.as_ref().map_or(0, |a| a.non_vulkan)
-    }
-
-    /// Explicit process memory limit supplied via [`LoadOptions`], if any.
-    #[allow(dead_code)]
-    pub(crate) fn memory_limit(&self) -> Option<u64> {
-        self.limit
-    }
-
     /// Active ANE prefill window `(min_rows, prefill_rows, driver_key)`.
     #[allow(dead_code)]
     pub(crate) fn ane_window(&self) -> Option<(usize, usize, &str)> {
@@ -3122,11 +3152,6 @@ impl Mistral5GraphExec {
         }
     }
 
-    /// Name of the KV cache precision (`"f32"`).
-    pub(crate) fn kv_format_name(&self) -> &'static str {
-        "f32"
-    }
-
     /// Whether all routed experts are resident in GPU memory.
     #[allow(dead_code)]
     pub(crate) fn is_resident(&self) -> bool {
@@ -3142,30 +3167,6 @@ impl Mistral5GraphExec {
     #[allow(dead_code)]
     pub(crate) fn weight_buffers(&self) -> Vec<&GpuBuffer> {
         self.buffers.iter().map(Rc::as_ref).collect()
-    }
-
-    /// Owned `Rc` handles to every resident GPU weight buffer.
-    pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        self.buffers.clone()
-    }
-
-    /// Sparse F32 K/V/indexer-K bytes per token across the 8 sparse layers
-    /// (plus the MTP draft layer when loaded).
-    pub(crate) fn bytes_per_token(&self) -> usize {
-        TOKEN_BYTES + usize::from(self.w.mtp.is_some()) * LAYER_BYTES
-    }
-
-    /// Cache budget floor for one session (two recurrent copies plus 4K KV).
-    pub(crate) fn cache_budget_floor(&self) -> usize {
-        2 * self.state_words() * 4 + 4096 * self.bytes_per_token()
-    }
-
-    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
-    /// recurrent snapshots.
-    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        capacity.saturating_mul(self.bytes_per_token()).saturating_add(
-            1usize.saturating_add(checkpoints).saturating_mul(self.state_words() * 4),
-        )
     }
 
     /// Peak memory reserve required when rotating sessions up to `max_seq`.
@@ -3188,7 +3189,7 @@ impl Mistral5GraphExec {
         let capacity =
             max_seq.saturating_add(ROWS).saturating_mul(2).max(64).min(cap_limit);
         let widest_kv = 256 * 4 * capacity;
-        self.session_bytes(capacity, checkpoints).saturating_add(widest_kv)
+        (self.session_bytes(capacity, checkpoints) as usize).saturating_add(widest_kv)
     }
 
     /// Maximum rows allowed in a continuous-batching pass.

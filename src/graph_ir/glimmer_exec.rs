@@ -39,6 +39,7 @@ use crate::engine::{
 use crate::experts::expert_cache::plan;
 use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::glimmer::{ARCH, H, STOPS, VOCAB, vision};
+use crate::graph_ir::engine::ExecutorMemory;
 use crate::graph_ir::fit::fit_with_ane_fallback;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
@@ -1087,6 +1088,44 @@ fn parse_layer_spec(
     })
 }
 
+impl ExecutorMemory for GlimmerGraphExec {
+    fn bytes_per_token(&self) -> usize {
+        self.num_global * 4 * self.kv_dim
+    }
+
+    fn memory_limit(&self) -> Option<u64> {
+        self.limit
+    }
+
+    fn weight_buffer_handles(&self) -> Vec<Buffer> {
+        let mut out = self.buffers.clone();
+        out.extend(self.vision.weight_buffers());
+        if let Some(d) = &self.draft {
+            out.extend_from_slice(&d.buffers);
+        }
+        out
+    }
+
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
+        self.session_cost(
+            capacity,
+            checkpoints.saturating_mul(capacity.min(self.window)),
+        )
+    }
+
+    fn kv_format_name(&self) -> &'static str {
+        "f16"
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.reserve
+    }
+}
+
 impl GlimmerGraphExec {
     /// Loads a validated Muse Glimmer [`ModelGraphSpec`] from an open GGUF,
     /// enabling `Q8_0` / `Q4_K` NAX 16x32 tile repacking when `LILY_REPACK_Q8=1`
@@ -1588,10 +1627,6 @@ impl GlimmerGraphExec {
         PREFILL_CHUNK
     }
 
-    pub(crate) fn kv_format_name(&self) -> &'static str {
-        "f16"
-    }
-
     pub(crate) fn is_canonical(&self) -> bool {
         self.canonical
     }
@@ -1614,34 +1649,6 @@ impl GlimmerGraphExec {
         out
     }
 
-    pub(crate) fn owned_weight_buffers(&self) -> Vec<Buffer> {
-        let mut out = self.buffers.clone();
-        out.extend(self.vision.weight_buffers());
-        if let Some(d) = &self.draft {
-            out.extend_from_slice(&d.buffers);
-        }
-        out
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn extra_resident_bytes(&self) -> usize {
-        self.ane_non_vulkan_bytes()
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn memory_limit(&self) -> Option<u64> {
-        self.limit
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
-        self.reserve
-    }
-
-    pub(crate) fn bytes_per_token(&self) -> usize {
-        self.num_global * 4 * self.kv_dim
-    }
-
     fn session_cost(&self, capacity: usize, checkpoint_rows: usize) -> u64 {
         let local = (self.num_local * 4 * self.kv_dim) as u64;
         let draft = if self.draft.is_some() {
@@ -1658,13 +1665,6 @@ impl GlimmerGraphExec {
             .saturating_add(local.saturating_mul(self.ring_slots as u64))
             .saturating_add(draft.saturating_mul(draft_slots))
             .saturating_add((checkpoint_rows as u64).saturating_mul(local + draft))
-    }
-
-    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        self.session_cost(
-            capacity,
-            checkpoints.saturating_mul(capacity.min(self.window)),
-        ) as usize
     }
 
     #[allow(dead_code)]

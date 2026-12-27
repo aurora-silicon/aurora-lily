@@ -57,7 +57,7 @@ use crate::engine::{
 };
 use crate::experts::expert_cache::plan::{self, PrefillPolicy, SlabPlan};
 use crate::experts::expert_cache::{
-    BorrowBudget, ExpertBorrowStats, ExpertCache, ExpertCacheBuilder, ExpertCacheStats,
+    BorrowBudget, ExpertBorrowStats, ExpertCache, ExpertCacheBuilder,
 };
 use crate::experts::expert_store::GgufExpertStore;
 #[cfg(target_os = "linux")]
@@ -67,6 +67,7 @@ use crate::gemma4::draft;
 use crate::gemma4::mlx::parse_hf_dir;
 use crate::gemma4::tokenizer;
 use crate::gguf::{GgmlType, Gguf, Mapped};
+use crate::graph_ir::engine::ExecutorMemory;
 use crate::graph_ir::fit::fit_with_ane_fallback;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
@@ -1123,6 +1124,69 @@ pub(crate) struct Gemma4GraphExec {
     /// projections on Linux non-matrix-unit Apple Silicon GPUs.
     #[cfg(target_os = "linux")]
     ane: Option<Gemma4AnePrefill>,
+}
+
+impl ExecutorMemory for Gemma4GraphExec {
+    /// Global-layer F16 K+V bytes per token (sliding-window rings are fixed size),
+    /// matching [`LayerStatePlan::bytes_per_token`] for [`Self::state_plans`].
+    fn bytes_per_token(&self) -> usize {
+        (0..self.cfg.n_kv_layers())
+            .filter(|&il| !self.cfg.swa[il])
+            .map(|il| 2 * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
+            .sum()
+    }
+
+    /// Active `--memory-limit-gb` cap in bytes, if configured.
+    fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    /// Owned `Rc` handles to every mapped/MLX GPU weight buffer and any loaded
+    /// `mmproj` buffers (for `MemoryPolicy::weight_buffers`).
+    fn weight_buffer_handles(&self) -> Vec<Buffer> {
+        let mut out = match &self.mapped {
+            Some(m) => m.buffers(),
+            None => self.mlx_buffers.clone(),
+        };
+        out.extend(self.vision.weight_buffers());
+        out
+    }
+
+    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
+    /// snapshots.
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
+        session_bytes_with_ring(&self.cfg, capacity, checkpoints, self.swa_ring_slots)
+    }
+
+    /// Sliding-window ring bytes for one session (cache-budget floor),
+    /// matching the `RowMajorRingKv` allocations from [`Self::state_plans`].
+    fn cache_budget_floor(&self) -> usize {
+        let slots = self.swa_ring_slots;
+        (0..self.cfg.n_kv_layers())
+            .filter(|&il| self.cfg.swa[il])
+            .map(|il| 4 * slots * self.cfg.kv_width(il))
+            .sum()
+    }
+
+    fn kv_format_name(&self) -> &'static str {
+        "f16"
+    }
+
+    /// Resident bytes held outside Vulkan's `current_allocated()` (`mmproj` is
+    /// Vulkan-mapped via `Mapped::map`, so it is already counted in
+    /// `ctx.current_allocated()` and [`Self::weight_buffer_handles`]).
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+
+    /// Peak reserve kept free for one session under a fitted memory limit.
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    fn expert_cache(&self) -> Option<&ExpertCache> {
+        self.expert_cache.as_ref()
+    }
 }
 
 impl Gemma4GraphExec {
@@ -2360,16 +2424,6 @@ impl Gemma4GraphExec {
         Ok(())
     }
 
-    /// Live SSD expert cache statistics when streaming routed experts.
-    pub(crate) fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
-        self.expert_cache.as_ref().map(|cache| cache.link().stats())
-    }
-
-    /// Total GPU slab slots held by the SSD expert cache when active.
-    pub(crate) fn expert_cache_slots(&self) -> Option<usize> {
-        self.expert_cache.as_ref().map(ExpertCache::n_slots)
-    }
-
     /// Dynamic KV/vision borrow stats when the SSD expert cache is active.
     #[allow(dead_code)]
     pub(crate) fn expert_borrow_stats(&self) -> Option<ExpertBorrowStats> {
@@ -2453,18 +2507,6 @@ impl Gemma4GraphExec {
         } else {
             self.prefill_rows.max(self.verify_max_rows)
         }
-    }
-
-    /// Active `--memory-limit-gb` cap in bytes, if configured.
-    #[allow(dead_code)]
-    pub(crate) fn memory_limit(&self) -> Option<u64> {
-        self.memory_limit
-    }
-
-    /// Peak reserve kept free for one session under a fitted memory limit.
-    #[allow(dead_code)]
-    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
-        self.acquire_reserve
     }
 
     /// Model configuration parsed from the GGUF.
@@ -2616,14 +2658,6 @@ impl Gemma4GraphExec {
         }
     }
 
-    /// Resident bytes held outside Vulkan's `current_allocated()` (`mmproj` is
-    /// Vulkan-mapped via `Mapped::map`, so it is already counted in
-    /// `ctx.current_allocated()` and [`Self::weight_buffer_handles`]).
-    #[allow(dead_code)]
-    pub(crate) fn extra_resident_bytes(&self) -> usize {
-        self.ane_non_vulkan_bytes()
-    }
-
     /// Allocates a continuous-batching scratch wrapper for `rows::DeviceGraph`.
     pub(crate) fn new_batch_scratch(
         &self,
@@ -2641,43 +2675,6 @@ impl Gemma4GraphExec {
             Some(m) => m.buffers.iter().map(Rc::as_ref).collect(),
             None => self.mlx_buffers.iter().map(Rc::as_ref).collect(),
         }
-    }
-
-    /// Owned `Rc` handles to every mapped/MLX GPU weight buffer and any loaded
-    /// `mmproj` buffers (for `MemoryPolicy::weight_buffers`).
-    pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        let mut out = match &self.mapped {
-            Some(m) => m.buffers(),
-            None => self.mlx_buffers.clone(),
-        };
-        out.extend(self.vision.weight_buffers());
-        out
-    }
-
-    /// Global-layer F16 K+V bytes per token (sliding-window rings are fixed size),
-    /// matching [`LayerStatePlan::bytes_per_token`] for [`Self::state_plans`].
-    pub(crate) fn bytes_per_token(&self) -> usize {
-        (0..self.cfg.n_kv_layers())
-            .filter(|&il| !self.cfg.swa[il])
-            .map(|il| 2 * (self.cfg.k_cache_width(il) + self.cfg.kv_width(il)))
-            .sum()
-    }
-
-    /// Sliding-window ring bytes for one session (cache-budget floor),
-    /// matching the `RowMajorRingKv` allocations from [`Self::state_plans`].
-    pub(crate) fn cache_budget_floor(&self) -> usize {
-        let slots = self.swa_ring_slots;
-        (0..self.cfg.n_kv_layers())
-            .filter(|&il| self.cfg.swa[il])
-            .map(|il| 4 * slots * self.cfg.kv_width(il))
-            .sum()
-    }
-
-    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
-    /// snapshots.
-    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        session_bytes_with_ring(&self.cfg, capacity, checkpoints, self.swa_ring_slots)
-            as usize
     }
 
     /// Peak GPU bytes while a session grows to `capacity` tokens with

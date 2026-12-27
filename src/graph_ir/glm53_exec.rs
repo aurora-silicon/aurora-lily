@@ -61,6 +61,7 @@ use crate::gguf::{GgmlType, Gguf, Mapped};
 use crate::glm53::config::{ARCH as GLM53_ARCH, Config, LayerKind};
 use crate::glm53::mlx::{MlxReader, dir_checkpoint_id};
 use crate::glm53::{schema, tokenizer};
+use crate::graph_ir::engine::ExecutorMemory;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{ModelGraphSpec, strip_weight_suffix};
 use crate::kernels::elementwise::{ARGMAX_GROUPS, copy_words};
@@ -693,6 +694,57 @@ pub(crate) struct Glm53GraphExec {
     context_cap: usize,
 }
 
+impl ExecutorMemory for Glm53GraphExec {
+    /// F16 latent rows plus the trunk's F16 pooled keys per four tokens.
+    fn bytes_per_token(&self) -> usize {
+        let dsa = self.cfg.kinds.iter().filter(|k| **k == LayerKind::Dsa).count();
+        dsa * self.cfg.kv_lora * 2
+            + dsa.saturating_sub(1) * self.cfg.indexer_dim * 2 / 4
+    }
+
+    /// Fitted memory limit in bytes, when loaded with `options.memory_limit`.
+    fn memory_limit(&self) -> Option<u64> {
+        self.fit.map(|f| f.limit)
+    }
+
+    /// Owned `Rc` handles to every mapped or uploaded GPU weight buffer,
+    /// deduplicated draft head, and any loaded DFlash2 weights (for
+    /// `MemoryPolicy::weight_buffers`).
+    fn weight_buffer_handles(&self) -> Vec<Buffer> {
+        let mut bufs = weight_inventory(
+            self.buffer_slice(),
+            self.draft_head.as_ref().map(|w| &w.t),
+        );
+        if let Some(df) = &self.dflash2 {
+            bufs.extend(df.buffers.iter().cloned());
+        }
+        bufs
+    }
+
+    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
+    /// recurrent-state snapshots (including DFlash2's sliding KV ring).
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
+        let Some(draft) =
+            self.dflash2.as_ref().map_or(Ok(0), |df| df.config.ring_bytes()).ok()
+        else {
+            return usize::MAX as u64;
+        };
+        session_size(&self.cfg, capacity, checkpoints, draft)
+            .and_then(|b| usize::try_from(b).ok())
+            .unwrap_or(usize::MAX) as u64
+    }
+
+    fn kv_format_name(&self) -> &'static str {
+        "f16"
+    }
+
+    /// Reserved session bytes from `SessionFit`, when loaded with
+    /// `options.memory_limit`.
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.fit.map(|f| f.reserve)
+    }
+}
+
 impl Glm53GraphExec {
     /// Opens and zero-copy maps a GLM 5.3 Flash GGUF checkpoint using the
     /// validated [`ModelGraphSpec`] and default [`LoadOptions`].
@@ -1303,19 +1355,6 @@ impl Glm53GraphExec {
         self.fit.map_or(self.context_cap, |f| f.context)
     }
 
-    /// Fitted memory limit in bytes, when loaded with `options.memory_limit`.
-    #[allow(dead_code)]
-    pub(crate) fn memory_limit(&self) -> Option<u64> {
-        self.fit.map(|f| f.limit)
-    }
-
-    /// Reserved session bytes from `SessionFit`, when loaded with
-    /// `options.memory_limit`.
-    #[allow(dead_code)]
-    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
-        self.fit.map(|f| f.reserve)
-    }
-
     /// Vocabulary size.
     pub(crate) fn vocab_size(&self) -> usize {
         self.cfg.vocab
@@ -1382,40 +1421,6 @@ impl Glm53GraphExec {
     #[allow(dead_code)]
     pub(crate) fn weight_buffers(&self) -> Vec<&GpuBuffer> {
         self.buffer_slice().iter().map(Rc::as_ref).collect()
-    }
-
-    /// Owned `Rc` handles to every mapped or uploaded GPU weight buffer,
-    /// deduplicated draft head, and any loaded DFlash2 weights (for
-    /// `MemoryPolicy::weight_buffers`).
-    pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        let mut bufs = weight_inventory(
-            self.buffer_slice(),
-            self.draft_head.as_ref().map(|w| &w.t),
-        );
-        if let Some(df) = &self.dflash2 {
-            bufs.extend(df.buffers.iter().cloned());
-        }
-        bufs
-    }
-
-    /// F16 latent rows plus the trunk's F16 pooled keys per four tokens.
-    pub(crate) fn bytes_per_token(&self) -> usize {
-        let dsa = self.cfg.kinds.iter().filter(|k| **k == LayerKind::Dsa).count();
-        dsa * self.cfg.kv_lora * 2
-            + dsa.saturating_sub(1) * self.cfg.indexer_dim * 2 / 4
-    }
-
-    /// Total GPU bytes for one session of `capacity` tokens with `checkpoints`
-    /// recurrent-state snapshots (including DFlash2's sliding KV ring).
-    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        let Some(draft) =
-            self.dflash2.as_ref().map_or(Ok(0), |df| df.config.ring_bytes()).ok()
-        else {
-            return usize::MAX;
-        };
-        session_size(&self.cfg, capacity, checkpoints, draft)
-            .and_then(|b| usize::try_from(b).ok())
-            .unwrap_or(usize::MAX)
     }
 
     /// Peak memory reserve required when rotating sessions up to `max_seq`

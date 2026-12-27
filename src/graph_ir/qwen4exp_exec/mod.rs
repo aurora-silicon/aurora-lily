@@ -36,7 +36,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use half::{bf16, f16};
@@ -63,7 +63,7 @@ use crate::engine::{
     BatchRow, Draw, LoadOptions, PrefixVisitor, Segment, VisionMode, VisionTower,
     checkpoint, expect_layout_end, rows, scheduling,
 };
-use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder, ExpertCacheStats};
+use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder};
 use crate::experts::expert_prefetch::PrefetchSetup;
 use crate::experts::expert_store::{
     ExpertStore, GGUF_REGION_NAMES, GgufExpertStore, LiveUsage, SlotPolicy,
@@ -71,6 +71,7 @@ use crate::experts::expert_store::{
 };
 use crate::gguf::embed::PagedEmbed;
 use crate::gguf::{GgmlType, Gguf, Mapped, TensorInfo};
+use crate::graph_ir::engine::ExecutorMemory;
 use crate::graph_ir::fit::fit_with_ane_fallback;
 use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{
@@ -868,6 +869,80 @@ pub(crate) struct Qwen4ExpGraphExec {
     tree_overhead: f32,
 }
 
+impl ExecutorMemory for Qwen4ExpGraphExec {
+    fn bytes_per_token(&self) -> usize {
+        let cfg = &self.cfg;
+        let attn_layers = cfg
+            .layer_types
+            .iter()
+            .filter(|t| matches!(t, LayerType::FullAttention))
+            .count()
+            + usize::from(self.mtp.is_some());
+        attn_layers
+            * (2 * cfg.num_key_value_heads * self.kv_format.row_bytes(cfg.head_dim)
+                + INDEXER_D * 2
+                + INDEXER_D * 2 / cfg.indexer.compress_ratio)
+    }
+
+    fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    fn weight_buffer_handles(&self) -> Vec<Buffer> {
+        self.weight_buffers.clone()
+    }
+
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
+        let base = compute_session_bytes_for(
+            &self.cfg,
+            self.mtp.is_some(),
+            self.kv_format,
+            self.cached_states,
+            capacity,
+            checkpoints,
+        )
+        .unwrap_or(u64::MAX);
+        let df_ring = self.dflash2_ring_bytes();
+        base.saturating_add(df_ring.saturating_mul(1 + checkpoints as u64))
+    }
+
+    fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    fn kv_format_name(&self) -> &'static str {
+        self.kv_format.name()
+    }
+
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    fn planned_memory(&self) -> Option<u64> {
+        self.planned_memory
+    }
+
+    fn session_reserve(&self) -> Option<u64> {
+        self.session_reserve
+    }
+
+    fn uses_single_session_expert_plan(&self) -> bool {
+        self.expert_cache.is_some()
+    }
+
+    fn expert_cache(&self) -> Option<&ExpertCache> {
+        self.expert_cache.as_ref()
+    }
+
+    fn ngram_table(&self) -> Option<&NgramTable> {
+        self.ple_table()
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
+}
+
 impl Qwen4ExpGraphExec {
     pub(crate) fn ane_non_vulkan_bytes(&self) -> usize {
         #[cfg(target_os = "linux")]
@@ -940,52 +1015,10 @@ impl Qwen4ExpGraphExec {
             .is_some_and(LoopSidecarWeights::uses_adaptive_decode)
     }
 
-    pub(crate) fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
-        self.expert_cache.as_ref().map(|c| c.link().stats())
-    }
-
-    pub(crate) fn expert_cache_slots(&self) -> Option<usize> {
-        self.expert_cache.as_ref().map(ExpertCache::n_slots)
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn uses_single_session_expert_plan(&self) -> bool {
-        self.expert_cache.is_some()
-    }
-
     pub(crate) fn set_cache_position(&self, pos: Option<usize>) {
         if let Some(cache) = &self.expert_cache {
             cache.link().set_position(pos);
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn planned_memory(&self) -> Option<u64> {
-        self.planned_memory
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn session_reserve(&self) -> Option<u64> {
-        self.session_reserve
-    }
-
-    pub(crate) fn warm_storage(&self, lock: bool) -> Result<u64> {
-        match self.ple_table() {
-            Some(NgramTable::Paged(table)) => {
-                Ok(table.preload(lock, &AtomicBool::new(false))?.resident)
-            }
-            _ => Ok(0),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
-        self.acquire_reserve
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn memory_limit(&self) -> Option<u64> {
-        self.memory_limit
     }
 
     pub(crate) fn config(&self) -> &Qwen4ExpConfig {
@@ -1007,10 +1040,6 @@ impl Qwen4ExpGraphExec {
 
     pub(crate) fn eos_token_ids(&self) -> Vec<u32> {
         self.cfg.eos_token_id.as_vec()
-    }
-
-    pub(crate) fn kv_format(&self) -> KvFormat {
-        self.kv_format
     }
 
     #[allow(dead_code)]
@@ -1039,52 +1068,8 @@ impl Qwen4ExpGraphExec {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn ngram_table_bytes(&self) -> Option<u64> {
-        Some(match self.ple_table()? {
-            NgramTable::Paged(table) => table.bytes(),
-            NgramTable::Resident(t) => {
-                (t.codes.byte_len() + t.scales.byte_len() + t.biases.byte_len()) as u64
-            }
-        })
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn paged_table(&self) -> Option<Arc<PagedTable>> {
-        match self.ple_table() {
-            Some(NgramTable::Paged(table)) => Some(table.clone()),
-            _ => None,
-        }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn paged_storage_bytes(&self) -> usize {
-        match self.ple_table() {
-            Some(NgramTable::Paged(table)) => table.bytes() as usize,
-            _ => 0,
-        }
-    }
-
-    #[allow(dead_code)]
     pub(crate) fn weight_buffers(&self) -> Vec<&GpuBuffer> {
         self.weight_buffers.iter().map(Rc::as_ref).collect()
-    }
-
-    pub(crate) fn weight_buffer_handles(&self) -> Vec<Buffer> {
-        self.weight_buffers.clone()
-    }
-
-    pub(crate) fn bytes_per_token(&self) -> usize {
-        let cfg = &self.cfg;
-        let attn_layers = cfg
-            .layer_types
-            .iter()
-            .filter(|t| matches!(t, LayerType::FullAttention))
-            .count()
-            + usize::from(self.mtp.is_some());
-        attn_layers
-            * (2 * cfg.num_key_value_heads * self.kv_format.row_bytes(cfg.head_dim)
-                + INDEXER_D * 2
-                + INDEXER_D * 2 / cfg.indexer.compress_ratio)
     }
 
     fn dflash2_ring_slots(&self, df: &DFlash2Weights) -> usize {
@@ -1104,20 +1089,6 @@ impl Qwen4ExpGraphExec {
             .saturating_mul(df.config.num_key_value_heads as u64)
             .saturating_mul(df.config.head_dim as u64)
             .saturating_mul(2)
-    }
-
-    pub(crate) fn session_bytes(&self, capacity: usize, checkpoints: usize) -> usize {
-        let base = compute_session_bytes_for(
-            &self.cfg,
-            self.mtp.is_some(),
-            self.kv_format,
-            self.cached_states,
-            capacity,
-            checkpoints,
-        )
-        .unwrap_or(u64::MAX);
-        let df_ring = self.dflash2_ring_bytes();
-        base.saturating_add(df_ring.saturating_mul(1 + checkpoints as u64)) as usize
     }
 
     pub(crate) fn session_peak(&self, capacity: usize, checkpoints: usize) -> usize {

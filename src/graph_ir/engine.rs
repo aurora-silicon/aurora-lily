@@ -48,6 +48,7 @@ use crate::graph_ir::runner::LoadedGraph;
 use crate::graph_ir::spec::ModelGraphSpec;
 use crate::metal::{EncodedPass, MetalContext};
 
+pub(super) use self::memory::ExecutorMemory;
 pub(super) use self::session::GenericGraphScratch;
 use self::session::{GenericGraphSnapshot, GenericGraphState};
 

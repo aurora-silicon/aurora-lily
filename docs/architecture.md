@@ -30,6 +30,12 @@ into the same `GraphModel`. The adapter implements the contracts in
 checkpoint and an assisted or memory-limited load advertise their exact
 runtime capabilities.
 
+Each graph executor implements [`ExecutorMemory`](../src/graph_ir/engine/memory.rs)
+for its loaded layout. The adapter applies the common 1 MiB minimum, takes
+expert statistics and capacity from the same cache, and reports or warms the
+same n-gram table. The generic runner keeps its KV-only floor. Exact schedules
+use a 256-token session unless their executor specifies a different minimum.
+
 `GraphModel` (`src/graph_ir/`) is the single, default, unified generation
 engine registered in `generation_backends!` (`src/registry.rs`). It combines
 the generic `LoadedGraph` runner (`src/graph_ir/runner/`) with exact-schedule

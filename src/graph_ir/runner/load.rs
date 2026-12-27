@@ -2989,14 +2989,6 @@ impl LoadedGraph {
         self.mtp.as_ref().map(|m| m.checkpoint_id.as_str())
     }
 
-    pub(crate) fn memory_limit(&self) -> Option<u64> {
-        self.memory_limit
-    }
-
-    pub(crate) fn acquire_reserve(&self) -> Option<u64> {
-        self.acquire_reserve
-    }
-
     pub(crate) fn context_cap(&self) -> usize {
         self.context_cap
     }
@@ -4016,6 +4008,47 @@ fn build_loaded_gdn(
         ssm_a_is_neg_exp,
         tiled_key_heads,
     })
+}
+
+impl crate::graph_ir::engine::ExecutorMemory for LoadedGraph {
+    fn bytes_per_token(&self) -> usize {
+        self.kv_shapes
+            .iter()
+            .map(|&(kvh, hd)| 2 * kvh * self.kv_format.row_bytes(hd))
+            .sum()
+    }
+
+    fn memory_limit(&self) -> Option<u64> {
+        self.memory_limit
+    }
+
+    fn weight_buffer_handles(&self) -> Vec<crate::metal::Buffer> {
+        self.weight_buffers()
+    }
+
+    fn acquire_reserve(&self) -> Option<u64> {
+        self.acquire_reserve
+    }
+
+    fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
+        self.session_bytes_for(capacity, checkpoints)
+    }
+
+    fn cache_budget_floor(&self) -> usize {
+        self.bytes_per_token().saturating_mul(256)
+    }
+
+    fn kv_format(&self) -> KvFormat {
+        self.kv_format
+    }
+
+    fn kv_format_name(&self) -> &'static str {
+        self.kv_format.name()
+    }
+
+    fn extra_resident_bytes(&self) -> usize {
+        self.ane_non_vulkan_bytes()
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

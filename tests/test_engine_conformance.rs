@@ -142,6 +142,25 @@ fn run<M: LanguageModel>(path: &Path, speculative: bool, disk: bool) -> Result<(
         ..Default::default()
     };
     let model = M::load(&ctx, path, &options)?;
+    // All registered generation backends report their loaded configuration,
+    // including optional assistants and any non-growing recurrent storage.
+    let base = model.session_bytes(128, 0).context("missing session cost")?;
+    let saved = model.session_bytes(128, 1).context("missing checkpoint cost")?;
+    ensure!(base > 0 && saved >= base, "invalid session costs {base}, {saved}");
+    ensure!(!model.kv_format_name().is_empty(), "missing KV format");
+    assert_eq!(
+        model.expert_cache_slots().is_some(),
+        model.expert_cache_stats().is_some()
+    );
+    if model.uses_single_session_expert_plan() {
+        ensure!(model.expert_cache_slots().is_some(), "expert plan without a cache");
+    }
+    if let Some(table) = model.paged_table() {
+        assert_eq!(model.ngram_table_bytes(), Some(table.bytes()));
+        assert_eq!(model.paged_storage_bytes() as u64, table.bytes());
+    } else {
+        assert_eq!(model.paged_storage_bytes(), 0);
+    }
     let capabilities = lily::engine::Capabilities::of(&model, 128, 0);
     if speculative {
         ensure!(capabilities.draft_tokens >= DRAFTS, "requires a two-token drafter");
