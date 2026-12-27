@@ -937,13 +937,14 @@ mod store {
     fn trimming_disk_only_sessions_keeps_write_ahead_moving() {
         let mut f = fixture("ahead-progress", 1_000_000, Some(600_000));
         f.store.disk = Some(DiskStore::open(&f.root, "fake", 800, 0).unwrap());
-        // The first two sessions have already spilled. Replacing them
-        // makes room for both copies needed for the next admission.
-        for seed in 1..=5 {
+        // One large spill forces a trim on the first write and leaves
+        // room for the second, even when all disk timestamps tie.
+        serve(&mut f, &prompt(1, 600));
+        for seed in 2..=4 {
             serve(&mut f, &prompt(seed, 300));
         }
-        assert_eq!(f.store.disk().unwrap().len(), 2);
-        for seed in [3, 4] {
+        assert_eq!(f.store.disk().unwrap().len(), 1);
+        for seed in [2, 3] {
             assert!(f.store.write_ahead(&f.ctx));
             let written = f.store.finish_write(false).expect("write in flight");
             f.store.entries.push(written);
@@ -953,7 +954,7 @@ mod store {
             assert!(f.store.disk().unwrap().contains(&id));
         }
         assert!(!f.store.write_ahead(&f.ctx));
-        let (next, _) = serve(&mut f, &prompt(6, 300));
+        let (next, _) = serve(&mut f, &prompt(5, 300));
         assert_eq!((next.evictions.spilled, next.evictions.written_ahead), (0, 1));
     }
 
