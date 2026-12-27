@@ -9623,15 +9623,24 @@ fn g16_q8_0_q6_k_gemv_eight_rows_match_cpu_and_one_row_bitwise() {
             let tx = tensor(&ctx, &x);
             let want = dense_cpu(&wf, k, n, &x, GEMV_MAX_ROWS_WIDE, k);
             let tol = 2e-6 * (k as f32) * 8.0;
+            let layout = GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
+            // Keep the F32 baseline independent of the raw Q6_K threshold.
+            // The standard dispatch below can select BF16 even at m = 1.
+            let mode = if ty == GgmlType::Q6K {
+                GemvMode::WideVerify
+            } else {
+                GemvMode::Standard
+            };
             let mut one_row = Vec::with_capacity(GEMV_MAX_ROWS_WIDE * n);
             for i in 0..GEMV_MAX_ROWS_WIDE {
                 let xi = tx.view(i * k, &[k]).unwrap();
                 let yi = zeros(&ctx, n);
-                run(&ctx, |p| gemv(&ctx, p, &w, &xi, &yi, 1).unwrap());
+                run(&ctx, |p| {
+                    gemv_dispatch(&ctx, p, &[(&w, &yi)], &xi, 1, layout, mode).unwrap()
+                });
                 one_row.extend(yi.to_f32().unwrap());
             }
             assert_close(&one_row, &want, tol, 1e-4);
-            let layout = GemvLayout { x_group: n, x_row_stride: k, y_row_stride: n };
             let mut bf16_want = None;
             for m in [1usize, 4, 5, 6, 7, 8] {
                 let y = zeros(&ctx, m * n);
