@@ -15,15 +15,25 @@ cargo clippy --release --locked --all-targets --all-features -- -D warnings
 
 ## Tests
 
+Check shader compilation on a build host with `glslc`. The `lily-shaders`
+build script compiles the production and test kernels to SPIR-V. It can
+omit optional kernels that require unsupported compiler extensions.
+
 ```sh
-cargo test --profile release-test --locked --lib                      # Rust/Vulkan kernel checks
-cargo test --profile release-test --locked --test test_shader_compile # every kernel builds a pipeline
+cargo check --locked -p lily-shaders
 ```
 
-Those two need a Vulkan device (Mesa Borealis on Aurora Linux) and nothing
-else. The checkpoint-backed tokenizer and Qwen3.8-Flash-Next tests read
-`LILY_MODEL_DIR_FLASH` and are ignored when it is unset; the README lists the
-invocations.
+Run the library tests on a Vulkan device (Mesa Borealis on Aurora Linux).
+These exercise pipeline creation and dispatch for the paths the device
+supports. Run one test at a time to keep GPU work from overlapping.
+
+```sh
+cargo test --profile release-test --locked -p lily --lib -- --test-threads=1
+```
+
+The checkpoint-backed tokenizer and model tests read `LILY_MODEL_DIR_FLASH`
+or the backend-specific checkpoint variables described below. See the
+README for invocations.
 
 Two things to know before trusting a green run:
 
@@ -86,7 +96,8 @@ A change is ready when all of these hold.
 1. `cargo fmt` leaves no diff.
 2. `cargo clippy --release --locked --all-targets --all-features -- -D warnings`
    is clean.
-3. `cargo test --locked` passes, including the shader compilation test.
+3. Shader compilation and `cargo test --locked` pass. Run the Vulkan tests
+   on hardware as described above.
 4. Every new or changed kernel has a CPU reference test, and every
    shape-dependent route has a boundary test.
 5. The numerics are accounted for. Either the change is bit-identical to what
