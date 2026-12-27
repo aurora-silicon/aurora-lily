@@ -147,6 +147,55 @@ fn gemv_sets_match_cpu_for_every_type_width_and_row_count() {
     }
 }
 
+/// Packing proposals must preserve each serial row, including the 32-lane
+/// narrow kernel and partial output workgroups.
+#[test]
+fn dflash2_bf16_batch_matches_serial_bits_and_cpu() {
+    let ctx = ctx();
+    if !use_g16_kernels(&ctx) || ctx.max_workgroup_invocations() < 256 {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(1701);
+    for (k, n) in [(128, 37), (512, 640), (512, 641)] {
+        let ty = GgmlType::Bf16;
+        let raw = random_blocks(&mut rng, ty, n * k);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+        let weights = decode(ty, &raw);
+        let (x, tx) = bf16_input(&ctx, &mut rng, 17 * k);
+        for m in 8..=17 {
+            let y = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+            let serial = Tensor::zeros(&ctx, &[m, n], DType::F32).unwrap();
+            run(&ctx, |p| {
+                let ran = crate::kernels::dflash2::draft_bf16_sets(
+                    &ctx,
+                    p,
+                    &tx,
+                    &[(&w, &y)],
+                    m,
+                )
+                .unwrap();
+                assert_eq!(ran, (9..=16).contains(&m));
+                if ran {
+                    for (start, rows) in [(0, 8), (8, m - 8)] {
+                        let xi = tx.view(start * k, &[rows, k]).unwrap();
+                        let yi = serial.view(start * n, &[rows, n]).unwrap();
+                        gemv_sets(&ctx, p, &xi, &[(&w, &yi)], rows, k, None).unwrap();
+                    }
+                }
+            });
+            if (9..=16).contains(&m) {
+                assert_eq!(y.contents(), serial.contents(), "k={k} n={n} m={m}");
+                let expect: Vec<f32> = x
+                    .chunks_exact(k)
+                    .take(m)
+                    .flat_map(|xi| weights.chunks_exact(k).map(move |wi| dot(wi, xi)))
+                    .collect();
+                assert_close(&y.to_f32().unwrap(), &expect, 1e-4, 1e-4);
+            }
+        }
+    }
+}
+
 /// A view of every row's second half (eh_proj's `fc_hidden` columns): rows
 /// `row_bytes` of the full width apart.
 #[test]

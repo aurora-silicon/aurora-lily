@@ -244,6 +244,25 @@ fn encode_draft_block_body_batch_lanes(
     let batch_plan =
         if batch > 1 { Some(write_batched_attn_descs(cfg, sc, lanes)?) } else { None };
 
+    let project = |a: &Tensor, sets: &[(&LinearWeights, &Tensor)]| -> Result<()> {
+        if block_len <= GEMV_MAX_ROWS_WIDE
+            && total_rows > GEMV_MAX_ROWS_WIDE
+            && total_rows <= GEMV_MAX_ROWS_CMAT
+            && !ctx.matrix_units()
+            && let Some(single) = sets
+                .iter()
+                .map(|&(w, y)| match w.gguf()?.parts.as_slice() {
+                    [part] if part.ty == crate::gguf::GgmlType::Bf16 => Some((part, y)),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+            && kd::draft_bf16_sets(ctx, pass, a, &single, total_rows)?
+        {
+            return Ok(());
+        }
+        dflash2_project_sets(ctx, pass, a, sets, dequant)
+    };
+
     rmsnorm_bf16(
         ctx,
         pass,
@@ -257,13 +276,7 @@ fn encode_draft_block_body_batch_lanes(
 
     for (l, layer) in weights.layers.iter().enumerate() {
         let qkv_in = if let Some(aconv) = &layer.attention_conv {
-            dflash2_project_sets(
-                ctx,
-                pass,
-                &x_norm,
-                &[(&aconv.kernel_projection, &conv_delta)],
-                dequant,
-            )?;
+            project(&x_norm, &[(&aconv.kernel_projection, &conv_delta)])?;
             pass.level_barrier(&[&conv_delta])?;
             kd::grouped_conv_bf16(
                 ctx,
@@ -286,7 +299,7 @@ fn encode_draft_block_body_batch_lanes(
         };
 
         let qkv_sets = [(&layer.q_proj, &q), (&layer.k_proj, &k), (&layer.v_proj, &v)];
-        dflash2_project_sets(ctx, pass, qkv_in, &qkv_sets, dequant)?;
+        project(qkv_in, &qkv_sets)?;
         pass.level_barrier(&[&q, &k, &v])?;
 
         if let Some((max_rows_per_lane, max_chunks)) = batch_plan {
@@ -379,13 +392,7 @@ fn encode_draft_block_body_batch_lanes(
             }
         }
 
-        dflash2_project_sets(
-            ctx,
-            pass,
-            &attn_out,
-            &[(&layer.o_proj, &o_out)],
-            dequant,
-        )?;
+        project(&attn_out, &[(&layer.o_proj, &o_out)])?;
         pass.level_barrier(&[&o_out])?;
 
         if let Some(aconv) = &layer.attention_conv {
@@ -453,13 +460,7 @@ fn encode_draft_block_body_batch_lanes(
         }
 
         let mlp_in = if let Some(mconv) = &layer.mlp_conv {
-            dflash2_project_sets(
-                ctx,
-                pass,
-                &x_norm,
-                &[(&mconv.kernel_projection, &conv_delta)],
-                dequant,
-            )?;
+            project(&x_norm, &[(&mconv.kernel_projection, &conv_delta)])?;
             pass.level_barrier(&[&conv_delta])?;
             kd::grouped_conv_bf16(
                 ctx,
@@ -482,17 +483,11 @@ fn encode_draft_block_body_batch_lanes(
         };
 
         let gu_sets = [(&layer.gate_proj, &mlp_gate), (&layer.up_proj, &mlp_up)];
-        dflash2_project_sets(ctx, pass, mlp_in, &gu_sets, dequant)?;
+        project(mlp_in, &gu_sets)?;
         pass.level_barrier(&[&mlp_gate, &mlp_up])?;
         silu_mul_bf16(ctx, pass, &mlp_gate, &mlp_up, &mlp_act)?;
         pass.level_barrier(&[&mlp_act])?;
-        dflash2_project_sets(
-            ctx,
-            pass,
-            &mlp_act,
-            &[(&layer.down_proj, &mlp_out)],
-            dequant,
-        )?;
+        project(&mlp_act, &[(&layer.down_proj, &mlp_out)])?;
         pass.level_barrier(&[&mlp_out])?;
 
         let next_norm = if l + 1 < weights.layers.len() {
@@ -703,7 +698,24 @@ where
         AffineCompactNarrow { low_rows: usize, spec_from: usize },
     }
 
-    let logits_mode = if all_narrow
+    // Preserve the serial GEMV reduction for top-k when each request fits
+    // the wide kernel but their packed F32 logits cross its row limit.
+    let logits_mode = if !all_narrow
+        && block_len <= GEMV_MAX_ROWS_WIDE + 1
+        && total_pred > GEMV_MAX_ROWS_WIDE
+        && total_pred <= GEMV_MAX_ROWS_CMAT
+        && !ctx.matrix_units()
+        && let Some(g) = target_lm_head.gguf()
+        && let [part] = g.parts.as_slice()
+        && kd::draft_bf16_sets(
+            ctx,
+            &pass,
+            &pred_hs_all,
+            &[(part, &sc.batch_pred_logits)],
+            total_pred,
+        )? {
+        BatchLogitsMode::Full
+    } else if all_narrow
         && !target_lm_head.has_lora()
         && let Some((low_rows, spec_from)) = sc.inner.narrow_range
     {

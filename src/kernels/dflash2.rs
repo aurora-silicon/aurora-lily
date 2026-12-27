@@ -1358,13 +1358,71 @@ pub(crate) fn draft_gemm_sets(
     {
         return Ok(false);
     }
+    dispatch_draft_sets(ctx, pass, x, sets, m, ("dflash2_gemm_q4_k", 32, 128))
+}
+
+/// Match the serial G16 GEMV reduction when packing short requests would
+/// otherwise switch BF16 projections to a prefill GEMM. The two variants
+/// share the serial dot products and read each weight once for all rows.
+pub(crate) fn draft_bf16_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+) -> Result<bool> {
+    use crate::kernels::qwen_gguf as qg;
+
+    let Some(&(w0, _)) = sets.first() else { return Ok(false) };
+    let k = w0.cols;
+    if !(qg::GEMV_MAX_ROWS_WIDE + 1..=qg::GEMV_MAX_ROWS_CMAT).contains(&m)
+        || sets.len() > 4
+        || w0.ty != GgmlType::Bf16
+        || !qg::use_g16_kernels(ctx)
+        || x.dtype() != DType::BF16
+        || !x.binding().1.is_multiple_of(4)
+        || !sets.iter().all(|(w, y)| {
+            w.ty == GgmlType::Bf16
+                && w.cols == k
+                && w.mlx.is_none()
+                && w.lora.is_none()
+                && w.layout == QWeightLayout::RowMajor
+                && w.t.binding().1.is_multiple_of(4)
+                && w.row_bytes.is_multiple_of(4)
+                && matches!(y.dtype(), DType::BF16 | DType::F32)
+        })
+    {
+        return Ok(false);
+    }
+    // Smaller sets and split-K use a different serial reduction.
+    let n = sets.iter().map(|(w, _)| w.rows).sum::<usize>();
+    if n < 32 || !qg::gemv_supports_wide(ctx, w0.ty, k, n, qg::GEMV_MAX_ROWS_WIDE) {
+        return Ok(false);
+    }
+    let kernel = if k >= 512 && n <= 640 {
+        ("dflash2_g16_bf16_narrow", 8, 256)
+    } else {
+        ("dflash2_g16_bf16", 16, 128)
+    };
+    dispatch_draft_sets(ctx, pass, x, sets, m, kernel)
+}
+
+fn dispatch_draft_sets(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+    sets: &[(&QWeight, &Tensor)],
+    m: usize,
+    (name, rows_per_group, threads): (&'static str, usize, usize),
+) -> Result<bool> {
+    let k = sets[0].0.cols;
     ensure!(x.numel() >= m * k, "draft GEMM input of {}", x.numel());
     let mut bf_mask = 0u32;
     let mut groups = 0;
     for (s, (w, y)) in sets.iter().enumerate() {
         ensure!(y.numel() >= m * w.rows, "draft GEMM output of {}", y.numel());
         bf_mask |= u32::from(y.dtype() == DType::BF16) << s;
-        groups += w.rows.div_ceil(32);
+        groups += w.rows.div_ceil(rows_per_group);
     }
     let mut bindings = vec![x.binding()];
     bindings.extend((0..4).map(|s| sets.get(s).map_or(x, |(w, _)| &w.t).binding()));
@@ -1377,12 +1435,12 @@ pub(crate) fn draft_gemm_sets(
         (0..4).map(|s| Param::U32(sets.get(s).map_or(0, |(w, _)| w.rows) as u32)),
     );
     params.extend([Param::U32(m as u32), Param::U32(bf_mask)]);
-    let p = ctx.pipeline("dflash2_gemm_q4_k", SOURCE, MslVersion::V3_1)?;
+    let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &p,
         &bindings,
         &params,
-        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (128, 1, 1) },
+        Grid::Threadgroups { groups: (groups, 1, 1), threadgroup: (threads, 1, 1) },
     )?;
     Ok(true)
 }

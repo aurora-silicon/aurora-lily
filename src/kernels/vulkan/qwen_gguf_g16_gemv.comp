@@ -2449,14 +2449,25 @@ void main() {
 #define QG16_BF16N_M 7u
 #elif defined(KERNEL_qg_g16_gemv_bf16_narrow_m8)
 #define QG16_BF16N_M 8u
+#elif defined(KERNEL_dflash2_g16_bf16_narrow)
+#define QG16_BF16N_M 16u
 #endif
 #ifdef QG16_BF16N_M
 void main() {
     const uint64_t X = arg(0);
     const uint K = arg_u32(9);
+#ifdef KERNEL_dflash2_g16_bf16_narrow
+    // DFlash2 binds contiguous rows and passes the active count in slot 18.
+    const uint x_row_stride = K;
+    const uint y_stride_param = 0u;
+    const uint active_rows = arg_u32(18);
+    const uint bf_mask = arg_u32(19);
+#else
+    const uint active_rows = QG16_BF16N_M;
     const uint x_row_stride = arg_u32(18);
     const uint y_stride_param = arg_u32(19);
     const uint bf_mask = arg_u32(20);
+#endif
     const uint rows_per_tg = 8u;
     uint tg = gl_WorkGroupID.x;
     uint set = 0u;
@@ -2490,6 +2501,7 @@ void main() {
             const uvec4 wv0 = U32x4(w_row + off0).v[0];
             const vec4 wa0 = qg16_bf16_vec4(wv0.xy), wb0 = qg16_bf16_vec4(wv0.zw);
             [[unroll]] for (uint i = 0u; i < QG16_BF16N_M; i++) {
+                if (i >= active_rows) continue;
                 const uvec4 xv0 = U32x4(X + uint64_t(i) * x_stride_b + off0).v[0];
                 acc[i] = qg16_padd(acc[i], qg16_sum4(qg16_pfma4(wb0, qg16_bf16_vec4(xv0.zw), qg16_pmul4(wa0, qg16_bf16_vec4(xv0.xy)))));
             }
@@ -2501,6 +2513,7 @@ void main() {
     }
     if (lane == 0u) {
         [[unroll]] for (uint i = 0u; i < QG16_BF16N_M; i++) {
+            if (i >= active_rows) continue;
             const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
             if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v[i]);
             else F32(Y + 4u * idx).v[0] = out_v[i];
@@ -2529,14 +2542,25 @@ void main() {
 #define QG16_BF16_M 7u
 #elif defined(KERNEL_qg_g16_gemv_bf16_m8)
 #define QG16_BF16_M 8u
+#elif defined(KERNEL_dflash2_g16_bf16)
+#define QG16_BF16_M 16u
 #endif
 #ifdef QG16_BF16_M
 void main() {
     const uint64_t X = arg(0);
     const uint K = arg_u32(9);
+#ifdef KERNEL_dflash2_g16_bf16
+    // DFlash2 binds contiguous rows and passes the active count in slot 18.
+    const uint x_row_stride = K;
+    const uint y_stride_param = 0u;
+    const uint active_rows = arg_u32(18);
+    const uint bf_mask = arg_u32(19);
+#else
+    const uint active_rows = QG16_BF16_M;
     const uint x_row_stride = arg_u32(18);
     const uint y_stride_param = arg_u32(19);
     const uint bf_mask = arg_u32(20);
+#endif
     const uint bf_rows_per_tg = (QG16_BF16_M <= 4u) ? 8u : 16u;
     uint tg = gl_WorkGroupID.x;
     uint set = 0u;
@@ -2643,6 +2667,7 @@ void main() {
             const uvec4 wv0 = U32x4(w_row + off0).v[0];
             const vec4 wa = qg16_bf16_vec4(wv0.xy), wb = qg16_bf16_vec4(wv0.zw);
             [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
+                if (i >= active_rows) continue;
                 const uvec4 xv0 = U32x4(X + uint64_t(i) * x_stride_b + off0).v[0];
                 const vec4 xa = qg16_bf16_vec4(xv0.xy), xb = qg16_bf16_vec4(xv0.zw);
                 acc[i] = qg16_pfma2(wa.xy, xa.xy, acc[i]);
@@ -2654,7 +2679,7 @@ void main() {
     }
     [[unroll]] for (uint i = 0u; i < QG16_BF16_M; i++) {
         const float out_v = qg16_reduce8(qg16_padd(acc[i].x, acc[i].y));
-        if (l == 0u && n < N) {
+        if (l == 0u && n < N && i < active_rows) {
             const uint64_t idx = uint64_t(i) * y_row_stride + uint64_t(n);
             if (out_bf) U16(Y + 2u * idx).v[0] = bf16_bits(out_v);
             else F32(Y + 4u * idx).v[0] = out_v;
