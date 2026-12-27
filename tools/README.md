@@ -239,8 +239,8 @@ Each run writes `--tokens-out` inside a temporary directory and checks exact
 `.u32` byte length (`(prompt_len + 1 + decode_steps) * 4`), trace metadata,
 `model_id`, `decode_mode`, `decode_steps`, `token_digest`, throughput, and
 (when speculating) `results.decode.tokens`, `drafted`, and `accepted`
-(`accepted <= drafted`), matching `first_token_id` against the trace whenever
-present. Full `.u32` bytes (prompt, prefill draw, and decoded tokens),
+(`accepted <= drafted`), recomputing the decode digest from the trace and
+matching the plain run's required `first_token_id` against the prefill draw. Full `.u32` bytes (prompt, prefill draw, and decoded tokens),
 `token_digest`, `model_id`, `decode_mode`, and speculative counts must agree
 across repeats and binaries. Both binaries must support `--tokens-out`.
 Reports include aggregate `counts`, `range_tok_s`, `paired` wins/ties/losses

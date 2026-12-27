@@ -54,7 +54,10 @@ def _prompt_kind(args):
 def _redact(text, args):
     text = STDERR_DIGEST_RE.sub("digest=<redacted>", text)
     prompt = args.prompt_text
-    return text.replace(str(prompt), "<prompt-text>") if prompt is not None and str(prompt) else text
+    if prompt is not None:
+        for path in sorted({str(prompt), str(Path(prompt).resolve())}, key=len, reverse=True):
+            text = text.replace(path, "<prompt-text>")
+    return text
 
 
 def _valid_counts(drafted, accepted):
@@ -149,6 +152,8 @@ def parse_report(data, token_bytes, trace_meta, drafts, args):
         if not _is_pos(section.get("tok_s")):
             raise ValueError(f"invalid {phase} throughput")
         speeds[phase] = float(section["tok_s"])
+    if drafts == 0 and "first_token_id" not in prefill:
+        raise ValueError("missing first_token_id")
     if "first_token_id" in prefill:
         trace_first = struct.unpack_from("<I", token_bytes, args.prompt_len * 4)[0]
         if not _is_int(prefill["first_token_id"]) or prefill["first_token_id"] != trace_first:
@@ -156,6 +161,13 @@ def parse_report(data, token_bytes, trace_meta, drafts, args):
     digest = decode.get("token_digest")
     if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
         raise ValueError("missing or malformed token_digest")
+    # lily-bench folds u32 token IDs, not individual bytes. Its digest
+    # excludes the initial draw, which belongs to the prefill phase.
+    computed = 0xcbf29ce484222325
+    for token, in struct.iter_unpack("<I", memoryview(token_bytes)[(args.prompt_len + 1) * 4:]):
+        computed = ((computed ^ token) * 0x100000001b3) & 0xffffffffffffffff
+    if digest != f"{computed:016x}":
+        raise ValueError("token_digest mismatch with token trace")
     drafted = accepted = None
     if drafts > 0:
         if not _is_int(decode.get("tokens")) or decode["tokens"] != args.decode_steps:

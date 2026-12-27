@@ -19,7 +19,7 @@ def make_trace(prompt_len=4, decode_steps=3, first=77):
     return raw, meta
 
 
-def make_report(*, drafts=0, decode_steps=3, prompt_len=4, digest="0123456789abcdef",
+def make_report(*, drafts=0, decode_steps=3, prompt_len=4, digest="2fd422189d0b00aa",
                 mode=None, first=77, drafted=6, accepted=2, speed=50.0, **wl_extra):
     wl = {"decode_steps": decode_steps,
           "decode_mode": mode or (f"speculative_{drafts}_drafts" if drafts else "production_depth2_parked"),
@@ -65,12 +65,14 @@ class EngineMatrixTests(unittest.TestCase):
         raw, meta = make_trace()
         spec = matrix.parse_report(make_report(drafts=2, first=None), raw, meta, 2, self.args)
         self.assertEqual((spec.drafted, spec.accepted), (6, 2))
-        self.assertNotIn("0123456789abcdef", repr(spec))
+        self.assertNotIn("2fd422189d0b00aa", repr(spec))
         self.assertNotIn("77", repr(spec))
 
         bad = [
             (make_report(), raw[:-4], meta, 0),
             (make_report(), raw, {"tokens": 8, "requests": [[0, 3, 8]]}, 0),
+            (make_report(first=None), raw, meta, 0),
+            (make_report(digest="0123456789abcdef"), raw, meta, 0),
             (make_report(first=78), raw, meta, 0),
             (make_report(drafts=2, mode="speculative_3_drafts"), raw, meta, 2),
             (make_report(mode="batched_rows"), raw, meta, 0),
@@ -81,7 +83,7 @@ class EngineMatrixTests(unittest.TestCase):
             (make_report(prompt_kind="text_file"), raw, meta, 0),
             (make_report(sampling="server_defaults"), raw, meta, 0),
             ({**make_report(drafts=2), "results": {"prefill": {"tok_s": 500.0},
-              "decode": {"tok_s": 50.0, "token_digest": "0123456789abcdef"}}}, raw, meta, 2),
+              "decode": {"tok_s": 50.0, "token_digest": "2fd422189d0b00aa"}}}, raw, meta, 2),
         ]
         for data, trace, tmeta, drafts in bad:
             with self.assertRaises(ValueError):
@@ -95,7 +97,7 @@ class EngineMatrixTests(unittest.TestCase):
             return matrix.Measurement(
                 speeds={"prefill": 500.0, "decode": speed}, model="model",
                 decode_mode="speculative_2_drafts", capabilities={},
-                digest="0123456789abcdef", tokens_bytes=raw, drafted=drafted, accepted=accepted,
+                digest="2fd422189d0b00aa", tokens_bytes=raw, drafted=drafted, accepted=accepted,
             )
         measure.side_effect = [m(50.0, 6, 2), m(55.0, 6, 2), m(51.0, 6, 2), m(52.0, 6, 2)]
         row = {}
@@ -108,7 +110,7 @@ class EngineMatrixTests(unittest.TestCase):
         self.assertEqual(row["paired"]["decode"]["wins"], 1)
         self.assertEqual(row["paired"]["decode"]["losses"], 1)
         self.assertEqual(row["paired"]["decode"]["pairs"], 2)
-        self.assertNotIn("0123456789abcdef", repr(row))
+        self.assertNotIn("2fd422189d0b00aa", repr(row))
         for changed in [m(55.0, 6, 1), m(55.0, 7, 2)]:
             measure.side_effect = [m(50.0, 6, 2), changed]
             with self.assertRaisesRegex(ValueError, "speculative counts changed"):
@@ -118,7 +120,7 @@ class EngineMatrixTests(unittest.TestCase):
     def test_throughput_and_identity_gates_are_independent(self, measure):
         raw, _ = make_trace()
         other_raw, _ = make_trace(first=99)
-        def m(speed, dig="0123456789abcdef", trace=raw, model="model", mode="production_depth2_parked"):
+        def m(speed, dig="2fd422189d0b00aa", trace=raw, model="model", mode="production_depth2_parked"):
             return matrix.Measurement(
                 speeds={"prefill": 500.0, "decode": speed}, model=model, decode_mode=mode,
                 capabilities={}, digest=dig, tokens_bytes=trace,
@@ -148,13 +150,16 @@ class EngineMatrixTests(unittest.TestCase):
                 Path(cmd[cmd.index("--json-out") + 1]).write_text(json.dumps(report))
                 Path(f"{stem}.json").write_text(json.dumps(meta))
                 Path(f"{stem}.u32").write_bytes(raw)
-                return subprocess.CompletedProcess(cmd, 0, "", "digest=0123456789abcdef\n")
+                return subprocess.CompletedProcess(cmd, 0, "", "digest=2fd422189d0b00aa\n")
             with patch.object(matrix.subprocess, "run", side_effect=fake_run):
                 sample = matrix.measure("lily-bench", "ckpt", 0, self.args)
             self.assertEqual(sample.tokens_bytes, raw)
-            redacted = matrix._redact(f"{prompt} digest=0123456789abcdef", self.args)
+            alias = Path(directory) / "alias"
+            alias.symlink_to(prompt)
+            self.args.prompt_text = alias
+            redacted = matrix._redact(f"{prompt} digest=2fd422189d0b00aa", self.args)
             self.assertNotIn("secret-prompt", redacted)
-            self.assertNotIn("0123456789abcdef", redacted)
+            self.assertNotIn("2fd422189d0b00aa", redacted)
 
 
 if __name__ == "__main__":
