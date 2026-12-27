@@ -423,6 +423,55 @@ fn packed_windows_compare_delivered_tokens_and_retry_after_a_loss() {
 }
 
 #[test]
+fn a_join_can_split_a_draft_across_turns_but_a_rejection_ends_it() {
+    use super::verify::{PendingDraft, allowance};
+
+    for from_copy in [false, true] {
+        let mut pending =
+            PendingDraft::new(100, 9, vec![10, 11, 12, 13, 14, 15], from_copy);
+        // A peer joins. Each row gets two drafts and one input.
+        let cap = allowance(6 - 2, 2, 20);
+        let (first, full, source) =
+            PendingDraft::take_matching(&mut pending, 100, 9, cap).unwrap();
+        assert_eq!(first, [10, 11]);
+        assert_eq!(source, from_copy);
+        pending = PendingDraft::remainder_after_accept(
+            &full,
+            first.len(),
+            3,
+            103,
+            12,
+            source,
+        );
+        // More peers consume all the spare rows, then one leaves.
+        assert!(
+            PendingDraft::take_matching(&mut pending, 103, 12, allowance(0, 4, 17))
+                .is_none()
+        );
+        let (second, full, source) =
+            PendingDraft::take_matching(&mut pending, 103, 12, allowance(3, 3, 17))
+                .unwrap();
+        assert_eq!(second, [13]);
+        assert_eq!(full, [13, 14, 15]);
+        assert_eq!(source, from_copy);
+        // The correction happens to equal the proposed bonus. The rejected
+        // prefix still invalidates the rest of this request's proposals.
+        assert!(
+            PendingDraft::remainder_after_accept(
+                &full,
+                second.len(),
+                1,
+                104,
+                14,
+                source
+            )
+            .is_none()
+        );
+        assert!(pending.is_none());
+    }
+}
+
+#[test]
 fn join_preserves_drafts_validates_anchor_and_preserves_on_cap_zero() {
     use super::verify::PendingDraft;
 

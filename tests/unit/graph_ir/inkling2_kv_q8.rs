@@ -144,6 +144,27 @@ fn check_disk_snapshot(kv: KvFormat, head_dim: usize) -> Result<()> {
                 )?))
             })?;
         }
+        // A rejected verify block may have filled every spare row across
+        // the physical wrap. Rolling the cursor back must still expose the
+        // entire previous window, including the scale bytes of Q8 rows.
+        if pos == slots - 1 {
+            let end = pos + ATTN_ROWS;
+            st.ensure_capacity(&ctx, end)?;
+            let inner = st.as_inkling2_mut().expect("inkling2 state");
+            for s in inner.slots.iter().filter(|s| s.swa) {
+                for t in [&s.k, &s.v] {
+                    let stride = t.numel() / slots;
+                    for row in pos..end {
+                        pattern(&t.view(row % slots * stride, &[stride])?, row + 900)?;
+                    }
+                }
+            }
+            inner.pos = end;
+            st.rollback(pos)?;
+            actual.clear();
+            st.snapshot(&ctx)?.write_to(&mut actual)?;
+            assert!(actual == expected, "rollback through the ring wrap");
+        }
         // A restore must neither rely on zero padding nor touch the first
         // unwritten row. It may still contain a previous session's data.
         let (start, untouched) = {
