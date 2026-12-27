@@ -3453,9 +3453,15 @@ impl GlimmerGraphExec {
             "Glimmer tree step exceeds cache capacity"
         );
         let mode = GemvMode::WideVerify;
-        let pack = crate::env_tuning::knobs().glimmer_pack_verify;
+        let knobs = crate::env_tuning::knobs();
         let project = |x: &Tensor, sets: &[(&QWeight, &Tensor)]| -> Result<()> {
-            if pack && glm53::try_packed_q4_k_verify(ctx, p, sets, x, &sc.xb, m)? {
+            if (knobs.glimmer_tile_kv && glm53::try_tiled_q4_k_kv(ctx, p, sets, x, m)?)
+                || (knobs.glimmer_pack_verify
+                    && glm53::try_packed_q4_k_verify(ctx, p, sets, x, &sc.xb, m)?)
+            {
+                // Both paths write only the base projections. Run adapters once
+                // on the original group and F32 input. LoRA orders its updates
+                // after both base writes before the consumer barrier below.
                 crate::lora::apply_lora_qweight_sets(ctx, p, sets, x, m)?;
                 return p.memory_barrier();
             }

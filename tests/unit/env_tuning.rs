@@ -14,6 +14,18 @@ fn knobs_from(pairs: &[(&str, &str)]) -> RuntimeKnobs {
 }
 
 #[test]
+fn glimmer_tile_kv_is_opt_out() {
+    assert!(knobs_from(&[]).glimmer_tile_kv);
+    let disabled = knobs_from(&[("LILY_GLIMMER_TILE_KV", "0")]);
+    assert!(!disabled.glimmer_tile_kv);
+    assert!(disabled.glimmer_pack_verify);
+    assert_eq!(
+        disabled.active_overrides(),
+        vec![("LILY_GLIMMER_TILE_KV", "0".to_owned())]
+    );
+}
+
+#[test]
 fn glimmer_verify_pack_is_opt_out() {
     assert!(knobs_from(&[]).glimmer_pack_verify);
     let disabled = knobs_from(&[("LILY_GLIMMER_PACK_VERIFY", "off")]);

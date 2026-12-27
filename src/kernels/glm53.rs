@@ -2092,6 +2092,56 @@ fn check_cmat_quant_sets(
     Ok(())
 }
 
+/// The ordinary Glimmer Q/K/V/gate group splits into a direct Q/gate
+/// dispatch and two scalar K/V dispatches of just 32 subgroups each at
+/// m = 16. Tile both scalar projections over activation pairs in one grid.
+/// Keep their original F32 inputs and the direct path for Q and gate.
+/// Vulkan device setup guarantees a fixed 32-lane subgroup for each
+/// workgroup here. The 512 independent subgroups reread weights more
+/// often but avoid splitting the dot products or using extra scratch.
+#[cfg(target_os = "linux")]
+pub(crate) fn try_tiled_q4_k_kv(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    sets: &[(&QWeight, &Tensor)],
+    x: &Tensor,
+    m: usize,
+) -> Result<bool> {
+    let &[q, (k, ky), (v, vy), gate] = sets else { return Ok(false) };
+    let cols = q.0.cols;
+    if m != 16
+        || !g16_wide_enabled()
+        || gate.0.cols != cols
+        || gate.0.rows != q.0.rows
+        || ![q.0, gate.0]
+            .iter()
+            .all(|w| cmat_quant_path(ctx, w, x, m) == Some(CmatQuantPath::Q4KLegacy))
+        || ![k, v].iter().all(|w| {
+            w.rows == 256
+                && w.cols == cols
+                && w.ty == GgmlType::Q4K
+                && w.layout == QWeightLayout::RowMajor
+                && w.row_bytes == q.0.row_bytes
+                && w.t.binding().1.is_multiple_of(4)
+                && cmat_quant_fits_u16(w)
+        })
+    {
+        return Ok(false);
+    }
+    let layout = GemvLayout { x_group: q.0.rows, x_row_stride: cols, y_row_stride: 0 };
+    check_cmat_quant_sets(ctx, GgmlType::Q4K, sets, x, m, layout)?;
+    let kv = ctx.pipeline("g16_gemv_q4_k_kv_r2_m2", SOURCE, MslVersion::V3_1)?;
+    let direct = cmat_quant_kernel(GgmlType::Q4K)?;
+    gemv_cmat_quant_group(ctx, pass, direct, &[q, gate], x, m, layout)?;
+    pass.dispatch_at(
+        &kv,
+        &[x.binding(), k.t.binding(), v.t.binding(), ky.binding(), vy.binding()],
+        &[&u32_bytes(cols)],
+        Grid::Threadgroups { groups: (256 / 8, m / 2, 2), threadgroup: (32, 1, 1) },
+    )?;
+    Ok(true)
+}
+
 /// Pack the same BF16 matrix operand once for all output tiles of a wide
 /// Glimmer tree projection. Leave narrow rows, mixed layouts and non-Q4_K
 /// weights on their existing paths, including the exact F32 scalar reduction.

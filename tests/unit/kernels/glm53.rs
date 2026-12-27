@@ -5762,6 +5762,131 @@ fn check_cmat_quant_gemv(ty: GgmlType, min_rows: usize, seed: u64) {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn tiled_q4_k_kv_matches_cpu_and_grouped_bits() {
+    use crate::kernels::projection::ProjectionRows;
+    use crate::lora::{LoraAttachment, LoraPair, LoraScratch, apply_lora_qweight_sets};
+
+    let ctx = ctx();
+    if !ctx.matrix_units()
+        || ctx.max_workgroup_invocations() < 256
+        || !cmat_q4_k_dispatch_enabled()
+        || !g16_wide_enabled()
+    {
+        return;
+    }
+    // Real Glimmer geometry, including all 26 superblocks per dot. Keep
+    // the four random matrices distinct to detect swapped bindings.
+    let cols = crate::glimmer::H;
+    let m = 16;
+    let mut rng = StdRng::seed_from_u64(2026122701);
+    let mut weight = |ty: GgmlType, rows: usize| {
+        let raw = random_blocks(&mut rng, ty, rows * cols);
+        QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap()
+    };
+    let q = weight(GgmlType::Q4K, 4096);
+    let k = weight(GgmlType::Q4K, 256);
+    let v = weight(GgmlType::Q4K, 256);
+    let gate = weight(GgmlType::Q4K, 4096);
+    let narrow = weight(GgmlType::Q4K, 255);
+    let wide = weight(GgmlType::Q4K, 257);
+    let mixed = weight(GgmlType::Q6K, 256);
+    let input = f32s(&mut rng, m * cols, -0.125, 0.125);
+    let x = tensor(&ctx, &input);
+    let weights = [&q, &k, &v, &gate];
+    const TAIL: f32 = 1234.5;
+    let out = || weights.map(|w| tensor(&ctx, &vec![TAIL; m * w.rows + 16]));
+    let a = out();
+    let b = out();
+    let baseline = std::array::from_fn::<_, 4, _>(|i| (weights[i], &a[i]));
+    let tiled = std::array::from_fn::<_, 4, _>(|i| (weights[i], &b[i]));
+    run(&ctx, |p| {
+        let declines = |sets: &[(&QWeight, &Tensor)], rows| {
+            assert!(!try_tiled_q4_k_kv(&ctx, p, sets, &x, rows).unwrap());
+        };
+        for rows in [8, 10, 12, 14, 15, 17] {
+            declines(&tiled, rows);
+        }
+        declines(&tiled[..3], m);
+        let mut no_gate = tiled;
+        no_gate[3].0 = &k;
+        declines(&no_gate, m);
+        for i in [1, 2] {
+            for w in [&narrow, &wide, &mixed] {
+                let mut wrong = tiled;
+                wrong[i].0 = w;
+                declines(&wrong, m);
+            }
+        }
+        // Validate the entire group before recording even the wide dispatch.
+        let short = b[2].view(0, &[m * v.rows - 1]).unwrap();
+        let mut truncated = tiled;
+        truncated[2].1 = &short;
+        assert!(try_tiled_q4_k_kv(&ctx, p, &truncated, &x, m).is_err());
+    });
+    assert!(b.iter().all(|y| y.to_f32().unwrap().iter().all(|&v| v == TAIL)));
+    let policy = ProjectionRows { len: m, gemv_limit: m };
+    let p = ctx.begin_concurrent().unwrap();
+    policy.project(&ctx, &p, &baseline, &x, None, GemvMode::WideVerify).unwrap();
+    assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m).unwrap());
+    p.commit_wait().unwrap();
+    let check_bits = || {
+        for (i, (before, after)) in a.iter().zip(&b).enumerate() {
+            assert_eq!(
+                before
+                    .raw_bytes()
+                    .iter()
+                    .zip(after.raw_bytes())
+                    .position(|(x, y)| x != y),
+                None,
+                "first differing byte in projection {i}"
+            );
+        }
+    };
+    check_bits();
+    for (w, y) in [tiled[1], tiled[2]] {
+        let cpu = mat(w.ty, w.t.raw_bytes(), w.rows, cols);
+        let mut want: Vec<_> =
+            input.chunks_exact(cols).flat_map(|row| cpu.mv(row)).collect();
+        want.resize(m * w.rows + 16, TAIL);
+        assert_close(&y.to_f32().unwrap(), &want, 2e-4, 5e-5);
+    }
+
+    // Add the first F32 input column once on both sides of the split.
+    // The adapter uses the same shared scratch pool as a loaded model.
+    let scratch = LoraScratch::new(&ctx, 1).unwrap();
+    let mut first = vec![0.0; cols];
+    first[0] = 1.0;
+    let adapter = |w: &QWeight| {
+        let a = Tensor::from_f32_as_bf16(&ctx, &first, &[1, cols]).unwrap();
+        let b =
+            Tensor::from_f32_as_bf16(&ctx, &vec![1.0; w.rows], &[w.rows, 1]).unwrap();
+        let pair = LoraPair::new(a, b, 1.0, scratch.clone()).unwrap();
+        let mut adapted = w.clone();
+        adapted.lora = Some(LoraAttachment::single(pair));
+        adapted
+    };
+    let qa = adapter(&q);
+    let ka = adapter(&k);
+    let expected = [b[0].to_f32().unwrap(), b[1].to_f32().unwrap()];
+    let weights = [&qa, &ka, &v, &gate];
+    let baseline = std::array::from_fn::<_, 4, _>(|i| (weights[i], &a[i]));
+    let tiled = std::array::from_fn::<_, 4, _>(|i| (weights[i], &b[i]));
+    let p = ctx.begin_concurrent().unwrap();
+    policy.project(&ctx, &p, &baseline, &x, None, GemvMode::WideVerify).unwrap();
+    assert!(try_tiled_q4_k_kv(&ctx, &p, &tiled, &x, m).unwrap());
+    apply_lora_qweight_sets(&ctx, &p, &tiled, &x, m).unwrap();
+    p.commit_wait().unwrap();
+    check_bits();
+    for ((w, y), base) in tiled[..2].iter().zip(expected) {
+        for (idx, &actual) in y.to_f32().unwrap()[..m * w.rows].iter().enumerate() {
+            let want = base[idx] + input[idx / w.rows * cols];
+            assert_eq!(actual.to_bits(), want.to_bits());
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn packed_q4_k_verify_matches_cpu_and_direct_load_bits() {
     let ctx = ctx();
     if !ctx.matrix_units()

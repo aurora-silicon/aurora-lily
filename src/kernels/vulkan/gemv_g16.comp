@@ -1301,7 +1301,7 @@ void main() {
 #if defined(KERNEL_g16_gemv_q4_k_r4_m1)
 #define Q4KR4_M 1u
 #define Q4KR4_C 1u
-#elif defined(KERNEL_g16_gemv_q4_k_r4_m2)
+#elif defined(KERNEL_g16_gemv_q4_k_r4_m2) || defined(KERNEL_g16_gemv_q4_k_kv_r2_m2)
 #define Q4KR4_M 2u
 #define Q4KR4_C 2u
 #elif defined(KERNEL_g16_gemv_q4_k_r4_m3)
@@ -1326,6 +1326,23 @@ void main() {
 
 #ifdef Q4KR4_M
 void main() {
+#ifdef KERNEL_g16_gemv_q4_k_kv_r2_m2
+    // Glimmer's two 256-row matrices have independent outputs but share X.
+    // Each subgroup computes eight outputs for a pair of tree nodes. Keep
+    // the same eight lanes and the same per-superblock FMAs for each dot.
+    const uint R = 2u;
+    const uint rows_per_tg = 4u * R;
+    const uint tg = gl_WorkGroupID.x;
+    const uint pair = gl_WorkGroupID.y;
+    const uint set = gl_WorkGroupID.z;
+    const uint N = 256u;
+    const uint K = arg_u32(5);
+    const uint row_bytes = (K >> 8u) * 144u;
+    const uint x_group = N;
+    const uint x_row_stride = K;
+    const uint64_t X = arg(0) + uint64_t(pair) * K * 8u;
+#else
+    const uint R = 4u;
     const uint64_t X = arg(0);
     const uint K = arg_u32(9);
     const uint row_bytes = arg_u32(11);
@@ -1344,6 +1361,7 @@ void main() {
             N = arg_u32(13u + s);
         }
     }
+#endif
     const uint64_t W = arg(1u + set);
     const uint lane = gl_SubgroupInvocationID;
     const uint grp = lane >> 3u;
@@ -1354,23 +1372,23 @@ void main() {
     const uint nb = K >> 8u;
     const uint n0 = tg * rows_per_tg;
     if (n0 >= N) return;
-    const uint n_base = n0 + grp * 4u;
+    const uint n_base = n0 + grp * R;
     const uint x_stride_v4 = x_row_stride >> 2u;
-    uint64_t w_rows[4];
-    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+    uint64_t w_rows[R];
+    [[unroll]] for (uint r = 0u; r < R; r++) {
         w_rows[r] = W + uint64_t(min(n_base + r, N - 1u)) * uint64_t(row_bytes);
     }
     const uint64_t x_base = X
         + 4u * (uint64_t(min(n_base, N - 1u) / x_group) * uint64_t(K) + uint64_t(64u * pg + 16u * h));
 
-    float acc[4][Q4KR4_M];
-    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+    float acc[R][Q4KR4_M];
+    [[unroll]] for (uint r = 0u; r < R; r++) {
         [[unroll]] for (uint i = 0u; i < Q4KR4_M; i++) acc[r][i] = 0.0;
     }
 #define Q4KR4_CHUNK(I0, CNT) \
         { \
-            vec4 blk[4][CNT]; \
-            [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+            vec4 blk[R][CNT]; \
+            [[unroll]] for (uint r = 0u; r < R; r++) { \
                 [[unroll]] for (uint k = 0u; k < (CNT); k++) blk[r][k] = vec4(0.0); \
             } \
             [[unroll]] for (uint c = 0u; c < 4u; c++) { \
@@ -1378,7 +1396,7 @@ void main() {
                 [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
                     xa[k] = F32x4(xb_ptr).v[((I0) + k) * x_stride_v4 + c]; \
                 } \
-                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                [[unroll]] for (uint r = 0u; r < R; r++) { \
                     const uint w = qs[r][c]; const uint w8 = w >> 8u; \
                     const f16vec2 l02 = uint16BitsToFloat16(unpack16(0x64006400u | (w & 0x000f000fu))) - f16vec2(1024.0); \
                     const f16vec2 l13 = uint16BitsToFloat16(unpack16(0x64006400u | (w8 & 0x000f000fu))) - f16vec2(1024.0); \
@@ -1391,7 +1409,7 @@ void main() {
                 [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
                     xb[k] = F32x4(xb_ptr).v[((I0) + k) * x_stride_v4 + 8u + c]; \
                 } \
-                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                [[unroll]] for (uint r = 0u; r < R; r++) { \
                     const uint w = qs[r][c]; const uint w8 = w >> 8u; \
                     const f16vec2 h02 = uint16BitsToFloat16(unpack16(0x54005400u | (w & 0x00f000f0u))) - f16vec2(64.0); \
                     const f16vec2 h13 = uint16BitsToFloat16(unpack16(0x54005400u | (w8 & 0x00f000f0u))) - f16vec2(64.0); \
@@ -1402,16 +1420,16 @@ void main() {
                 } \
             } \
             [[unroll]] for (uint k = 0u; k < (CNT); k++) { \
-                [[unroll]] for (uint r = 0u; r < 4u; r++) { \
+                [[unroll]] for (uint r = 0u; r < R; r++) { \
                     acc[r][(I0) + k] = g16_padd(acc[r][(I0) + k], g16_sum4(blk[r][k])); \
                 } \
             } \
         }
     for (uint b = 0u; b < nb; b++) {
         const uint blk = 9u * b;
-        uvec4 qs[4];
-        float d_sc0[4], dm_mn0[4], d_sc1[4], dm_mn1[4];
-        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        uvec4 qs[R];
+        float d_sc0[R], dm_mn0[R], d_sc1[R], dm_mn1[R];
+        [[unroll]] for (uint r = 0u; r < R; r++) {
             const uvec4 hd = U32x4(w_rows[r]).v[blk];
             qs[r] = U32x4(w_rows[r]).v[blk + 1u + 2u * pg + h];
             const uint a = hd.y >> ssh, bb = hd.z >> ssh, cc = hd.w >> ssh;
@@ -1424,7 +1442,7 @@ void main() {
             dm_mn1[r] = g16_pmul(dm, float(mins >> 8u));
         }
         const uint64_t xb_ptr = x_base + uint64_t(b) * 1024u;
-#if defined(KERNEL_g16_gemv_q4_k_r4_m1) || defined(KERNEL_g16_gemv_q4_k_r4_m2)
+#if defined(KERNEL_g16_gemv_q4_k_r4_m1) || defined(KERNEL_g16_gemv_q4_k_r4_m2) || defined(KERNEL_g16_gemv_q4_k_kv_r2_m2)
         Q4KR4_CHUNK(0u, Q4KR4_M)
 #elif defined(KERNEL_g16_gemv_q4_k_r4_m3)
         Q4KR4_CHUNK(0u, 2u)
@@ -1453,14 +1471,19 @@ void main() {
 #endif
     }
 #undef Q4KR4_CHUNK
+#ifdef KERNEL_g16_gemv_q4_k_kv_r2_m2
+    const uint64_t Y = arg(3u + set) + uint64_t(pair) * N * 8u;
+    const uint64_t y_row_stride = uint64_t(N);
+#else
     const uint64_t Y = arg(5u + set);
     const uint64_t y_row_stride = uint64_t(y_stride_param != 0u ? y_stride_param : N);
-    float out_v[4][Q4KR4_M];
-    [[unroll]] for (uint r = 0u; r < 4u; r++) {
+#endif
+    float out_v[R][Q4KR4_M];
+    [[unroll]] for (uint r = 0u; r < R; r++) {
         [[unroll]] for (uint i = 0u; i < Q4KR4_M; i++) out_v[r][i] = g16_reduce8(acc[r][i]);
     }
     if (l == 0u) {
-        [[unroll]] for (uint r = 0u; r < 4u; r++) {
+        [[unroll]] for (uint r = 0u; r < R; r++) {
             if (n_base + r < N) {
                 [[unroll]] for (uint i = 0u; i < Q4KR4_M; i++) {
                     F32(Y + 4u * (uint64_t(i) * y_row_stride + uint64_t(n_base + r))).v[0] = out_v[r][i];
