@@ -43,18 +43,30 @@
 #include "qwen_gguf_g16_moe_helpers.glsl"
 
 
+// Both IQ2 grids below store weights k and k + 4 in word k. Spread the
+// seven sign bits into positions 12..15 and 28..30, then make parity even.
+// Shift-add puts each pair into its FP16 sign bits. The magnitudes are
+// positive, so addition is identical to XOR here.
+void qg_iq2_unpack(uvec4 mag, uint si, out vec4 wa, out vec4 wb) {
+    const uint s = bitfieldInsert(si * 0x1001000u, uint(bitCount(si)), 31, 1);
+    const uvec4 mask = uvec4(0x10001000u, 0x20002000u, 0x40004000u, 0x80008000u);
+    const uvec4 w = mag + ((uvec4(s) & mask) << uvec4(3u, 2u, 1u, 0u));
+    const vec2 w04 = unpackHalf2x16(w.x), w15 = unpackHalf2x16(w.y);
+    const vec2 w26 = unpackHalf2x16(w.z), w37 = unpackHalf2x16(w.w);
+    wa = vec4(w04.x, w15.x, w26.x, w37.x);
+    wb = vec4(w04.y, w15.y, w26.y, w37.y);
+}
+
 // ===========================================================================
 // 2. Fast IQ MoE Decode Kernels (shared-memory LUTs, F32 sub-block dots,
 //    2 rows/lane for gate_up = 64 rows/WG, 2 rows/subgroup for down = 16/WG)
 // ===========================================================================
 #if defined(KERNEL_qg_g16_moe_gate_up_iq2_xxs) || defined(KERNEL_qg_g16_moe_down_iq2_xxs) || \
     defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_xxs) || defined(KERNEL_qg_g16_moe_down_grouped_iq2_xxs)
-shared u16vec4 qg_sh_iq2xxs_grid[512];
+shared uvec4 qg_sh_iq2xxs_grid[256];
 void qg_init_iq_lut() {
     const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
-    const uvec4 g = glm53_iq2xxs_grid_h[li];
-    qg_sh_iq2xxs_grid[2u * li] = u16vec4(unpack16(g.x), unpack16(g.y));
-    qg_sh_iq2xxs_grid[2u * li + 1u] = u16vec4(unpack16(g.z), unpack16(g.w));
+    qg_sh_iq2xxs_grid[li] = glm53_iq2xxs_grid_h[li];
     barrier();
 }
 float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
@@ -66,17 +78,10 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
     float s = 0.0;
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint si = (aux >> (7u * l)) & 0x7fu;
-        const uint qb = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
         const uint gi = (q01 >> (8u * l)) & 0xffu;
-        const vec4 f0 = vec4(uint16BitsToFloat16(qg_sh_iq2xxs_grid[2u * gi] ^ u16vec4(
-            unpack16((qb << 15u) & 0x80008000u),
-            unpack16((qb << 14u) & 0x80008000u)
-        )));
-        const vec4 f1 = vec4(uint16BitsToFloat16(qg_sh_iq2xxs_grid[2u * gi + 1u] ^ u16vec4(
-            unpack16((qb << 13u) & 0x80008000u),
-            unpack16((qb << 12u) & 0x80008000u)
-        )));
-        s += dot(vec4(f0.x, f0.z, f1.x, f1.z), xa[l]) + dot(vec4(f0.y, f0.w, f1.y, f1.w), xb[l]);
+        vec4 wa, wb;
+        qg_iq2_unpack(qg_sh_iq2xxs_grid[gi], si, wa, wb);
+        s += dot(wa, xa[l]) + dot(wb, xb[l]);
     }
     return scale * s;
 }
@@ -94,18 +99,9 @@ void qg_iq_dot_sub_multi(
     const uint64_t sb_off = uint64_t(sb) * 512u;
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint si = (aux >> (7u * l)) & 0x7fu;
-        const uint qb = si + (si << 12u) + ((bitCount(si) & 1u) << 19u);
         const uint gi = (q01 >> (8u * l)) & 0xffu;
-        const vec4 f0 = vec4(uint16BitsToFloat16(qg_sh_iq2xxs_grid[2u * gi] ^ u16vec4(
-            unpack16((qb << 15u) & 0x80008000u),
-            unpack16((qb << 14u) & 0x80008000u)
-        )));
-        const vec4 f1 = vec4(uint16BitsToFloat16(qg_sh_iq2xxs_grid[2u * gi + 1u] ^ u16vec4(
-            unpack16((qb << 13u) & 0x80008000u),
-            unpack16((qb << 12u) & 0x80008000u)
-        )));
-        const vec4 wa = vec4(f0.x, f0.z, f1.x, f1.z);
-        const vec4 wb = vec4(f0.y, f0.w, f1.y, f1.w);
+        vec4 wa, wb;
+        qg_iq2_unpack(qg_sh_iq2xxs_grid[gi], si, wa, wb);
         const uint64_t off = sb_off + 16u * l;
         const uvec4 v0 = U32x4(xb0 + off).v[0];
         s.x += dot(wa, qg16_bf16_vec4(v0.xy)) + dot(wb, qg16_bf16_vec4(v0.zw));
@@ -124,17 +120,21 @@ void qg_iq_dot_sub_multi(
 }
 #elif defined(KERNEL_qg_g16_moe_gate_up_iq2_xs) || defined(KERNEL_qg_g16_moe_down_iq2_xs) || \
       defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_xs) || defined(KERNEL_qg_g16_moe_down_grouped_iq2_xs)
-shared uint qg_sh_iq2xs_p[256];
-shared u16vec4 qg_sh_iq2_4lut[256];
-u16vec4 qg_iq2_4lut_h(uint li) {
-    // 0.125 * {8, 25, 43} = {1.0, 3.125, 5.375} = exact FP16 {0x3c00, 0x4240, 0x4560}.
-    const uint16_t mag[4] = uint16_t[4](uint16_t(0x3c00u), uint16_t(0x4240u), uint16_t(0x4560u), uint16_t(0x0000u));
-    return u16vec4(mag[li & 3u], mag[(li >> 2u) & 3u], mag[(li >> 4u) & 3u], mag[li >> 6u]);
+// Expand the 512 patterns once per workgroup. The hot loop can then
+// fetch all eight magnitudes with one shared read. Each half-word's two
+// code bits select 0x3c00, 0x4240 or 0x4560, exactly {8, 25, 43} / 8.
+shared uvec4 qg_sh_iq2xs_grid[512];
+uvec4 qg_iq2xs_mag(uint pattern) {
+    const uint pairs = (pattern & 0xffu) | ((pattern & 0xff00u) << 8u);
+    const uvec4 code = uvec4(pairs) >> uvec4(0u, 2u, 4u, 6u);
+    return uvec4(0x3c003c00u) + (code & 0x00010001u) * 0x640u
+                             + (code & 0x00020002u) * 0x4b0u;
 }
 void qg_init_iq_lut() {
     const uint li = gl_SubgroupID * 32u + gl_SubgroupInvocationID;
-    qg_sh_iq2xs_p[li] = glm53_iq2xs_grid_p[li];
-    qg_sh_iq2_4lut[li] = qg_iq2_4lut_h(li);
+    const uint pp = glm53_iq2xs_grid_p[li];
+    qg_sh_iq2xs_grid[2u * li] = qg_iq2xs_mag(pp);
+    qg_sh_iq2xs_grid[2u * li + 1u] = qg_iq2xs_mag(pp >> 16u);
     barrier();
 }
 float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
@@ -148,19 +148,9 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint q = uint(qv[l]);
         const uint g = q & 511u;
-        const uint s7 = q >> 9u;
-        const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
-        const uint p = (qg_sh_iq2xs_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
-        const u16vec4 slo = u16vec4(
-            uint16_t((signs & 1u) << 15u), uint16_t(((signs >> 1u) & 1u) << 15u),
-            uint16_t(((signs >> 2u) & 1u) << 15u), uint16_t(((signs >> 3u) & 1u) << 15u)
-        );
-        const u16vec4 shi = u16vec4(
-            uint16_t(((signs >> 4u) & 1u) << 15u), uint16_t(((signs >> 5u) & 1u) << 15u),
-            uint16_t(((signs >> 6u) & 1u) << 15u), uint16_t(((signs >> 7u) & 1u) << 15u)
-        );
-        const float e = dot(vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p & 0xffu] ^ slo)), xa[l])
-                      + dot(vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p >> 8u] ^ shi)), xb[l]);
+        vec4 wa, wb;
+        qg_iq2_unpack(qg_sh_iq2xs_grid[g], q >> 9u, wa, wb);
+        const float e = dot(wa, xa[l]) + dot(wb, xb[l]);
         if (l < 2u) s0 += e; else s1 += e;
     }
     return fma(db0, s0, db1 * s1);
@@ -181,19 +171,8 @@ void qg_iq_dot_sub_multi(
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint q = uint(qv[l]);
         const uint g = q & 511u;
-        const uint s7 = q >> 9u;
-        const uint signs = s7 | ((bitCount(s7) & 1u) << 7u);
-        const uint p = (qg_sh_iq2xs_p[g >> 1u] >> (16u * (g & 1u))) & 0xffffu;
-        const u16vec4 slo = u16vec4(
-            uint16_t((signs & 1u) << 15u), uint16_t(((signs >> 1u) & 1u) << 15u),
-            uint16_t(((signs >> 2u) & 1u) << 15u), uint16_t(((signs >> 3u) & 1u) << 15u)
-        );
-        const u16vec4 shi = u16vec4(
-            uint16_t(((signs >> 4u) & 1u) << 15u), uint16_t(((signs >> 5u) & 1u) << 15u),
-            uint16_t(((signs >> 6u) & 1u) << 15u), uint16_t(((signs >> 7u) & 1u) << 15u)
-        );
-        const vec4 wa = vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p & 0xffu] ^ slo));
-        const vec4 wb = vec4(uint16BitsToFloat16(qg_sh_iq2_4lut[p >> 8u] ^ shi));
+        vec4 wa, wb;
+        qg_iq2_unpack(qg_sh_iq2xs_grid[g], q >> 9u, wa, wb);
         const uint64_t off = sb_off + 16u * l;
         vec4 e = vec4(0.0);
         const uvec4 v0 = U32x4(xb0 + off).v[0];

@@ -3412,6 +3412,61 @@ fn g16_gemv_and_moe_decode_are_row_count_invariant() {
     }
 }
 
+/// Cover every (grid, seven-bit sign) pair, including both halves of
+/// the packed IQ2_XS table. Unit scales and integer activations keep
+/// all products and partial sums exact in f32, so even the final BF16
+/// rounding can be checked against the GGUF CPU decoder.
+#[test]
+fn g16_iq2_patterns_match_cpu_exactly() {
+    let ctx = ctx();
+    if !use_g16_moe(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(71388);
+    let ff = 256;
+    let x: Vec<f32> = (0..ff).map(|_| rng.gen_range(-8..=8) as f32).collect();
+    let act = Tensor::from_f32_as_bf16(&ctx, &x, &[ff]).unwrap();
+    let sel = Tensor::zeros(&ctx, &[1], DType::U32).unwrap();
+    let score = Tensor::from_f32(&ctx, &[1.0], &[1]).unwrap();
+    for (ty, grids) in [(GgmlType::Iq2Xxs, 256usize), (GgmlType::Iq2Xs, 512)] {
+        let h = grids * 128 / 32;
+        let mut raw = vec![0u8; h * ty.block_bytes()];
+        for (r, block) in raw.chunks_exact_mut(ty.block_bytes()).enumerate() {
+            put_f16(block, 0, 1.0);
+            for ib in 0..8 {
+                let mut signs = 0u32;
+                for l in 0..4 {
+                    // An odd stride permutes this power-of-two range.
+                    let i = ((r * 32 + ib * 4 + l) * 32009) % (grids * 128);
+                    let at = 2 + ib * 8;
+                    if ty == GgmlType::Iq2Xxs {
+                        block[at + l] = i as u8;
+                        signs |= ((i >> 8) as u32) << (7 * l);
+                    } else {
+                        let p = at + 2 * l;
+                        block[p..p + 2].copy_from_slice(&(i as u16).to_le_bytes());
+                    }
+                }
+                if ty == GgmlType::Iq2Xxs {
+                    let at = 6 + ib * 8;
+                    block[at..at + 4].copy_from_slice(&signs.to_le_bytes());
+                }
+            }
+        }
+        let w = QWeight::from_bytes(&ctx, &raw, ty, ff, h).unwrap();
+        let out = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+        run(&ctx, |p| {
+            moe_down(&ctx, p, &w, ff, h, &act, &sel, &score, None, &out, 1, 1).unwrap();
+        });
+        let cpu = decode(ty, &raw);
+        let got = out.to_f32().unwrap();
+        for (r, row) in cpu.chunks_exact(ff).enumerate() {
+            let want = round_bf16(dot(row, &x));
+            assert_eq!(got[r].to_bits(), want.to_bits(), "{ty:?} row {r}");
+        }
+    }
+}
+
 /// Fused BF16 hyper-connection read (`hc_read_gguf` with BF16 down/inject/up)
 /// matches the f32 CPU reference and is bit-exact across `m = 1..=4`.
 #[test]
