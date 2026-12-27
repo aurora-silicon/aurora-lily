@@ -65,7 +65,7 @@ use crate::graph_ir::scratch::UnifiedScratch;
 use crate::graph_ir::spec::{ModelGraphSpec, strip_weight_suffix};
 use crate::kernels::elementwise::{ARGMAX_GROUPS, copy_words};
 use crate::kernels::glm53::{
-    self as k, GemvLayout, GemvMode, KdaInputs, KdaParams, PoolParams, QWeight, Rows,
+    self as k, GemvLayout, KdaInputs, KdaParams, PoolParams, QWeight, Rows,
 };
 use crate::kernels::projection::{
     Bf16FallbackPolicy, ProjectionRows, gemv_sets_chunked, gemv_with_chunked,

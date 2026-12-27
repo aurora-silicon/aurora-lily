@@ -10079,7 +10079,7 @@ fn projection_large_with_scratch_mixed_m31_m32() -> Result<()> {
         let plan = ProjectionRows { len: m, gemv_limit: 8 };
         let mut fallback_tys = Vec::new();
         let mut fallback_xb = None;
-        let pass = ctx.begin()?;
+        let pass = ctx.begin_concurrent()?;
         plan.project_large_with_scratch(
             &ctx,
             &pass,

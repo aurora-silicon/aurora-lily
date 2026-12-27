@@ -774,7 +774,7 @@ fn fit_context_for_limit(
 /// every member is an eligible `Q4_K` tensor (same `cols`, `cols >= 256`,
 /// `cols % 256 == 0`, fits signed 32-bit `uvec2` indices). Mixed-quant groups
 /// (e.g. `Q4_K_M` where `attn_v` is `Q6_K`) are left raw so prefill never
-/// falls through `can_use_i8_q4_k_repacked` into `glm53::gemm` with a
+/// falls through `i8_q4_k_repacked_eligible` into `glm53::gemm` with a
 /// partially-repacked group.
 fn select_repack_tensors(
     lookup: impl Fn(&str) -> Option<(GgmlType, usize, usize, u64)>,
