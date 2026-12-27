@@ -837,10 +837,43 @@ impl DecodeStateApi for GraphState {
     }
 }
 
-struct GenericGraphScratch {
+pub(super) struct GenericGraphScratch {
     core: UnifiedScratch,
     exec: RefCell<ExecScratch>,
     spec: RefCell<GraphSpecScratch>,
+}
+
+impl GenericGraphScratch {
+    pub(super) fn new(
+        ctx: &MetalContext,
+        graph: &LoadedGraph,
+        cap: usize,
+        gpu_batch: bool,
+    ) -> Result<Self> {
+        let vocab = graph.spec.dims.vocab_size;
+        let batch_logits =
+            if gpu_batch || graph.has_dflash2() || graph.max_copy_drafts() > 0 {
+                Tensor::zeros(ctx, &[MAX_BATCH_ROWS, vocab], DType::F32)?
+            } else {
+                Tensor::zeros(ctx, &[vocab], DType::F32)?
+            };
+        let logits = batch_logits.view(0, &[vocab])?;
+        let core = UnifiedScratch::from_parts(
+            vocab,
+            MAX_BATCH_ROWS,
+            Tensor::zeros(ctx, &[2], DType::U32)?,
+            logits,
+            Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
+            batch_logits,
+            Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
+            SamplerScratch::new(ctx, vocab)?,
+        );
+        Ok(Self {
+            core,
+            exec: RefCell::new(ExecScratch::new(ctx, graph, cap)?),
+            spec: RefCell::new(GraphSpecScratch::new(ctx, graph)?),
+        })
+    }
 }
 
 /// Reusable per-engine buffers and sampler state for [`GraphModel`].
@@ -4078,6 +4111,8 @@ fn graph_load_options(path: Option<&Path>, options: &LoadOptions) -> GraphLoadOp
         draft_depth: options.mtp_drafts,
         memory_limit: options.memory_limit,
         session_checkpoints: options.session_checkpoints,
+        #[cfg(target_os = "linux")]
+        session_max_seq: options.session_context.map(|s| s.max_seq),
         cached_states: options.cached_states,
         mtp_drafts: options.mtp_drafts,
         source_path: path.map(Path::to_path_buf),
@@ -4277,33 +4312,9 @@ impl LanguageModel for GraphModel {
     ) -> Result<GraphScratch> {
         let cap = capacity_tokens.min(self.max_seq);
         let inner = match &self.backend {
-            GraphBackend::Generic(graph) => {
-                let vocab = graph.spec.dims.vocab_size;
-                let batch_logits = if self.gpu_batch
-                    || graph.has_dflash2()
-                    || graph.max_copy_drafts() > 0
-                {
-                    Tensor::zeros(ctx, &[MAX_BATCH_ROWS, vocab], DType::F32)?
-                } else {
-                    Tensor::zeros(ctx, &[vocab], DType::F32)?
-                };
-                let logits = batch_logits.view(0, &[vocab])?;
-                let core = UnifiedScratch::from_parts(
-                    vocab,
-                    MAX_BATCH_ROWS,
-                    Tensor::zeros(ctx, &[2], DType::U32)?,
-                    logits,
-                    Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
-                    batch_logits,
-                    Tensor::zeros(ctx, &[MAX_BATCH_ROWS], DType::U32)?,
-                    SamplerScratch::new(ctx, vocab)?,
-                );
-                GraphScratchInner::Generic(Box::new(GenericGraphScratch {
-                    core,
-                    exec: RefCell::new(ExecScratch::new(ctx, graph, cap)?),
-                    spec: RefCell::new(GraphSpecScratch::new(ctx, graph)?),
-                }))
-            }
+            GraphBackend::Generic(graph) => GraphScratchInner::Generic(Box::new(
+                GenericGraphScratch::new(ctx, graph, cap, self.gpu_batch)?,
+            )),
             GraphBackend::Gemma4(exec) => {
                 GraphScratchInner::Gemma4(Box::new(exec.new_batch_scratch(ctx, cap)?))
             }

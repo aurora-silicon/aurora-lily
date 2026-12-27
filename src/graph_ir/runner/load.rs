@@ -34,6 +34,15 @@ fn resolve_generic_kv_format(
     }
 }
 
+impl GraphLoadOptions {
+    fn checkpoints(&self) -> usize {
+        self.session_checkpoints.unwrap_or(
+            crate::engine::memory::CHECKPOINTS_PER_SESSION
+                + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
+        )
+    }
+}
+
 impl LoadedGraph {
     /// Rejects schema fields that require a specialized GraphIR executor and
     /// are not implemented by the generic runner.
@@ -910,7 +919,6 @@ impl LoadedGraph {
             ctx,
             spec.dims.max_position_embeddings,
             constrained_memory,
-            None,
         );
         let context_cap = spec.dims.max_position_embeddings.min(attention::MAX_SEQ);
         let kv_format = resolve_generic_kv_format(options, &kv_shapes)?;
@@ -955,7 +963,8 @@ impl LoadedGraph {
             ane_attn_norms: Vec::new(),
         };
         graph.attach_dflash2(ctx, h, vocab, options)?;
-        graph.plan_and_fit(ctx, &spec.arch_family, options)?;
+        graph.plan_drafts(ctx, options);
+        graph.fit_memory(ctx, &spec.arch_family, options)?;
         Ok(graph)
     }
 
@@ -1027,12 +1036,7 @@ impl LoadedGraph {
         Ok(())
     }
 
-    fn plan_and_fit(
-        &mut self,
-        ctx: &MetalContext,
-        arch: &str,
-        options: &GraphLoadOptions,
-    ) -> Result<()> {
+    fn plan_drafts(&mut self, ctx: &MetalContext, options: &GraphLoadOptions) {
         let requested_drafts = if options.mtp_drafts > 0 {
             options.mtp_drafts
         } else {
@@ -1079,6 +1083,56 @@ impl LoadedGraph {
         };
         self.draft_depth = draft_depth;
         self.verify_max_drafts = verify_max_drafts;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn dense_ane_budget(
+        &self,
+        ctx: &MetalContext,
+        options: &GraphLoadOptions,
+        limit: Option<u64>,
+    ) -> Result<Option<u64>> {
+        let Some(limit) = limit else { return Ok(None) };
+        // Probe the same scratch as the engine, including sampler, batch logits
+        // and draft buffers. The ANE-specific tensors are charged separately.
+        let before = ctx.current_allocated();
+        let scratch =
+            crate::experts::expert_cache::plan::scratch_bytes(ctx, before, || {
+                crate::graph_ir::engine::GenericGraphScratch::new(
+                    ctx,
+                    self,
+                    self.context_cap,
+                    true,
+                )
+            })?;
+        // Keep the context-fit floor for probes and at least the snapshot used
+        // by server warm-up. Unconstrained sessions can grow past --max-seq.
+        let context =
+            options.session_max_seq.unwrap_or(4096).max(4096).min(self.context_cap);
+        let checkpoints = options.checkpoints().max(1);
+        let session = self
+            .rotation_reserve(context, checkpoints)
+            .map(|n| n as u64)
+            .unwrap_or_else(|| {
+                self.session_bytes_for(capacity_cap(context), checkpoints)
+            });
+        let budget = limit
+            .saturating_sub(before as u64)
+            .saturating_sub(scratch)
+            .saturating_sub(session);
+        eprintln!(
+            "ane_ffn: dense prefill budget {} MiB after weights, scratch and one session",
+            budget >> 20
+        );
+        Ok(Some(budget))
+    }
+
+    fn fit_memory(
+        &mut self,
+        ctx: &MetalContext,
+        arch: &str,
+        options: &GraphLoadOptions,
+    ) -> Result<()> {
         if let Some(limit) = self.memory_limit {
             let before = ctx.current_allocated();
             let probe_exec = ExecScratch::new(ctx, self, self.context_cap)?;
@@ -1088,10 +1142,7 @@ impl LoadedGraph {
             drop(probe_exec);
             let ane = self.ane_non_vulkan_bytes();
             let allocated = before + scratch + ane;
-            let checkpoints = options.session_checkpoints.unwrap_or(
-                crate::engine::memory::CHECKPOINTS_PER_SESSION
-                    + crate::engine::memory::DECODE_CHECKPOINTS_PER_SESSION,
-            );
+            let checkpoints = options.checkpoints();
             let context = self.fit_context(limit, allocated as u64, checkpoints)?;
             let ane_note = if ane > 0 {
                 format!(" (including {:.2} GB ANE outside Vulkan)", ane as f64 / 1e9)
@@ -1542,6 +1593,36 @@ impl LoadedGraph {
             .as_deref()
             .map(|d| crate::lora::LoraSet::load(ctx, d).map(std::rc::Rc::new))
             .transpose()?;
+        // Mapping can pin the weights. Snapshot available RAM first, without
+        // turning a ceiling on optional offload into a global memory limit.
+        #[cfg(target_os = "linux")]
+        let dense_ane = options.enable_ane
+            && options.lora.is_none()
+            && spec.arch_family == "qwen35"
+            && !ctx.matrix_units();
+        #[cfg(target_os = "linux")]
+        let ane_limit = if dense_ane {
+            use crate::engine::memory::{
+                aurora_gpu_budget, auto_gguf_memory_limit, available_memory,
+                cap_limit_to_working_set, physical_memory,
+            };
+            let working_set = ctx.recommended_working_set() as u64;
+            options
+                .memory_limit
+                .map(|limit| cap_limit_to_working_set(limit, working_set))
+                .or_else(|| {
+                    auto_gguf_memory_limit(
+                        std::fs::metadata(&gguf.path).ok()?.len(),
+                        physical_memory(),
+                        available_memory(),
+                        working_set,
+                        aurora_gpu_budget(ctx),
+                        false,
+                    )
+                })
+        } else {
+            None
+        };
         let draft_prefix = format!("blk.{}.", spec.dims.num_layers);
         let mapped =
             gguf::Mapped::map_only(ctx, gguf, |t| !t.name.starts_with(&draft_prefix))?
@@ -2144,16 +2225,121 @@ impl LoadedGraph {
         let mut checkpoint_id = path_checkpoint_id(&gguf.path, &spec.name);
         let spec_hash = compute_spec_hash(spec)?;
         let act_slots = collect_act_slots(spec, &layers);
+        if let Some(ref lora) = lora_set {
+            lora.finish()?;
+            checkpoint_id = format!("{checkpoint_id};lora={}", lora.identity());
+        }
+        let cached_states = crate::kernels::state_codec::CachedStates::from_env()?
+            .unwrap_or(options.cached_states);
+        let constrained_memory = options.memory_limit.is_some();
+        let prefill_chunk = choose_prefill_chunk(
+            ctx,
+            spec.dims.max_position_embeddings,
+            constrained_memory,
+        );
+        let context_cap = spec.dims.max_position_embeddings.min(attention::MAX_SEQ);
+        let kv_format = resolve_generic_kv_format(options, &kv_shapes)?;
+        let mut graph = Self {
+            spec: spec.clone(),
+            checkpoint_id,
+            spec_hash,
+            embed,
+            final_norm,
+            lm_head,
+            layers,
+            kv_shapes,
+            gdn_shapes,
+            max_nq,
+            max_hd,
+            max_decode_splits,
+            max_dequant_elems,
+            max_linear_k,
+            max_fused_out,
+            max_out_features,
+            prefill_chunk,
+            act_slots,
+            gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
+            moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
+            dflash2: None,
+            mtp: None,
+            draft_head: None,
+            draft_narrow: false,
+            draft_min_prob: DRAFT_MIN_PROB,
+            draft_depth: 0,
+            verify_max_drafts: 0,
+            memory_limit: options.memory_limit,
+            acquire_reserve: None,
+            context_cap,
+            cached_states,
+            kv_format,
+            #[cfg(target_os = "linux")]
+            ane_ffn: None,
+            #[cfg(target_os = "linux")]
+            ane_gpu_ffn: Vec::new(),
+            #[cfg(target_os = "linux")]
+            ane_attn_norms: Vec::new(),
+        };
+        graph.attach_dflash2(ctx, h, vocab, options)?;
+        let requested_drafts = if options.mtp_drafts > 0 {
+            options.mtp_drafts
+        } else {
+            options.draft_depth
+        };
+        let model_path = options.source_path.as_deref().unwrap_or(gguf.path.as_path());
+        let arch = gguf.architecture().unwrap_or(&spec.arch_family).to_string();
+        if crate::qwen36::config::is_arch(&arch) && requested_drafts > 0 {
+            if let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(gguf) {
+                if graph.dflash2.is_some() {
+                    let load_hybrid_mtp = graph.memory_limit.is_none()
+                        && crate::spec::control::dflash2_hybrid_env();
+                    if load_hybrid_mtp
+                        && let Some(p) = graph.find_mtp(gguf, model_path, &qcfg)?
+                    {
+                        graph.load_mtp(ctx, &p, &qcfg)?;
+                        if let Some(df) = graph.dflash2.as_deref_mut() {
+                            df.hybrid_path = Some(p.clone());
+                        }
+                        eprintln!(
+                            "{arch}: MTP head from {} (hybrid fallback)",
+                            p.display()
+                        );
+                    }
+                } else {
+                    match graph.find_mtp(gguf, model_path, &qcfg)? {
+                        Some(p) => {
+                            graph.load_mtp(ctx, &p, &qcfg)?;
+                            eprintln!("{arch}: MTP head from {}", p.display());
+                        }
+                        None => eprintln!(
+                            "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
+                            model_path.display()
+                        ),
+                    }
+                }
+            }
+        }
+        // This loader and its optional MTP head only construct GGUF linears.
+        // Only matrix-unit GGUF routes and grouped int8 MoE stage weights or
+        // activations here. DFlash2 owns separate scratch. Size the graph before
+        // probing it so admission sees the same allocation as serving.
         #[cfg(target_os = "linux")]
-        let (ane_ffn, ane_gpu_ffn, ane_attn_norms) = if options.enable_ane
-            && options.lora.is_none()
-            && spec.arch_family == "qwen35"
+        if !ctx.matrix_units() && !ctx.matrix16_int8() {
+            graph.max_dequant_elems = 0;
+        }
+        graph.plan_drafts(ctx, options);
+        #[cfg(target_os = "linux")]
+        let (ane_ffn, ane_gpu_ffn, ane_attn_norms) = if dense_ane
             && !has_moe
-            && !ctx.matrix_units()
             && let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(gguf)
             && !qcfg.is_moe()
         {
-            match crate::ane_ffn::AneDenseFfn::maybe_load(ctx, gguf, &qcfg) {
+            let layers = &graph.layers;
+            match crate::ane_ffn::AneDenseFfn::maybe_load_with_budget(
+                ctx,
+                gguf,
+                &qcfg,
+                || graph.dense_ane_budget(ctx, options, ane_limit),
+            ) {
                 Ok(Some(ane)) => {
                     let mut slices: Vec<Option<AneGpuFfnSlice>> =
                         (0..layers.len()).map(|_| None).collect();
@@ -2272,6 +2458,7 @@ impl LoadedGraph {
                                 }
                             }
                         }
+                        let checkpoint_id = &mut graph.checkpoint_id;
                         checkpoint_id.push_str(&format!(
                             "-ane-{}-{}-{}-",
                             ane.quant.name(),
@@ -2304,113 +2491,13 @@ impl LoadedGraph {
             (None, Vec::new(), Vec::new())
         };
         #[cfg(target_os = "linux")]
-        let ane_chunk_m = ane_ffn.as_ref().map(|a| a.chunk_m);
-        #[cfg(not(target_os = "linux"))]
-        let ane_chunk_m: Option<usize> = None;
-        if let Some(ref lora) = lora_set {
-            lora.finish()?;
-            checkpoint_id = format!("{checkpoint_id};lora={}", lora.identity());
+        if let Some(ane) = ane_ffn {
+            graph.prefill_chunk = graph.prefill_chunk.min(ane.chunk_m.max(1));
+            graph.ane_ffn = Some(ane);
+            graph.ane_gpu_ffn = ane_gpu_ffn;
+            graph.ane_attn_norms = ane_attn_norms;
         }
-        let cached_states = crate::kernels::state_codec::CachedStates::from_env()?
-            .unwrap_or(options.cached_states);
-        let constrained_memory = options.memory_limit.is_some();
-        let prefill_chunk = choose_prefill_chunk(
-            ctx,
-            spec.dims.max_position_embeddings,
-            constrained_memory,
-            ane_chunk_m,
-        );
-        let context_cap = spec.dims.max_position_embeddings.min(attention::MAX_SEQ);
-        let kv_format = resolve_generic_kv_format(options, &kv_shapes)?;
-        let mut graph = Self {
-            spec: spec.clone(),
-            checkpoint_id,
-            spec_hash,
-            embed,
-            final_norm,
-            lm_head,
-            layers,
-            kv_shapes,
-            gdn_shapes,
-            max_nq,
-            max_hd,
-            max_decode_splits,
-            max_dequant_elems,
-            max_linear_k,
-            max_fused_out,
-            max_out_features,
-            prefill_chunk,
-            act_slots,
-            gdn_scratch_cfg: has_gdn.then_some(gdn_scratch_cfg),
-            moe_scratch_cfg: has_moe.then_some(moe_scratch_cfg),
-            dflash2: None,
-            mtp: None,
-            draft_head: None,
-            draft_narrow: false,
-            draft_min_prob: DRAFT_MIN_PROB,
-            draft_depth: 0,
-            verify_max_drafts: 0,
-            memory_limit: options.memory_limit,
-            acquire_reserve: None,
-            context_cap,
-            cached_states,
-            kv_format,
-            #[cfg(target_os = "linux")]
-            ane_ffn,
-            #[cfg(target_os = "linux")]
-            ane_gpu_ffn,
-            #[cfg(target_os = "linux")]
-            ane_attn_norms,
-        };
-        graph.attach_dflash2(ctx, h, vocab, options)?;
-        let requested_drafts = if options.mtp_drafts > 0 {
-            options.mtp_drafts
-        } else {
-            options.draft_depth
-        };
-        let model_path = options.source_path.as_deref().unwrap_or(gguf.path.as_path());
-        let arch = gguf.architecture().unwrap_or(&spec.arch_family).to_string();
-        if crate::qwen36::config::is_arch(&arch)
-            && requested_drafts > 0
-            && let Ok(qcfg) = crate::qwen36::config::Config::from_gguf(gguf)
-        {
-            if graph.dflash2.is_some() {
-                let load_hybrid_mtp = graph.memory_limit.is_none()
-                    && crate::spec::control::dflash2_hybrid_env();
-                if load_hybrid_mtp
-                    && let Some(p) = graph.find_mtp(gguf, model_path, &qcfg)?
-                {
-                    graph.load_mtp(ctx, &p, &qcfg)?;
-                    if let Some(df) = graph.dflash2.as_deref_mut() {
-                        df.hybrid_path = Some(p.clone());
-                    }
-                    eprintln!(
-                        "{arch}: MTP head from {} (hybrid fallback)",
-                        p.display()
-                    );
-                }
-            } else {
-                match graph.find_mtp(gguf, model_path, &qcfg)? {
-                    Some(p) => {
-                        graph.load_mtp(ctx, &p, &qcfg)?;
-                        eprintln!("{arch}: MTP head from {}", p.display());
-                    }
-                    None => eprintln!(
-                        "{arch}: no mtp-*.gguf beside {}: decoding without drafts",
-                        model_path.display()
-                    ),
-                }
-            }
-        }
-        // This loader and its optional MTP head only construct GGUF linears.
-        // Only matrix-unit GGUF routes and grouped int8 MoE stage weights or
-        // activations here. DFlash2 owns separate scratch. Size the graph before
-        // plan_and_fit probes it so admission sees the same allocation as serving.
-        #[cfg(target_os = "linux")]
-        if !ctx.matrix_units() && !ctx.matrix16_int8() {
-            graph.max_dequant_elems = 0;
-        }
-        graph.plan_and_fit(ctx, &arch, options)?;
+        graph.fit_memory(ctx, &arch, options)?;
         Ok(graph)
     }
 

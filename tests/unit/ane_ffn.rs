@@ -3,6 +3,36 @@ use crate::ane::{DRM_ANE_CHIP_H16, build_sections_from_hwx};
 use crate::cpu_ref;
 
 #[test]
+fn dense_ane_budget_includes_staging_split_and_replay_peak() {
+    // Qwen3.5-9B at the M4 shared-surface width. This layer can use Q4_K
+    // for the GPU slice, but a Q8_0 layer needs a larger reservation.
+    let (m, h, gpu) = (512, 4096, 2048);
+    let scratch = dense_ffn_scratch(m, h, gpu);
+    assert_eq!(scratch, 26 << 20);
+    assert_eq!(dense_ffn_scratch(m, h, 0), 16 << 20);
+    let peak = load::ProgramShape::gated(m, h, 10240).peak(AneQuant::Int4, false);
+    let slice = 4096 * 8 * 144;
+    let mut budget = load::LoadBudget::new(Some(scratch + slice + peak));
+    assert!(budget.reserve(scratch));
+    assert!(!admit_dense_ffn(&mut budget, peak, GgmlType::Q8_0, h, gpu).unwrap());
+    assert!(!admit_dense_ffn(&mut budget, peak + 1, GgmlType::Q4K, h, gpu).unwrap());
+    assert_eq!(budget.resident_bytes, scratch);
+    assert!(admit_dense_ffn(&mut budget, peak, GgmlType::Q4K, h, gpu).unwrap());
+    assert!(budget.reserve(peak));
+    assert!(!budget.fits(1));
+}
+
+#[test]
+fn dense_ane_stops_only_for_allocation_errors() {
+    let ioctl = |code| {
+        anyhow::Error::from(std::io::Error::from_raw_os_error(code))
+            .context("DRM_IOCTL_ANE_H16_LOAD")
+    };
+    assert!(dense_out_of_memory(&ioctl(libc::ENOMEM)));
+    assert!(!dense_out_of_memory(&ioctl(libc::EINVAL)));
+}
+
+#[test]
 fn pack_swiglu_unpack_roundtrip_matches_f32_reference() {
     let m = 19;
     let hidden = 8;

@@ -2489,6 +2489,7 @@ pub(crate) struct DenseFfnPlan {
     pub chunk_m: usize,
     pub min_rows: usize,
     pub max_layers: usize,
+    pub layers_pinned: bool,
     pub max_mixer_layers: usize,
     pub split_policy: calibration::SplitPolicy,
     pub explicit_calibrate: bool,
@@ -2650,11 +2651,10 @@ pub(crate) fn plan_dense_ffn(
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&v| v > 0)
         .unwrap_or(DEFAULT_MIN_ROWS);
-    let max_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
+    let explicit_layers = std::env::var("LILY_ANE_PREFILL_LAYERS")
         .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(n_layer)
-        .min(n_layer);
+        .and_then(|v| v.parse::<usize>().ok());
+    let max_layers = explicit_layers.unwrap_or(n_layer).min(n_layer);
     let max_mixer_layers = std::env::var("LILY_ANE_PREFILL_MIXER_LAYERS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -2728,6 +2728,7 @@ pub(crate) fn plan_dense_ffn(
         chunk_m,
         min_rows,
         max_layers,
+        layers_pinned: explicit_layers.is_some(),
         max_mixer_layers,
         split_policy,
         explicit_calibrate,
@@ -3113,6 +3114,56 @@ pub(crate) fn probe_dense_ffn_channel_calibration(
     Ok(samples)
 }
 
+// H16_LOAD errors have ioctl and path context. Retrying a smaller program
+// after ENOMEM can leave the GPU unable to allocate its first session.
+fn dense_out_of_memory(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::OutOfMemory)
+}
+
+fn dense_surface_pool(
+    ctx: &MetalContext,
+    path: &Path,
+    input: usize,
+    output: usize,
+    budget: &mut load::LoadBudget,
+) -> Result<Option<AneSharedSurfacePair>> {
+    if !budget.fits((input as u64).saturating_add(output as u64)) {
+        return Ok(None);
+    }
+    match AneSharedSurfacePair::create(ctx, path, input, output) {
+        Ok(pair) => Ok(budget.reserve(pair.total_bytes() as u64).then_some(pair)),
+        Err(e) if dense_out_of_memory(&e) => Err(e),
+        Err(e) => {
+            eprintln!(
+                "ane_ffn: shared surface pool create failed ({e:#}); falling back to per-program surfaces"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// Extra AneExecScratch for a dense FFN. Its normalized input and output
+/// are F32. A channel split adds three BF16 intermediates and one output.
+fn dense_ffn_scratch(chunk_m: usize, hidden: usize, i_gpu: usize) -> u64 {
+    let split = if i_gpu > 0 { 2 * (3 * i_gpu + hidden) } else { 0 };
+    (chunk_m as u64).saturating_mul((8 * hidden + split) as u64)
+}
+
+fn admit_dense_ffn(
+    budget: &mut load::LoadBudget,
+    peak: u64,
+    down_ty: GgmlType,
+    hidden: usize,
+    i_gpu: usize,
+) -> Result<bool> {
+    // Gate and up are views. Down needs a packed GPU column slice,
+    // whose row size can differ between layers on mixed GGUFs.
+    let gpu = (down_ty.row_bytes(i_gpu)? as u64).saturating_mul(hidden as u64);
+    Ok(budget.fits(gpu.saturating_add(peak)) && budget.reserve(gpu))
+}
+
 impl AneDenseFfn {
     /// Probes device capabilities and honors `LILY_ANE_PREFILL` (and
     /// `LILY_ANE_PREFILL_MIXER` / `LILY_ANE_NO_DMABUF`) overrides. When
@@ -3125,6 +3176,16 @@ impl AneDenseFfn {
         gguf: &Gguf,
         cfg: &Qwen36Config,
     ) -> Result<Option<Self>> {
+        Self::maybe_load_with_budget(ctx, gguf, cfg, || Ok(None))
+    }
+
+    pub(crate) fn maybe_load_with_budget(
+        ctx: &MetalContext,
+        gguf: &Gguf,
+        cfg: &Qwen36Config,
+        budget: impl FnOnce() -> Result<Option<u64>>,
+    ) -> Result<Option<Self>> {
+        use load::ProgramShape;
         let Some(plan) = plan_dense_ffn(ctx, gguf, cfg)? else {
             calibration::clear_staged_channel_calibration();
             return Ok(None);
@@ -3230,19 +3291,18 @@ impl AneDenseFfn {
             );
         }
 
+        // Probe only on supported devices, after calibration, and preserve
+        // explicit layer pins just like the other ANE loaders.
+        let mut budget =
+            load::LoadBudget::new(if plan.layers_pinned { None } else { budget()? });
+        if !budget.reserve(dense_ffn_scratch(chunk_m, hidden, i_gpu)) {
+            return Ok(None);
+        }
         let t0 = Instant::now();
         let use_shared_surfaces = dmabuf_sync && dev.supports_h16_external_surfaces();
         let ffn_pool = if use_shared_surfaces && !no_subgraph && max_layers > 0 {
             let ffn_surf = surface_alloc_bytes(hidden, chunk_m);
-            match AneSharedSurfacePair::create(ctx, &dev.path, ffn_surf, ffn_surf) {
-                Ok(pair) => Some(pair),
-                Err(e) => {
-                    eprintln!(
-                        "ane_ffn: shared FFN surface pool create failed ({e:#}); falling back to per-program surfaces"
-                    );
-                    None
-                }
-            }
+            dense_surface_pool(ctx, &dev.path, ffn_surf, ffn_surf, &mut budget)?
         } else {
             None
         };
@@ -3252,7 +3312,21 @@ impl AneDenseFfn {
         let mut ffn_layers = Vec::with_capacity(max_layers);
         let mut fused_ffn_layers = 0usize;
 
+        let fused_peak =
+            ProgramShape::gated(chunk_m, hidden, i_ane).peak(quant, ffn_pool.is_none());
+        // The fallback can require three programs with private surfaces.
+        let split_peak = ProgramShape::linear(chunk_m, hidden, i_ane)
+            .peak(quant, true)
+            .saturating_mul(2)
+            .saturating_add(
+                ProgramShape::linear(chunk_m, i_ane, hidden).peak(quant, true),
+            );
         for il in 0..max_layers {
+            let down_ty = gguf.require(&format!("blk.{il}.ffn_down.weight"))?.ty;
+            let peak = if no_subgraph { split_peak } else { fused_peak };
+            if !admit_dense_ffn(&mut budget, peak, down_ty, hidden, i_gpu)? {
+                break;
+            }
             let gate_full =
                 read_gguf_f32(&mut file, gguf, &format!("blk.{il}.ffn_gate.weight"))?;
             let up_full =
@@ -3299,12 +3373,16 @@ impl AneDenseFfn {
                     ffn_pool.as_ref(),
                 ) {
                     Ok(prog) => {
+                        if !budget.reserve(prog.total_resident_bytes() as u64) {
+                            break;
+                        }
                         ffn_layers.push(std::cell::RefCell::new(
                             AneFfnLayer::FusedSubgraph(prog),
                         ));
                         fused_ffn_layers += 1;
                         continue;
                     }
+                    Err(e) if dense_out_of_memory(&e) => return Err(e),
                     Err(e) => {
                         eprintln!(
                             "ane_ffn: layer {il}/{max_layers} fused subgraph load failed ({e:#}); trying split fallback"
@@ -3314,6 +3392,9 @@ impl AneDenseFfn {
             }
 
             // Fallback: fused [gate; up] (or split gate + up) -> GPU SwiGLU -> down.
+            if !budget.fits(split_peak) {
+                break;
+            }
             let mut fused_w = Vec::with_capacity(2 * i_ane * hidden);
             fused_w.extend_from_slice(&gate_f32);
             fused_w.extend_from_slice(&up_f32);
@@ -3338,6 +3419,7 @@ impl AneDenseFfn {
                     dmabuf_sync,
                 ) {
                     Ok(m) => GateUpProj::Fused(m),
+                    Err(e) if dense_out_of_memory(&e) => return Err(e),
                     Err(e) => {
                         eprintln!(
                             "ane_ffn: stopped loading FFN at layer {il}/{max_layers} (gate_up): {e:#}"
@@ -3388,6 +3470,7 @@ impl AneDenseFfn {
                         dmabuf_sync,
                     ) {
                         Ok(m) => m,
+                        Err(e) if dense_out_of_memory(&e) => return Err(e),
                         Err(e) => {
                             eprintln!(
                                 "ane_ffn: stopped loading FFN at layer {il}/{max_layers} (gate): {e:#}"
@@ -3405,6 +3488,7 @@ impl AneDenseFfn {
                         dmabuf_sync,
                     ) {
                         Ok(m) => m,
+                        Err(e) if dense_out_of_memory(&e) => return Err(e),
                         Err(e) => {
                             eprintln!(
                                 "ane_ffn: stopped loading FFN at layer {il}/{max_layers} (up): {e:#}"
@@ -3442,6 +3526,7 @@ impl AneDenseFfn {
                 dmabuf_sync,
             ) {
                 Ok(m) => m,
+                Err(e) if dense_out_of_memory(&e) => return Err(e),
                 Err(e) => {
                     eprintln!(
                         "ane_ffn: stopped loading FFN at layer {il}/{max_layers} (down): {e:#}"
@@ -3450,6 +3535,15 @@ impl AneDenseFfn {
                 }
             };
 
+            let gu = match &gate_up {
+                GateUpProj::Fused(lin) => lin.total_resident_bytes(),
+                GateUpProj::Split { gate, up } => {
+                    gate.total_resident_bytes() + up.total_resident_bytes()
+                }
+            };
+            if !budget.reserve((gu + down.total_resident_bytes()) as u64) {
+                break;
+            }
             ffn_layers
                 .push(std::cell::RefCell::new(AneFfnLayer::Split { gate_up, down }));
         }
@@ -3471,35 +3565,30 @@ impl AneDenseFfn {
         let mut used_mixer_pool = false;
 
         if prefill_cfg.enable_mixer && max_mixer_layers > 0 {
-            let mixer_pool = if use_shared_surfaces {
-                let has_gdn = cfg.recurrent[..max_mixer_layers].iter().any(|&r| r);
-                let has_attn = cfg.recurrent[..max_mixer_layers].iter().any(|&r| !r);
-                let mut max_in_c = hidden;
-                let mut max_out_c = hidden;
-                if has_gdn {
-                    let gdn_inner = cfg.gdn_inner();
-                    max_in_c = max_in_c.max(gdn_inner);
-                    max_out_c = max_out_c.max(cfg.gdn_qkv() + gdn_inner);
+            let gdn = (cfg.gdn_qkv() + cfg.gdn_inner(), cfg.gdn_inner());
+            let attn = (cfg.q_gate() + 2 * cfg.kv_width(), cfg.n_head * cfg.head_dim);
+            let kinds = &cfg.recurrent[..max_mixer_layers];
+            let mut max_in_c = hidden;
+            let mut max_out_c = hidden;
+            let mut staging = 0;
+            // Mixed graphs reuse each kind's F32 staging across layers.
+            for (recurrent, (out_c, in_c)) in [(true, gdn), (false, attn)] {
+                if kinds.contains(&recurrent) {
+                    max_in_c = max_in_c.max(in_c);
+                    max_out_c = max_out_c.max(out_c);
+                    staging += if recurrent { in_c } else { in_c + out_c };
                 }
-                if has_attn {
-                    let hq = cfg.n_head * cfg.head_dim;
-                    max_in_c = max_in_c.max(hq);
-                    max_out_c = max_out_c.max(cfg.q_gate() + 2 * cfg.kv_width());
-                }
-                match AneSharedSurfacePair::create(
+            }
+            let mixer_room =
+                budget.reserve((chunk_m as u64).saturating_mul((4 * staging) as u64));
+            let mixer_pool = if mixer_room && use_shared_surfaces {
+                dense_surface_pool(
                     ctx,
                     &dev.path,
                     surface_alloc_bytes(max_in_c, chunk_m),
                     surface_alloc_bytes(max_out_c, chunk_m),
-                ) {
-                    Ok(pair) => Some(pair),
-                    Err(e) => {
-                        eprintln!(
-                            "ane_ffn: shared mixer surface pool create failed ({e:#}); falling back to per-program surfaces"
-                        );
-                        None
-                    }
-                }
+                    &mut budget,
+                )?
             } else {
                 None
             };
@@ -3507,6 +3596,22 @@ impl AneDenseFfn {
 
             for (il, slot) in mixer_layers.iter_mut().enumerate().take(max_mixer_layers)
             {
+                let (out_c, in_c) = if cfg.recurrent[il] { gdn } else { attn };
+                let peak = |i, o| {
+                    ProgramShape::linear(chunk_m, i, o)
+                        .peak(quant, mixer_pool.is_none())
+                };
+                let norms =
+                    if cfg.recurrent[il] { 0 } else { (2 * cfg.head_dim * 4) as u64 };
+                if !mixer_room
+                    || !budget.fits(
+                        peak(hidden, out_c)
+                            .saturating_add(peak(in_c, hidden))
+                            .saturating_add(norms),
+                    )
+                {
+                    break;
+                }
                 let (in_proj, out_proj, stopped) = if cfg.recurrent[il] {
                     Self::load_gdn_mixer_layer(
                         ctx,
@@ -3539,6 +3644,14 @@ impl AneDenseFfn {
                 let count =
                     usize::from(in_proj.is_some()) + usize::from(out_proj.is_some());
                 if count > 0 {
+                    let actual = in_proj
+                        .iter()
+                        .chain(&out_proj)
+                        .map(AneLinear::total_resident_bytes)
+                        .sum::<usize>();
+                    if !budget.reserve(actual as u64 + norms) {
+                        break;
+                    }
                     mixer_loaded_layers += 1;
                     mixer_loaded_projs += count;
                     *slot = Some(std::cell::RefCell::new(AneMixerLayer {
@@ -3679,6 +3792,7 @@ impl AneDenseFfn {
                 shared_surfaces,
             ) {
                 Ok(m) => Some(m),
+                Err(e) if dense_out_of_memory(&e) => return Err(e),
                 Err(e) => {
                     eprintln!(
                         "ane_ffn: stopped loading mixer at layer {il} (gdn qkv+gate): {e:#}"
@@ -3709,6 +3823,7 @@ impl AneDenseFfn {
                 shared_surfaces,
             ) {
                 Ok(m) => Some(m),
+                Err(e) if dense_out_of_memory(&e) => return Err(e),
                 Err(e) => {
                     eprintln!(
                         "ane_ffn: stopped loading mixer at layer {il} (gdn out): {e:#}"
@@ -3777,6 +3892,7 @@ impl AneDenseFfn {
                 shared_surfaces,
             ) {
                 Ok(m) => Some(m),
+                Err(e) if dense_out_of_memory(&e) => return Err(e),
                 Err(e) => {
                     eprintln!(
                         "ane_ffn: stopped loading mixer at layer {il} (attn q+k+v): {e:#}"
@@ -3805,6 +3921,7 @@ impl AneDenseFfn {
                 shared_surfaces,
             ) {
                 Ok(m) => Some(m),
+                Err(e) if dense_out_of_memory(&e) => return Err(e),
                 Err(e) => {
                     eprintln!(
                         "ane_ffn: stopped loading mixer at layer {il} (attn o): {e:#}"

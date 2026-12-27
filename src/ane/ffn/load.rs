@@ -255,6 +255,15 @@ pub(crate) struct LoadBudget {
 }
 
 impl LoadBudget {
+    pub(super) fn new(cap: Option<u64>) -> Self {
+        Self { cap, ..Default::default() }
+    }
+
+    /// The dense loader tracks its own Vulkan/non-Vulkan breakdown.
+    pub(super) fn reserve(&mut self, resident: u64) -> bool {
+        self.charge(0, 0, 0, resident)
+    }
+
     /// Bound temporary dequantization and compiler buffers to one layer
     /// whenever a memory cap applies. This lets each batch use the actual
     /// reservations of all previous layers for its first projection check.
@@ -304,7 +313,7 @@ impl<'a> ProgramLoader<'a> {
         Self {
             ctx,
             setup,
-            budget: LoadBudget { cap: setup.max_ane_bytes, ..Default::default() },
+            budget: LoadBudget::new(setup.max_ane_bytes),
             stopped: false,
         }
     }

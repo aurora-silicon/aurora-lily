@@ -53,13 +53,12 @@ pub(crate) const PREFILL_CHUNK_LIMITED: usize = 512;
 const PREFILL_CHUNK_MAX: usize = 4096;
 
 /// Chooses the per-graph prefill chunk size from device capabilities, memory
-/// policy, optional `LILY_PREFILL_CHUNK` override, model `max_pos`, and any
-/// active Linux ANE chunk cap.
+/// policy, optional `LILY_PREFILL_CHUNK` override and model `max_pos`.
+/// A successful ANE load can subsequently reduce it to the program width.
 fn choose_prefill_chunk(
     ctx: &MetalContext,
     max_pos: usize,
     constrained_memory: bool,
-    ane_chunk_m: Option<usize>,
 ) -> usize {
     let default_cap = if ctx.matrix_units() && !constrained_memory {
         PREFILL_CHUNK
@@ -71,11 +70,7 @@ fn choose_prefill_chunk(
         .and_then(|v| v.parse::<usize>().ok())
         .filter(|&c| c > 0)
         .map_or(default_cap, |c| c.clamp(MAX_BATCH_ROWS, PREFILL_CHUNK_MAX));
-    let mut cap = max_pos.max(1).min(requested);
-    if let Some(cm) = ane_chunk_m {
-        cap = cap.min(cm.max(1));
-    }
-    cap.max(1)
+    max_pos.max(1).min(requested)
 }
 
 /// Maximum chained neural MTP drafts per step (`--mtp-drafts` up to 7,
@@ -184,6 +179,9 @@ pub(crate) struct GraphLoadOptions {
     pub(crate) memory_limit: Option<u64>,
     /// Maximum checkpoints per session used when fitting `--memory-limit-gb`.
     pub(crate) session_checkpoints: Option<usize>,
+    /// Context to reserve before admitting optional dense ANE programs.
+    #[cfg(target_os = "linux")]
+    pub(crate) session_max_seq: Option<usize>,
     /// How cached GDN states are stored in session snapshots (`Exact` or `Int8`).
     pub(crate) cached_states: crate::kernels::state_codec::CachedStates,
     /// Maximum speculative draft count requested (`--mtp-drafts`).
@@ -206,6 +204,8 @@ impl Default for GraphLoadOptions {
             draft_depth: 0,
             memory_limit: None,
             session_checkpoints: None,
+            #[cfg(target_os = "linux")]
+            session_max_seq: None,
             cached_states: crate::kernels::state_codec::CachedStates::default(),
             mtp_drafts: 0,
             source_path: None,
