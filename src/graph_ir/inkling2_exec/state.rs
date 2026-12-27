@@ -171,7 +171,7 @@ impl Inkling2GraphState {
             let mut dtype = DType::F16;
             for p in (0..cfg.n_visits).map(|slot| cfg.phys_of_slot(slot)) {
                 if cfg.swa[p] {
-                    let (ty, row) = ik::kv_cache_layout(kv_format, cfg.kv_width(p))?;
+                    let (ty, row) = gated::kv_cache_layout(kv_format, cfg.kv_width(p))?;
                     (dtype, width) = (ty, width + row);
                 }
             }
@@ -186,7 +186,7 @@ impl Inkling2GraphState {
             let swa = cfg.swa[p];
             let n_slots = if swa { swa_slots } else { cap };
             let kw = cfg.kv_width(p);
-            let (dtype, row) = ik::kv_cache_layout(kv_format, kw)?;
+            let (dtype, row) = gated::kv_cache_layout(kv_format, kw)?;
             let h = cfg.hidden;
             let mut kv = || {
                 let shape = [n_slots, row];

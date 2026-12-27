@@ -79,6 +79,12 @@ keeps the GPU and accelerator synchronization together.
 
 Key shared subsystems for model executors:
 
+- [Gated attention](../src/kernels/gated_attention.rs) owns the common
+  128-wide KV layout, split grid and reductions for Inkling and Glimmer.
+  The [8×8×8](../src/kernels/gated_attention/m8.rs) and
+  [matrix-unit](../src/kernels/gated_attention/matrix.rs) paths keep their
+  own eligibility checks. Existing public Inkling kernel paths still work.
+
 - **Projections, MoE, and ANE (`src/kernels/`, `src/ane/`):**
   `kernels::projection::ProjectionRows` selects small-row GEMV vs prompt GEMM
   at the graph's threshold. [GGUF launch selection](../src/kernels/glm53/gemv_launch.rs)

@@ -5,6 +5,13 @@ use super::*;
 use crate::cpu_ref::assert_close;
 use crate::gguf::{GgmlType, dequantize};
 use crate::inkling2::reference as cref;
+use crate::kernels::attention::KV_Q8_GROUP;
+#[cfg(target_os = "linux")]
+use crate::kernels::gated_attention::glimmer::attention as glimmer_attention;
+use crate::kernels::gated_attention::{
+    ATTN_M8_SHARED_BYTES, ATTN_M8_THREADS, PARTIAL_WIDTH, attention_m8_split_eligible,
+    attention_split_inner, combine_sessions, split_grid,
+};
 use crate::metal::MetalContext;
 use crate::tensor::{DType, Tensor};
 

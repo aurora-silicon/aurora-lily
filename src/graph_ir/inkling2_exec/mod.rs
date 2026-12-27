@@ -79,6 +79,7 @@ use crate::inkling2::native::{
 use crate::inkling2::vision::{Inkling2Vision, find_beside as find_vision_beside};
 use crate::inkling2::{schema, tokenizer};
 use crate::kernels::attention::KvFormat;
+use crate::kernels::gated_attention as gated;
 use crate::kernels::glm53::{self as k, QWeight, QWeightLayout};
 use crate::kernels::inkling2 as ik;
 use crate::kernels::projection::{ProjectionRows, compatible_groups, gemv_chunks};
@@ -188,7 +189,7 @@ fn recurrent_bytes_for_rows(
             let h = cfg.hidden;
             let sconv = 4 * hist_len * (2 * kw + 2 * h);
             let ring = if cfg.swa[p] {
-                2 * swa_slots * ik::kv_row_bytes(kv_format, kw)
+                2 * swa_slots * gated::kv_row_bytes(kv_format, kw)
             } else {
                 0
             };
@@ -212,7 +213,7 @@ pub(crate) fn global_kv_bytes_for_cfg(cfg: &Config, kv_format: KvFormat) -> (u64
     let pairs = (0..cfg.n_visits)
         .map(|slot| cfg.phys_of_slot(slot))
         .filter(|&p| !cfg.swa[p])
-        .map(|p| (2 * ik::kv_row_bytes(kv_format, cfg.kv_width(p))) as u64);
+        .map(|p| (2 * gated::kv_row_bytes(kv_format, cfg.kv_width(p))) as u64);
     (pairs.clone().sum(), pairs.max().unwrap_or(0))
 }
 
@@ -964,7 +965,7 @@ fn needs_rel_table_for_ctx(
     all_rel_bias_f32: bool,
 ) -> bool {
     let always_fused = !ctx.matrix_units()
-        && ik::attention_m8_split_supported(ctx)
+        && gated::attention_m8_split_supported(ctx)
         && ctx.matrix8_f16()
         && ctx.max_workgroup_invocations() >= 256
         && cfg.head_dim == 128
@@ -1014,8 +1015,8 @@ fn estimate_scratch_bytes(
     bytes += r * max_nh * 4;
     bytes += (ATTN_SPLIT_MAX_ROWS as u64)
         * max_nh
-        * (ik::ATTN_SPLIT_MAX_CHUNKS as u64)
-        * (ik::PARTIAL_WIDTH as u64)
+        * (gated::ATTN_SPLIT_MAX_CHUNKS as u64)
+        * (gated::PARTIAL_WIDTH as u64)
         * 4;
     bytes += r * n_expert * 4;
     bytes += 7 * r * k_exp * 4;
@@ -1117,7 +1118,7 @@ pub(crate) struct Inkling2GraphExec {
     ane: Option<Inkling2AnePrefill>,
     /// Format of the attention K/V caches (`--kv-cache`, [`resolve_kv_format`]):
     /// f16 rows for [`KvFormat::Bf16`], packed q8 rows for [`KvFormat::Q8`]
-    /// ([`ik::kv_row_bytes`]). Every session, snapshot, disk entry and memory
+    /// ([`gated::kv_row_bytes`]). Every session, snapshot, disk entry and memory
     /// estimate of this model uses it.
     kv_format: KvFormat,
 }
@@ -1891,8 +1892,8 @@ impl Inkling2GraphScratch {
                 &[
                     ATTN_SPLIT_MAX_ROWS,
                     max_nh,
-                    ik::ATTN_SPLIT_MAX_CHUNKS,
-                    ik::PARTIAL_WIDTH,
+                    gated::ATTN_SPLIT_MAX_CHUNKS,
+                    gated::PARTIAL_WIDTH,
                 ],
                 DType::F32,
             )?,

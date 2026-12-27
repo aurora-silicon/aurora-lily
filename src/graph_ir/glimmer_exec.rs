@@ -3,7 +3,7 @@
 //!
 //! Runs full 52-layer Muse Glimmer 1.5 30B through the exact same fast Vulkan
 //! (Borealis) kernels and memory layout as `Glimmer` (`glimmer_qkv`,
-//! `glimmer_residual`, `glimmer_logits`, `inkling2::glimmer_attention` with
+//! `glimmer_residual`, `glimmer_logits`, `attn::attention` with
 //! Split-K / GQA-16 Ozaki / prefill-R4, SWA ring + linear global F16 KV cache,
 //! optional `Q8_0` / `Q4_K` NAX 16x32 tile repacking, and `ProjectionRows` /
 //! `glm53` projections) without depending on `crate::glimmer::Glimmer` or
@@ -12,7 +12,7 @@
 //! Compact synthetic geometries (such as [`crate::graph_ir::glimmer_spec_from_dims`])
 //! execute through the same spec-driven state, scratch, and projection pipeline
 //! using a host fallback only for the three shape-specialized Glimmer shaders
-//! (`glimmer_qkv`, `glimmer_residual`, and `glimmer_attention`).
+//! (`glimmer_qkv`, `glimmer_residual`, and `attention`).
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -50,6 +50,7 @@ use crate::graph_ir::validate::validate_spec_gguf;
 use crate::graph_ir::vision::MultimodalTower;
 use crate::kernels::dflash2 as df;
 use crate::kernels::elementwise::scale_softcap_f32;
+use crate::kernels::gated_attention::{ATTN_SPLIT_MAX_CHUNKS, glimmer as attn};
 use crate::kernels::gemma4;
 use crate::kernels::glm53::{self, GemvMode, QWeight};
 use crate::kernels::inkling2;
@@ -92,7 +93,7 @@ const DEFAULT_LOGIT_SCALE: f32 = 0.19611613;
 const DEFAULT_LOGIT_SOFTCAP: f32 = 20.0;
 
 const CANONICAL_PARTIAL_ROW: usize =
-    CANONICAL_NQ * inkling2::ATTN_SPLIT_MAX_CHUNKS * (CANONICAL_HD + 2);
+    CANONICAL_NQ * ATTN_SPLIT_MAX_CHUNKS * (CANONICAL_HD + 2);
 const CANONICAL_DRAFT_WIDTH: usize = 1024;
 const CANONICAL_DRAFT_LAYERS: usize = 5;
 const CANONICAL_TARGET: DFlash2TargetInfo = DFlash2TargetInfo {
@@ -174,7 +175,7 @@ impl TreeScratch {
             masks: u(VERIFY)?,
             meta: u(2)?,
             path_nodes: u(VERIFY)?,
-            q_pack: u(VERIFY * inkling2::GLIMMER_TREE_Q_PACK_U32_PER_ROW)?,
+            q_pack: u(VERIFY * attn::TREE_Q_PACK_U32_PER_ROW)?,
             host: None,
         })
     }
@@ -507,11 +508,8 @@ impl GlimmerGraphScratch {
         } else {
             1
         };
-        let q_pack_len = if exec.canonical {
-            VERIFY * inkling2::GLIMMER_Q_PACK_U32_PER_ROW
-        } else {
-            1
-        };
+        let q_pack_len =
+            if exec.canonical { VERIFY * attn::Q_PACK_U32_PER_ROW } else { 1 };
         let xb_cols =
             if exec.canonical { exec.ff } else { exec.ff.max(exec.h).max(exec.q_dim) };
         Ok(Self {
@@ -2393,7 +2391,7 @@ impl GlimmerGraphExec {
                 let (k, v) = run.state.core.row_major_kv(i)?;
                 let window = if l.is_local { l.window } else { 0 };
                 let width = if is_blocks {
-                    inkling2::glimmer_run_width(
+                    attn::run_width(
                         run.state.pos(),
                         run.len,
                         window,
@@ -2410,11 +2408,11 @@ impl GlimmerGraphExec {
                         offset: run.offset + within,
                     };
                     let q_pack = if sub.len <= VERIFY {
-                        sub.packed(&sc.q_pack, inkling2::GLIMMER_Q_PACK_U32_PER_ROW)?
+                        sub.packed(&sc.q_pack, attn::Q_PACK_U32_PER_ROW)?
                     } else {
                         Cow::Borrowed(&sc.q_pack)
                     };
-                    inkling2::glimmer_attention(
+                    attn::attention(
                         ctx,
                         p,
                         &*sub.packed(&sc.q, self.q_dim)?,
@@ -3530,7 +3528,7 @@ impl GlimmerGraphExec {
             )?;
             p.memory_barrier()?;
             let window = if l.is_local { l.window } else { 0 };
-            inkling2::glimmer_attention_tree(
+            attn::attention_tree(
                 ctx,
                 p,
                 &sc.q,

@@ -70,7 +70,7 @@ Exercise escaped user text, stops, streaming and tool results separately.
 | Mapped GGUF weights | `gguf::Mapped` | Block type, row stride, padded and real vocabulary |
 | Short projections | `kernels::projection::ProjectionRows` | Input type, reduction for the workload, maximum rows per dispatch |
 | Long prompt projections | `ProjectionRows::prepare` | Matrix unit availability, conversion scratch and fallback |
-| Gated grouped-query attention | `kernels::inkling2::glimmer_attention` | Head width, grouping, attention sink, relative bias and cache layout |
+| Gated grouped-query attention | `kernels::gated_attention` | Head width, grouping, attention sink, relative bias and cache layout |
 | Expert routing | `kernels::grouped_moe` and `experts::expert_cache` | Routed rows, expert residency and memory limits |
 | Prefix persistence | `engine::PrefixVisitor` and `GlimmerGraphState` | Segment order, ring wrap, restore into a shorter prefix |
 
@@ -96,6 +96,14 @@ same reduction when a tail chunk is shorter. Test attention across a local
 window wrap and a prefill chunk boundary. A parallel write must leave every
 key needed by the earliest query intact. Include that extra storage and
 temporary growth allocations in `MemoryPolicy`.
+
+For 128-wide gated attention, start with
+[the shared kernels](../src/kernels/gated_attention.rs). Inkling uses
+the implicit sink and can fuse relative bias. [Glimmer](../src/kernels/gated_attention/glimmer.rs)
+selects the sink-free specialization and checks that packed verification
+preserves the decode reduction grid. Keep model-specific packing and
+tree masks there. Test both sides of a chunk boundary before widening
+a run.
 
 ### Reusing a projection fast path
 

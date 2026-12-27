@@ -1370,7 +1370,7 @@ impl Inkling2GraphExec {
             let mu = ctx.matrix_units()
                 && self.cfg.head_dim == 128
                 && (!layer.is_swa || slots >= 128);
-            let m8 = ik::attention_m8_split_supported(ctx)
+            let m8 = gated::attention_m8_split_supported(ctx)
                 && self.cfg.head_dim == 128
                 && (!layer.is_swa || slots >= 64);
             let m8_prefill = !ctx.matrix_units()
@@ -1591,7 +1591,7 @@ impl Inkling2GraphExec {
                     let (partial, deferred) = if grouped {
                         slice = sc.attn_partial.view(
                             used,
-                            &[nh * ik::ATTN_SPLIT_MAX_CHUNKS * ik::PARTIAL_WIDTH],
+                            &[nh * gated::ATTN_SPLIT_MAX_CHUNKS * gated::PARTIAL_WIDTH],
                         )?;
                         (&slice, Some(&mut counts[sub_off]))
                     } else {
@@ -1599,9 +1599,9 @@ impl Inkling2GraphExec {
                     };
                     if mu || m8 {
                         let dispatch = if mu {
-                            ik::attention_mu_split_inner
+                            gated::attention_mu_split_inner
                         } else {
-                            ik::attention_m8_split_inner
+                            gated::attention_m8_split_inner
                         };
                         let rel = fused(sub).then_some((
                             &r_sub,
@@ -1651,7 +1651,7 @@ impl Inkling2GraphExec {
                         let table = table.as_deref().context(
                             "rel_table scratch missing for scalar split attention",
                         )?;
-                        ik::attention_split_inner::<true>(
+                        gated::attention_split_inner::<true>(
                             deferred,
                             ctx,
                             cp,
@@ -1738,7 +1738,7 @@ impl Inkling2GraphExec {
                     let table = table.as_deref().context(
                         "rel_table scratch missing for matrix-unit prefill attention",
                     )?;
-                    ik::attention_mu(
+                    gated::attention_mu(
                         ctx,
                         cp,
                         &q_sub,
@@ -1762,7 +1762,7 @@ impl Inkling2GraphExec {
                         la,
                     )?;
                 } else if m8_prefill && can_fuse {
-                    ik::attention_m8_rel(
+                    gated::attention_m8_rel(
                         ctx,
                         cp,
                         &q_sub,
@@ -1792,7 +1792,7 @@ impl Inkling2GraphExec {
                     let table = table.as_deref().context(
                         "rel_table scratch missing for unfused m8 prefill attention",
                     )?;
-                    ik::attention_m8(
+                    gated::attention_m8(
                         ctx,
                         cp,
                         &q_sub,
@@ -1819,7 +1819,7 @@ impl Inkling2GraphExec {
                     let table = table.as_deref().context(
                         "rel_table scratch missing for fused scalar attention",
                     )?;
-                    ik::attention_fused(
+                    gated::attention_fused(
                         ctx,
                         cp,
                         &q_sub,
@@ -1844,13 +1844,13 @@ impl Inkling2GraphExec {
                     )?;
                 }
                 if grouped {
-                    used += counts[sub_off] * nh * ik::PARTIAL_WIDTH;
+                    used += counts[sub_off] * nh * gated::PARTIAL_WIDTH;
                 } else {
                     cp.memory_barrier()?;
                 }
             }
             if grouped {
-                ik::combine_sessions(
+                gated::combine_sessions(
                     ctx,
                     cp,
                     &sc.attn_partial,

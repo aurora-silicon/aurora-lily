@@ -17,6 +17,7 @@ pub mod elementwise;
 pub mod embeddinggemma2;
 pub mod embeddinggemma2_mm;
 pub mod fp4_moe;
+pub mod gated_attention;
 pub mod gdn;
 pub mod gemm;
 pub mod gemma4;

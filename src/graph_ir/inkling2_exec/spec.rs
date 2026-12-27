@@ -272,7 +272,7 @@ impl Inkling2GraphExec {
     ) -> bool {
         let min_swa_slots = if ctx.matrix_units() {
             128
-        } else if ik::attention_m8_split_supported(ctx) {
+        } else if gated::attention_m8_split_supported(ctx) {
             64
         } else {
             return false;
@@ -283,9 +283,10 @@ impl Inkling2GraphExec {
         {
             return false;
         }
-        if ik::attn_mu_split_global_key(pos, true)
-            != ik::attn_mu_split_global_key(pos + rows - 1, true)
-            || ik::attn_mu_split_grid_ex(pos, rows, false, self.cfg.window, true).1 == 0
+        if gated::attn_mu_split_global_key(pos, true)
+            != gated::attn_mu_split_global_key(pos + rows - 1, true)
+            || gated::attn_mu_split_grid_ex(pos, rows, false, self.cfg.window, true).1
+                == 0
         {
             return false;
         }
@@ -296,7 +297,7 @@ impl Inkling2GraphExec {
             }
             if layer.is_swa
                 && (state.slots[slot].slots < min_swa_slots
-                    || ik::attn_mu_split_grid_ex(
+                    || gated::attn_mu_split_grid_ex(
                         pos,
                         rows,
                         true,
@@ -433,14 +434,14 @@ impl Inkling2GraphExec {
                 state.slots[0].k.buffer().address() ^ (state.capacity as u64),
                 ds_kv_addr,
             );
-            let global_grid = ik::attn_mu_split_grid_ex(
+            let global_grid = gated::attn_mu_split_grid_ex(
                 pos_before,
                 rows,
                 false,
                 self.cfg.window,
                 use_bk64,
             );
-            let swa_grid = ik::attn_mu_split_grid_ex(
+            let swa_grid = gated::attn_mu_split_grid_ex(
                 pos_before,
                 rows,
                 true,
@@ -558,14 +559,14 @@ impl Inkling2GraphExec {
                     max_hist_floats,
                 )?;
                 let detached = cp.end()?.detach();
-                let next_global_grid = ik::attn_mu_split_grid_ex(
+                let next_global_grid = gated::attn_mu_split_grid_ex(
                     next_pos_est,
                     rows,
                     false,
                     self.cfg.window,
                     use_bk64,
                 );
-                let next_swa_grid = ik::attn_mu_split_grid_ex(
+                let next_swa_grid = gated::attn_mu_split_grid_ex(
                     next_pos_est,
                     rows,
                     true,
