@@ -5217,6 +5217,16 @@ fn graph_model_mtp_warmup_and_folded_verify_gdn_hybrid() {
     // Finding E: self_gating_drafts must be false when drafting with MTP.
     assert!(!model.self_gating_drafts(&state, 3));
 
+    // Prompt catch-up must still span more rows than a verification window.
+    {
+        let mut prompt_state = model.new_state(&ctx, 32).expect("prompt state");
+        let long = [1u32; crate::graph_ir::runner::MAX_BATCH_ROWS + 1];
+        model
+            .prefill(&ctx, &mut prompt_state, &mut scratch, &long, None)
+            .expect("MTP prompt catch-up");
+        assert_eq!(prompt_state.pos(), long.len());
+    }
+
     // Early cancellation must not consume the first MTP chunk.
     let fed = model
         .prefill_until(&ctx, &mut state, &mut scratch, &[1, 2], None, &|| true)

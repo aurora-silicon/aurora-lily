@@ -5,7 +5,7 @@
 //! KV caches and reusable scratch buffers on [`MetalContext`], and dispatches
 //! Lily's native Vulkan (Borealis) kernels.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -467,6 +467,36 @@ fn gdn_slot(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ActRows {
+    Prefill,
+    Verify,
+}
+
+impl ActRows {
+    fn capacity(self, max_m: usize) -> usize {
+        match self {
+            Self::Prefill => max_m,
+            Self::Verify => max_m.min(MAX_BATCH_ROWS),
+        }
+    }
+}
+
+type ActSlots = BTreeMap<(String, usize), ActRows>;
+
+/// MTP prompt and packed session catch-up only materialize keys and values.
+/// The remaining block runs on a draft token or a bounded verification window.
+fn add_mtp_slots(slots: &mut ActSlots, extra: Vec<(String, usize)>) {
+    for (name, width) in extra {
+        let rows = match name.as_str() {
+            "mtp_x" | "mtp_xn" | "mtp_k" | "mtp_v" => ActRows::Prefill,
+            _ => ActRows::Verify,
+        };
+        // A wired trunk may already use the same name and width at full length.
+        slots.entry((name, width)).or_insert(rows);
+    }
+}
+
 /// Pre-allocated ping-pong activation buffer pool so forward passes borrow
 /// [`ExecScratch`] immutably and no GPU kernel ever aliases a read-only input
 /// with a writable output.
@@ -476,22 +506,13 @@ pub(crate) struct ActPool {
 }
 
 impl ActPool {
-    fn new(
-        ctx: &MetalContext,
-        max_m: usize,
-        act_slots: &[(String, usize)],
-    ) -> Result<Self> {
+    fn new(ctx: &MetalContext, max_m: usize, act_slots: &ActSlots) -> Result<Self> {
         let mut slots: HashMap<String, HashMap<usize, [Tensor; 2]>> = HashMap::new();
-        for (name, width) in act_slots {
-            if *width == 0 {
-                continue;
-            }
-            let by_w = slots.entry(name.clone()).or_default();
-            if let std::collections::hash_map::Entry::Vacant(e) = by_w.entry(*width) {
-                let b0 = Tensor::zeros(ctx, &[max_m, *width], DType::BF16)?;
-                let b1 = Tensor::zeros(ctx, &[max_m, *width], DType::BF16)?;
-                e.insert([b0, b1]);
-            }
+        for ((name, width), rows) in act_slots {
+            let shape = [rows.capacity(max_m), *width];
+            let b0 = Tensor::zeros(ctx, &shape, DType::BF16)?;
+            let b1 = Tensor::zeros(ctx, &shape, DType::BF16)?;
+            slots.entry(name.clone()).or_default().insert(*width, [b0, b1]);
         }
         Ok(Self { slots })
     }
@@ -555,11 +576,11 @@ fn collect_layer_act_slots(h: usize, layer: &LoadedLayer) -> Vec<(String, usize)
     collect_act_slots_inner(h, "mtp_x", std::slice::from_ref(layer))
 }
 
-fn collect_act_slots(
-    spec: &ModelGraphSpec,
-    layers: &[LoadedLayer],
-) -> Vec<(String, usize)> {
+fn collect_act_slots(spec: &ModelGraphSpec, layers: &[LoadedLayer]) -> ActSlots {
     collect_act_slots_inner(spec.dims.hidden_size, "x", layers)
+        .into_iter()
+        .map(|slot| (slot, ActRows::Prefill))
+        .collect()
 }
 
 fn collect_act_slots_inner(
@@ -1752,7 +1773,7 @@ pub(crate) struct LoadedGraph {
     prefill_chunk: usize,
     /// Precomputed `(slot_name, width)` activation slots allocated once in
     /// [`ExecScratch::new`].
-    act_slots: Vec<(String, usize)>,
+    act_slots: ActSlots,
     gdn_scratch_cfg: Option<GdnScratchCfg>,
     moe_scratch_cfg: Option<MoeScratchCfg>,
     dflash2: Option<Box<crate::dflash2::DFlash2Weights>>,
@@ -2431,3 +2452,7 @@ fn top_k_probs(logits: &[f32], k: usize) -> Vec<(u32, f32)> {
     pairs.truncate(k);
     pairs
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/runner_slots.rs"]
+mod slots_tests;

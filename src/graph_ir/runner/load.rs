@@ -1446,13 +1446,7 @@ impl LoadedGraph {
         });
 
         let mtp_layer = LoadedLayer { ops };
-        let mut slot_set: BTreeSet<(String, usize)> =
-            self.act_slots.iter().cloned().collect();
-        slot_set.insert(("mtp_x".into(), h));
-        for extra in collect_layer_act_slots(h, &mtp_layer) {
-            slot_set.insert(extra);
-        }
-        self.act_slots = slot_set.into_iter().collect();
+        add_mtp_slots(&mut self.act_slots, collect_layer_act_slots(h, &mtp_layer));
 
         let checkpoint_id =
             crate::engine::checkpoint::checkpoint_identity(&g, &generation)?;

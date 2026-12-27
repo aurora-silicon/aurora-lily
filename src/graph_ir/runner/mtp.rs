@@ -219,6 +219,7 @@ impl LoadedGraph {
         let w = self.mtp.as_ref().context("no MTP head loaded")?;
         let h = self.spec.dims.hidden_size;
         ensure!(keep <= m.min(spec_sc.verify_rows), "{keep} hiddens of {m} MTP pairs");
+        debug_assert!(keep == 0 || m <= MAX_BATCH_ROWS);
         ensure!((1..=exec.max_m).contains(&m), "MTP over {m} pairs");
         ensure!(pos0 + m <= ms.capacity(), "MTP rows past the state's capacity");
         let mut pool = exec.acts.state();
