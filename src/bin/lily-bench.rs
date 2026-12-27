@@ -200,6 +200,35 @@ fn write_tokens(stem: &Path, prompt: &[u32], drawn: &[u32]) -> Result<()> {
     Ok(())
 }
 
+/// Keep measured prompt and build identity consistent across plain, speculative,
+/// batched and tail-prefill reports. Warm-up text never labels measured tokens.
+fn add_metadata(report: &mut serde_json::Value, cli: &Cli, model_id: &str) {
+    let (label, kind) = match &cli.prompt_text {
+        Some(path) => (path.display().to_string(), "text_file"),
+        None => ("synthetic".to_owned(), "u32_golden_ratio_hash_mod_vocab"),
+    };
+    report["meta"] = serde_json::json!({
+        "engine": "lily",
+        "model_id": model_id,
+        "source_id": option_env!("LILY_BENCH_SOURCE_ID").unwrap_or("unknown"),
+        "crate_version": env!("CARGO_PKG_VERSION"),
+        "harness": "src/bin/lily-bench.rs",
+    });
+    let workload = &mut report["workload"];
+    workload["prompt_len"] = cli.prompt_len.into();
+    workload["prompt"] = label.into();
+    workload["prompt_kind"] = kind.into();
+}
+
+fn write_report<M: LanguageModel>(
+    cli: &Cli,
+    mut report: serde_json::Value,
+) -> Result<()> {
+    add_metadata(&mut report, cli, M::served_id(&cli.model));
+    std::fs::write(&cli.json_out, serde_json::to_vec_pretty(&report)?)?;
+    Ok(())
+}
+
 /// The prompt: the synthetic sequence (token `i` is `i * 2654435761 mod
 /// vocab`) or the first `prompt_len` tokens of `--prompt-text`.
 fn prompt_tokens(cli: &Cli, vocab: u32) -> Result<Vec<u32>> {
@@ -800,17 +829,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     let report = serde_json::json!({
         "schema_version": 1,
         "capabilities": lily::engine::Capabilities::of(&model, max_seq, 0),
-        "meta": {
-            "engine": "lily",
-            "model_id": M::served_id(&cli.model),
-            "source_id": option_env!("LILY_BENCH_SOURCE_ID").unwrap_or("unknown"),
-            "crate_version": env!("CARGO_PKG_VERSION"),
-            "harness": "src/bin/lily-bench.rs",
-        },
         "workload": {
-            "prompt_len": cli.prompt_len,
-            "prompt": cli.prompt_text.as_ref().map_or("synthetic".to_string(), |p| p.display().to_string()),
-            "prompt_kind": "u32_golden_ratio_hash_mod_vocab",
             "decode_steps": cli.decode_steps,
             "decode_mode": if model.uses_adaptive_decode() { "production_serial" } else if parking { "production_depth2_parked" } else { "production_depth2_concurrent" }, "sampling": if cli.sample { "server_defaults" } else { "greedy" }, "seed": cli.seed,
             "gpu_timing_diagnostic": cli.gpu_timing,
@@ -850,7 +869,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
             },
         },
     });
-    std::fs::write(&cli.json_out, serde_json::to_vec_pretty(&report)?)?;
+    write_report::<M>(cli, report)?;
     // After the report, so a bad `--tokens-out` cannot lose a finished run.
     if let Some(stem) = &cli.tokens_out {
         let drawn: Vec<u32> =
@@ -962,7 +981,7 @@ fn bench_tail<M: LanguageModel>(
         "tail_ms": secs.iter().map(|s| s * 1e3).collect::<Vec<_>>(),
         "median_ms": median * 1e3,
     });
-    std::fs::write(&cli.json_out, serde_json::to_vec_pretty(&report)?)?;
+    write_report::<M>(cli, report)?;
     Ok(())
 }
 
@@ -1035,8 +1054,13 @@ fn bench_speculative<M: LanguageModel>(
     let report = serde_json::json!({
         "schema_version": 1,
         "capabilities": lily::engine::Capabilities::of(model, max_seq, 0),
-        "meta": {"engine": "lily", "model_id": M::served_id(&cli.model), "harness": "src/bin/lily-bench.rs", "crate_version": env!("CARGO_PKG_VERSION")},
-        "workload": {"prompt_len": cli.prompt_len, "prompt": cli.prompt_text.as_ref().map_or("synthetic".to_string(), |p| p.display().to_string()), "decode_steps": cli.decode_steps, "decode_mode": format!("speculative_{}_drafts", cli.drafts), "sampling": if cli.sample { "server_defaults" } else { "greedy" }, "seed": cli.seed, "kernel_profile_diagnostic": ctx.profiling()},
+        "workload": {
+            "decode_steps": cli.decode_steps,
+            "decode_mode": format!("speculative_{}_drafts", cli.drafts),
+            "sampling": if cli.sample { "server_defaults" } else { "greedy" },
+            "seed": cli.seed,
+            "kernel_profile_diagnostic": ctx.profiling(),
+        },
         "results": {
             "prefill": {"wall_secs": prefill_secs, "tok_s": cli.prompt_len as f64 / prefill_secs},
             "decode": {
@@ -1051,7 +1075,7 @@ fn bench_speculative<M: LanguageModel>(
             },
         },
     });
-    std::fs::write(&cli.json_out, serde_json::to_vec_pretty(&report)?)?;
+    write_report::<M>(cli, report)?;
     if let Some(stem) = &cli.tokens_out {
         write_tokens(stem, &prompt, &tokens)?;
     }
@@ -1280,10 +1304,7 @@ fn bench_batched<M: LanguageModel>(
         tokens.iter().map(|t| format!("{:016x}", fnv1a(&t[1..]))).collect();
     let report = serde_json::json!({
         "schema_version": 1,
-        "meta": {"engine": "lily", "model_id": M::served_id(&cli.model), "harness": "src/bin/lily-bench.rs", "crate_version": env!("CARGO_PKG_VERSION")},
         "workload": {
-            "prompt_len": cli.prompt_len,
-            "prompt": cli.prompt_text.as_ref().map_or("synthetic".to_string(), |p| p.display().to_string()),
             "decode_steps": cli.decode_steps,
             "decode_mode": "batched_rows",
             "batch_rows": rows,
@@ -1313,7 +1334,7 @@ fn bench_batched<M: LanguageModel>(
             },
         },
     });
-    std::fs::write(&cli.json_out, serde_json::to_vec_pretty(&report)?)?;
+    write_report::<M>(cli, report)?;
     eprintln!(
         "batched decode ({}): {rows} rows x {} steps in {decode_secs:.3}s = {:.1} tok/s ({:.1} per row), step median {:.3} ms | digests {}",
         if park { "parked" } else { "unparked" },
@@ -1328,3 +1349,7 @@ fn bench_batched<M: LanguageModel>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/lily_bench.rs"]
+mod tests;

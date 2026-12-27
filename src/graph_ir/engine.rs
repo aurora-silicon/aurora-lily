@@ -4205,8 +4205,7 @@ impl LanguageModel for GraphModel {
             Some(crate::glm53::config::ARCH) => "glm-5.3-flash",
             Some(crate::deepseek4::config::ARCH) => "deepseek-v4-flash",
             Some(crate::qwen4exp::gguf::ARCH) => qwen4_served_id(
-                g.get("qwen4exp.embedding_length")
-                    .and_then(crate::gguf::Value::as_u64),
+                g.get("qwen4exp.embedding_length").and_then(crate::gguf::Value::as_u64),
             ),
             Some(
                 crate::inkling2::config::ARCH_LOOP

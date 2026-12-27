@@ -70,9 +70,13 @@ Unit tests (no checkpoint or `llama.cpp` needed):
 - `lily-probe`: records greedy or `--follow` teacher-forced top logits per
   step for comparison with `tools/reference/compare.py`.
 - `lily-bench`: in-process production benchmark (greedy by default;
-  `--sample --seed N`, `--drafts N`, `--dflash2 DIR`, `--batch-rows N`,
-  `--no-park`, `--tail-len N`, `--gpu-timing`, `--kernel-profile`,
-  `--memory-limit-gb G`, `--lora DIR`, `--auto-wire URL`).
+  `--prompt-text FILE`, `--warmup-text FILE`, `--sample --seed N`,
+  `--drafts N`, `--dflash2 DIR`, `--batch-rows N`, `--no-park`,
+  `--tail-len N`, `--gpu-timing`, `--kernel-profile`, `--memory-limit-gb G`,
+  `--lora DIR`, `--auto-wire URL`). All JSON report modes (`--json-out`)
+  record `meta.source_id` (from build-time `LILY_BENCH_SOURCE_ID`, or
+  `"unknown"`) and `workload.prompt_kind` (`"u32_golden_ratio_hash_mod_vocab"`
+  or `"text_file"`).
 - `lily-qwen38`: teacher-forced NLL, greedy continuation, and ds4 quality
   fixture scoring for Qwen3.8-Flash-Next checkpoints.
 - `lily-inkling2`: Inkling 2 Mini bring-up, fit, and benchmark CLI.
