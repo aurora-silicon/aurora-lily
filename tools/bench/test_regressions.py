@@ -25,6 +25,13 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(r.select(["src/graph_ir/gemma4_exec/load/gguf.rs"])["boards"],
                          {"j716c": ["gemma"]})
 
+    def test_embedded_documents(self):
+        self.assertEqual(r.select(["docs/server.md"])["checks"], ["docs"])
+        self.assertEqual(r.select(["docs/performance.md"])["checks"], ["docs", "test_tokenizer"])
+        readme = r.select(["README.md"])
+        self.assertEqual(readme["boards"], {})
+        self.assertEqual(readme["checks"], ["docs", "test_speculative_flash", "test_tokenizer"])
+
     def test_mixed(self):
         paths = ["docs/performance.md", "tools/bench/regressions.py"]
         self.assertEqual(r.select(paths)["boards"], {})

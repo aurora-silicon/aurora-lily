@@ -17,7 +17,13 @@ ATTENTION = ("src/kernels/gated_attention.rs", "src/kernels/gated_attention/*",
 
 
 def impact(path):
-    if (path.startswith("docs/") and path.endswith(".md")) or path in ("README.md", "CONTRIBUTING.md"):
+    # These tracked documents are also compiled into checkpoint tests.
+    if path in ("README.md", "docs/performance.md"):
+        tests = {"docs", "test_tokenizer"}
+        if path == "README.md":
+            tests.add("test_speculative_flash")
+        return set(), tests
+    if (path.startswith("docs/") and path.endswith(".md")) or path == "CONTRIBUTING.md":
         return set(), {"docs"}
     if path.startswith("tools/bench/") and path.endswith(".py"):
         return set(), {"bench-tools"}

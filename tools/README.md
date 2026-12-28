@@ -228,6 +228,9 @@ or build is needed for selection.
 
 The JSON lists matched rules per file, session test filters by board,
 and [performance profiles](../docs/performance.md#regression-profiles).
+The `test_tokenizer` and `test_speculative_flash` tags identify `lily-serve`
+integration tests that compile documentation into their prompt fixtures.
+Use the checkpoint specified in each test, including for documentation edits.
 Renames include both paths. New runtime paths and shared infrastructure
 select the whole matrix. Narrow rules cover exact executors and shared
 gated attention. These are minimums. Check indirect consumers and add
