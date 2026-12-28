@@ -53,7 +53,7 @@ startup.
 
 Embedding models (`EmbeddingGemma 2`, `Mistral-Multimodal-Embed-1B`) register
 with `EmbeddingBackend` (`src/registry.rs`) and share [the embedding worker](../crates/lily-serve/src/embedding.rs) for
-the bounded worker queue, GPU thread, connection admission, output encoding,
+the bounded worker queue, GPU thread, [request limits](../crates/lily-serve/src/admission.rs), output encoding,
 and usage accounting.
 
 The [adapter](../src/graph_ir/engine.rs) declares each executor with its

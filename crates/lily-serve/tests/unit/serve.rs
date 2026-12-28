@@ -1327,17 +1327,17 @@ fn request_bodies_in_flight_are_bounded_and_given_back() {
     assert!(a.grow(30) && a.grow(30), "bytes are taken as they arrive");
     let mut b = budget.hold();
     assert!(!b.grow(41), "past the budget");
-    assert_eq!(budget.used.load(Ordering::Acquire), 60, "a refusal takes nothing");
+    assert_eq!(budget.used(), 60, "a refusal takes nothing");
     assert!(b.grow(40), "fits exactly");
     assert!(!a.grow(1));
     assert!(budget.hold().grow(0), "a request without a body always fits");
     drop(a);
-    assert_eq!(budget.used.load(Ordering::Acquire), 40);
+    assert_eq!(budget.used(), 40);
     let mut c = budget.hold();
     assert!(c.grow(60), "a finished request gives its bytes back");
     assert!(!c.grow(usize::MAX), "no overflow");
     drop((b, c));
-    assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 /// A request that has been parsed no longer holds its body or its share of
@@ -1353,11 +1353,11 @@ fn a_parsed_request_gives_its_body_and_budget_back() {
     let held =
         read_body(&budget, &mut request, body).unwrap_or_else(|e| panic!("{e:?}"));
     assert_eq!(request.body.len(), LENGTH);
-    assert_eq!(budget.used.load(Ordering::Acquire), LENGTH);
+    assert_eq!(budget.used(), LENGTH);
     assert!(!budget.hold().grow(1), "the budget is taken while the body is held");
     release_body(&mut request, held);
     assert_eq!(request.body.capacity(), 0, "the bytes are freed");
-    assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    assert_eq!(budget.used(), 0);
     assert!(budget.hold().grow(LENGTH), "the next request's body fits");
 }
 
@@ -1413,11 +1413,7 @@ fn a_declared_body_takes_budget_only_as_its_bytes_arrive() {
         })
         .collect();
     std::thread::sleep(Duration::from_millis(100));
-    assert_eq!(
-        budget.used.load(Ordering::Acquire),
-        0,
-        "nothing arrived, nothing is taken"
-    );
+    assert_eq!(budget.used(), 0, "nothing arrived, nothing is taken");
     // A request that sends its body still fits.
     let (server, mut client) = socket_pair();
     post_with(&mut client, LENGTH, LENGTH);
@@ -1426,7 +1422,7 @@ fn a_declared_body_takes_budget_only_as_its_bytes_arrive() {
         .map_err(|(status, _, why)| (status, why))
         .expect("a body that arrives fits beside the declared ones");
     assert_eq!(request.body.len(), LENGTH);
-    assert_eq!(budget.used.load(Ordering::Acquire), LENGTH);
+    assert_eq!(budget.used(), LENGTH);
     // A second whole body does not fit beside it: 503, and what it had
     // taken goes back.
     let (server2, mut client2) = socket_pair();
@@ -1434,15 +1430,15 @@ fn a_declared_body_takes_budget_only_as_its_bytes_arrive() {
     let (mut request2, body2) = head_of(&server2);
     let refused = read_body(&budget, &mut request2, body2).map(drop);
     assert_eq!(refused.map_err(|(status, ..)| status), Err(503));
-    assert_eq!(budget.used.load(Ordering::Acquire), LENGTH);
+    assert_eq!(budget.used(), LENGTH);
     drop(held);
-    assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    assert_eq!(budget.used(), 0);
     // The idle ones end when their clients go (400) and held nothing.
     for (client, reader) in idle {
         drop(client);
         assert_eq!(reader.join().expect("reader"), Err(400));
     }
-    assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -1459,7 +1455,7 @@ fn a_body_that_stalls_past_its_deadline_is_a_408() {
         http::read_head_within(&server, 1 << 20, deadlines).expect("head");
     let refused = read_body(&budget, &mut request, body).map(drop);
     assert_eq!(refused.map_err(|(status, ..)| status), Err(408));
-    assert_eq!(budget.used.load(Ordering::Acquire), 0);
+    assert_eq!(budget.used(), 0);
 }
 
 /// A body longer than the limit is a 413, a request past its deadline a
