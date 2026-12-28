@@ -113,28 +113,61 @@ pub(crate) const GEMV_MAX_ROWS: usize = 4;
 pub(crate) const GEMV_MAX_ROWS_WIDE: usize = 8;
 pub(crate) const GEMV_MAX_ROWS_VERIFY: usize = 16;
 
+/// Each format names its compiled generic shaders once. The length also
+/// determines the chunk size after more specialized dispatches decline.
+pub(super) fn generic_gemv_names(ty: GgmlType) -> &'static [&'static str] {
+    macro_rules! rows {
+        ($tag:literal, $($m:literal),+) => {
+            &[$(concat!("glm53_gemv_", $tag, "_m", $m)),+]
+        };
+    }
+    macro_rules! narrow {
+        ($tag:literal) => {
+            rows!($tag, 1, 2, 3, 4)
+        };
+    }
+    macro_rules! wide {
+        ($tag:literal) => {
+            rows!($tag, 1, 2, 3, 4, 5, 6, 7, 8)
+        };
+    }
+    match ty {
+        GgmlType::Q8_0 => wide!("q8_0"),
+        GgmlType::Q4K => wide!("q4_k"),
+        GgmlType::Q2K => wide!("q2_k"),
+        GgmlType::Iq2Xxs => wide!("iq2_xxs"),
+        GgmlType::Bf16 => wide!("bf16"),
+        GgmlType::F32 => wide!("f32"),
+        GgmlType::F16 => wide!("f16"),
+        GgmlType::Q4_0 => narrow!("q4_0"),
+        GgmlType::Q5K => wide!("q5_k"),
+        GgmlType::Q6K => wide!("q6_k"),
+        GgmlType::Iq4Nl => narrow!("iq4_nl"),
+        GgmlType::Iq2S => narrow!("iq2_s"),
+        GgmlType::Mxfp4 => narrow!("mxfp4"),
+        GgmlType::Nvfp4 => narrow!("nvfp4"),
+        GgmlType::Q2_0 => narrow!("q2_0"),
+        GgmlType::Iq2Xs => narrow!("iq2_xs"),
+        GgmlType::Iq3Xxs => narrow!("iq3_xxs"),
+        GgmlType::Iq1S => narrow!("iq1_s"),
+        GgmlType::Iq4Xs => narrow!("iq4_xs"),
+        GgmlType::Iq1M => narrow!("iq1_m"),
+        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 => &[],
+    }
+}
+
+/// Keep the default chunk size for unsupported formats. The dispatch
+/// rejects them at kernel selection, before encoding a pass.
+pub(super) fn generic_gemv_max_rows(ty: GgmlType) -> usize {
+    generic_gemv_names(ty).len().max(GEMV_MAX_ROWS)
+}
+
 /// Rows a GGUF GEMV over weights of `ty` takes at once on F32 activations.
 /// IQ4_XS reads its weights once for eight rows through `g16_gemv_iq4_xs_m*`
 /// on G13..G16 (an LM head read once a verify round); other GPUs run it in
 /// four-row chunks inside the same call.
 pub(crate) fn gemv_max_rows_gguf(ty: GgmlType) -> usize {
-    if matches!(
-        ty,
-        GgmlType::Q8_0
-            | GgmlType::F16
-            | GgmlType::Bf16
-            | GgmlType::F32
-            | GgmlType::Q4K
-            | GgmlType::Q5K
-            | GgmlType::Q6K
-            | GgmlType::Q2K
-            | GgmlType::Iq2Xxs
-            | GgmlType::Iq4Xs
-    ) {
-        GEMV_MAX_ROWS_WIDE
-    } else {
-        GEMV_MAX_ROWS
-    }
+    if ty == GgmlType::Iq4Xs { GEMV_MAX_ROWS_WIDE } else { generic_gemv_max_rows(ty) }
 }
 
 /// Returns `(block_vals, block_bytes, min_align)` for raw K-quant NAX cmat paths.

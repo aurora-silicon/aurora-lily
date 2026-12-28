@@ -91,7 +91,10 @@ Key shared subsystems for model executors:
 - **Projections, MoE, and ANE (`src/kernels/`, `src/ane/`):**
   `kernels::projection::ProjectionRows` selects small-row GEMV vs prompt GEMM
   at the graph's threshold. [GGUF launch selection](../src/kernels/glm53/gemv_launch.rs)
-  keeps fallback shader names and workgroup sizes together. GLM's
+  keeps fallback shader names and workgroup sizes together. The
+  [generic GGUF table](../src/kernels/linear.rs) sets each format's chunk
+  limit from its compiled shader names. IQ4_XS can plan eight rows for G16
+  while generic dispatch still chunks at four. GLM's
   [delta attention](../src/kernels/glm53/kda.rs) and
   [latent attention](../src/kernels/glm53/dsa.rs) own their respective
   state updates and synchronization. `kernels::grouped_moe` handles grouped

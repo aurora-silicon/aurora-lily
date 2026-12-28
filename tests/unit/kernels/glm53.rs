@@ -5418,10 +5418,34 @@ fn wide_gemv_names_cover_quantized_types() {
         }
         assert!(gemv_name(ty, GEMV_MAX_ROWS_WIDE + 1).is_err(), "{ty:?} m=9");
     }
-    for ty in [GgmlType::Q4_0, GgmlType::Iq4Nl, GgmlType::Iq2S] {
-        assert_eq!(gemv_max_rows(ty), GEMV_MAX_ROWS, "{ty:?}");
-        assert!(gemv_name(ty, GEMV_MAX_ROWS).is_ok(), "{ty:?} m=4");
-        assert!(gemv_name(ty, GEMV_MAX_ROWS + 1).is_err(), "{ty:?} m=5");
+    for (ty, tag) in [
+        (GgmlType::Q4_0, "q4_0"),
+        (GgmlType::Iq4Nl, "iq4_nl"),
+        (GgmlType::Iq2S, "iq2_s"),
+        (GgmlType::Mxfp4, "mxfp4"),
+        (GgmlType::Nvfp4, "nvfp4"),
+        (GgmlType::Q2_0, "q2_0"),
+        (GgmlType::Iq2Xs, "iq2_xs"),
+        (GgmlType::Iq3Xxs, "iq3_xxs"),
+        (GgmlType::Iq1S, "iq1_s"),
+        (GgmlType::Iq4Xs, "iq4_xs"),
+        (GgmlType::Iq1M, "iq1_m"),
+    ] {
+        let planned =
+            if ty == GgmlType::Iq4Xs { GEMV_MAX_ROWS_WIDE } else { GEMV_MAX_ROWS };
+        assert_eq!(gemv_max_rows(ty), planned, "{ty:?}");
+        assert_eq!(generic_gemv_max_rows(ty), GEMV_MAX_ROWS);
+        for m in 1..=GEMV_MAX_ROWS {
+            assert_eq!(gemv_name(ty, m).unwrap(), format!("glm53_gemv_{tag}_m{m}"));
+        }
+        for m in [0, GEMV_MAX_ROWS + 1, usize::MAX] {
+            assert!(gemv_name(ty, m).is_err(), "{ty:?} m={m}");
+        }
+    }
+    for ty in [GgmlType::I32, GgmlType::Q5_0, GgmlType::Q5_1] {
+        for m in [0, 1, GEMV_MAX_ROWS, GEMV_MAX_ROWS_WIDE, usize::MAX] {
+            assert!(gemv_name(ty, m).is_err(), "{ty:?} m={m}");
+        }
     }
 }
 

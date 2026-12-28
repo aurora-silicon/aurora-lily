@@ -29,7 +29,8 @@ use crate::kernels::linear::env_opt_rows_124;
 use crate::kernels::linear::{
     ActDType, CmatKquantRawMode, GpuCaps, LinearDispatchKey, aligned_offset,
     cmat_q4_k_enabled, cmat_q8_0_enabled, env_usize_min1, g16_kernels_enabled,
-    gemv_max_rows_gguf, glm53_cmat_bf16_enabled, kquant_raw_layout,
+    gemv_max_rows_gguf, generic_gemv_max_rows, generic_gemv_names,
+    glm53_cmat_bf16_enabled, kquant_raw_layout,
     q8_ozaki_enabled as linear_q8_ozaki_enabled, q8_repack_use_sk4,
     repack_q4k_enabled as linear_repack_q4k_enabled,
     repack_q8_enabled as linear_repack_q8_enabled, repacked_q4_k_fits_i32,
@@ -289,104 +290,15 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
 /// each kernel). IQ4_XS takes `m = 5..=8` only through `g16_gemv_iq4_xs_m*`
 /// on G13..G16 and chunks to `<= 4` rows elsewhere.
 fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
-    macro_rules! rows {
-        ($t:literal) => {
-            [
-                concat!("glm53_gemv_", $t, "_m1"),
-                concat!("glm53_gemv_", $t, "_m2"),
-                concat!("glm53_gemv_", $t, "_m3"),
-                concat!("glm53_gemv_", $t, "_m4"),
-            ]
-        };
-    }
-    macro_rules! wide_rows {
-        ($t:literal) => {
-            [
-                concat!("glm53_gemv_", $t, "_m5"),
-                concat!("glm53_gemv_", $t, "_m6"),
-                concat!("glm53_gemv_", $t, "_m7"),
-                concat!("glm53_gemv_", $t, "_m8"),
-            ]
-        };
-    }
-    const NAMES: [[&str; GEMV_MAX_ROWS]; 20] = [
-        rows!("q8_0"),
-        rows!("q4_k"),
-        rows!("q2_k"),
-        rows!("iq2_xxs"),
-        rows!("bf16"),
-        rows!("f32"),
-        rows!("f16"),
-        rows!("q4_0"),
-        rows!("q5_k"),
-        rows!("q6_k"),
-        rows!("iq4_nl"),
-        rows!("iq2_s"),
-        rows!("mxfp4"),
-        rows!("nvfp4"),
-        rows!("q2_0"),
-        rows!("iq2_xs"),
-        rows!("iq3_xxs"),
-        rows!("iq1_s"),
-        rows!("iq4_xs"),
-        rows!("iq1_m"),
-    ];
+    let names = generic_gemv_names(ty);
     if m > GEMV_MAX_ROWS {
-        const WIDE: [[&str; 4]; 9] = [
-            wide_rows!("q8_0"),
-            wide_rows!("f16"),
-            wide_rows!("bf16"),
-            wide_rows!("f32"),
-            wide_rows!("q4_k"),
-            wide_rows!("q5_k"),
-            wide_rows!("q6_k"),
-            wide_rows!("q2_k"),
-            wide_rows!("iq2_xxs"),
-        ];
         ensure!(m <= gemv_max_rows(ty), "GEMV of {m} rows over {ty:?}");
-        let t = match ty {
-            GgmlType::Q8_0 => 0,
-            GgmlType::F16 => 1,
-            GgmlType::Bf16 => 2,
-            GgmlType::F32 => 3,
-            GgmlType::Q4K => 4,
-            GgmlType::Q5K => 5,
-            GgmlType::Q6K => 6,
-            GgmlType::Q2K => 7,
-            GgmlType::Iq2Xxs => 8,
-            // IQ4_XS takes eight rows only through `g16_gemv_iq4_xs_m*`;
-            // elsewhere `gemv_dispatch` chunks it to four rows.
-            _ => anyhow::bail!("no {m}-row glm53_gemv over {ty:?}"),
-        };
-        return Ok(WIDE[t][m - GEMV_MAX_ROWS - 1]);
+        ensure!(m <= names.len(), "no {m}-row glm53_gemv over {ty:?}");
+    } else {
+        ensure!(m > 0, "GEMV of {m} rows");
+        ensure!(!names.is_empty(), "no GEMV over {ty:?}");
     }
-    ensure!((1..=GEMV_MAX_ROWS).contains(&m), "GEMV of {m} rows");
-    let t = match ty {
-        GgmlType::Q8_0 => 0,
-        GgmlType::Q4K => 1,
-        GgmlType::Q2K => 2,
-        GgmlType::Iq2Xxs => 3,
-        GgmlType::Bf16 => 4,
-        GgmlType::F32 => 5,
-        GgmlType::F16 => 6,
-        GgmlType::I32 | GgmlType::Q5_0 | GgmlType::Q5_1 => {
-            anyhow::bail!("no GEMV over {ty:?}")
-        }
-        GgmlType::Q4_0 => 7,
-        GgmlType::Q5K => 8,
-        GgmlType::Q6K => 9,
-        GgmlType::Iq4Nl => 10,
-        GgmlType::Iq2S => 11,
-        GgmlType::Mxfp4 => 12,
-        GgmlType::Nvfp4 => 13,
-        GgmlType::Q2_0 => 14,
-        GgmlType::Iq2Xs => 15,
-        GgmlType::Iq3Xxs => 16,
-        GgmlType::Iq1S => 17,
-        GgmlType::Iq4Xs => 18,
-        GgmlType::Iq1M => 19,
-    };
-    Ok(NAMES[t][m - 1])
+    Ok(names[m - 1])
 }
 
 fn g16_wide_enabled() -> bool {
@@ -1384,17 +1296,6 @@ fn g16_gemv_iq4_xs(
         && x_row_stride.is_multiple_of(4)
         && x_index_fits)
         .then(|| (IQ4_XS[m - 1].0, IQ4_XS[m - 1].1, 128))
-}
-
-/// Rows the generic `glm53_gemv_*` kernels of `ty` take at once. IQ4_XS
-/// takes eight rows only through `g16_gemv_iq4_xs_m*`; without it,
-/// `gemv_dispatch` runs four-row chunks, each row summed as at one row.
-fn generic_gemv_max_rows(ty: GgmlType) -> usize {
-    if gemv_name(ty, GEMV_MAX_ROWS_WIDE).is_ok() {
-        GEMV_MAX_ROWS_WIDE
-    } else {
-        GEMV_MAX_ROWS
-    }
 }
 
 /// Optional env override for Linux `glm53_moe_down_q2_k` rows per subgroup
