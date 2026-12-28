@@ -191,7 +191,8 @@ shader ABI and Borealis/AGX compiler rules.
 
 ### Hardware capability tiers
 
-Startup probes select per-generation kernel families automatically:
+[Vulkan matrix checks](../src/vulkan/matrix.rs) match device shapes and reject
+incompatible SPIR-V before module creation. Startup probes select kernel families automatically:
 
 - **M5 / M5 Ultra (AGX3 NAX, `ctx.matrix_units()`):** `16×16×16`
   cooperative-matrix GEMM (`VK_KHR_cooperative_matrix`), direct INT8-activation
