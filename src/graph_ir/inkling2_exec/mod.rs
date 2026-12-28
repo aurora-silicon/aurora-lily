@@ -1077,7 +1077,11 @@ fn session_peak_for_cfg(
     let (per_tok, resize) = global_kv_bytes_for_cfg(cfg, kv_format);
     let live_rec = recurrent_bytes_for_cfg(cfg, kv_format) as u64;
     let snap_rec = snapshot_bytes_for_cfg(cfg, cfg.window, kv_format) as u64;
-    live_rec + snap_rec * checkpoints as u64 + capacity as u64 * (per_tok + resize)
+    crate::engine::memory::with_snapshots(
+        live_rec.saturating_add((capacity as u64).saturating_mul(per_tok + resize)),
+        snap_rec,
+        checkpoints,
+    )
 }
 
 /// Standalone Inkling 2 Mini execution engine driven by a validated
@@ -1175,7 +1179,11 @@ impl ExecutorMemory for Inkling2GraphExec {
         let rows = capacity_cap(capacity).max(64);
         let live = rows as u64 * self.bytes_per_token() as u64
             + self.live_recurrent_bytes(rows) as u64;
-        live + self.snapshot_bytes(capacity) as u64 * checkpoints as u64
+        crate::engine::memory::with_snapshots(
+            live,
+            self.snapshot_bytes(capacity) as u64,
+            checkpoints,
+        )
     }
 
     /// Resolved attention K/V cache format.
@@ -1474,9 +1482,11 @@ impl Inkling2GraphExec {
         let live_rec = self.recurrent_bytes() as u64;
         let snap_rec = self.snapshot_bytes(self.cfg.window) as u64;
         let resize = self.widest_global_kv_bytes_per_token() as u64;
-        (live_rec
-            + snap_rec * checkpoints as u64
-            + capacity as u64 * (per_tok + resize)) as usize
+        crate::engine::memory::with_snapshots(
+            live_rec.saturating_add((capacity as u64).saturating_mul(per_tok + resize)),
+            snap_rec,
+            checkpoints,
+        ) as usize
     }
 
     /// Peak memory reserve required when rotating sessions up to `max_seq`.

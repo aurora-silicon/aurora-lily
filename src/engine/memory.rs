@@ -485,6 +485,24 @@ impl Limits {
     }
 }
 
+/// Saturate on overflow so a failed estimate never looks like free space
+/// during a fit search. Admission rejects that sentinel before allocating slots.
+pub(crate) fn with_snapshots(live: u64, snapshot: u64, checkpoints: usize) -> u64 {
+    live.saturating_add(snapshot.saturating_mul(checkpoints as u64))
+}
+
+fn admission_size(
+    bytes: Option<u64>,
+    fallback: impl FnOnce() -> usize,
+) -> anyhow::Result<usize> {
+    let n = match bytes {
+        Some(n) => usize::try_from(n)?,
+        None => fallback(),
+    };
+    anyhow::ensure!(n != usize::MAX, "session memory estimate overflow");
+    Ok(n)
+}
+
 impl ExecutionPlan {
     pub fn build<M: LanguageModel>(
         ctx: &MetalContext,
@@ -492,6 +510,10 @@ impl ExecutionPlan {
         scratch: &mut M::Scratch,
         req: ExecutionRequest,
     ) -> anyhow::Result<Self> {
+        let session_bytes =
+            admission_size(model.session_bytes(req.max_seq, req.checkpoints), || {
+                model.bytes_per_token().saturating_mul(req.max_seq)
+            })?;
         let gpu_rows = model.max_batch_rows();
         let slots = req.requested_batch.min(gpu_rows);
         if slots > 1 {
@@ -525,10 +547,7 @@ impl ExecutionPlan {
             reserved,
             gpu_rows,
             rotation_bytes,
-            session_bytes: model
-                .session_bytes(req.max_seq, req.checkpoints)
-                .map(|n| n as usize)
-                .unwrap_or_else(|| model.bytes_per_token().saturating_mul(req.max_seq)),
+            session_bytes,
         };
         let measure =
             || limits.plan(&req, ctx.current_allocated(), model.extra_resident_bytes());

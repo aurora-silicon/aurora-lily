@@ -914,7 +914,11 @@ impl ExecutorMemory for Qwen4ExpGraphExec {
         )
         .unwrap_or(u64::MAX);
         let df_ring = self.dflash2_ring_bytes();
-        base.saturating_add(df_ring.saturating_mul(1 + checkpoints as u64))
+        crate::engine::memory::with_snapshots(
+            base.saturating_add(df_ring),
+            df_ring,
+            checkpoints,
+        )
     }
 
     fn kv_format(&self) -> KvFormat {
@@ -1112,7 +1116,11 @@ impl Qwen4ExpGraphExec {
         )
         .unwrap_or(u64::MAX);
         let df_ring = self.dflash2_ring_bytes();
-        base.saturating_add(df_ring.saturating_mul(1 + checkpoints as u64)) as usize
+        crate::engine::memory::with_snapshots(
+            base.saturating_add(df_ring),
+            df_ring,
+            checkpoints,
+        ) as usize
     }
 
     #[allow(dead_code)]

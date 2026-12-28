@@ -371,7 +371,13 @@ pub(super) fn compute_session_bytes_for(
     let gdn_layers = count(LayerType::LinearAttention);
     let live = caches + gdn_layers * (state + 2 * conv) + 2 * ple + hidden;
     let snapshot = gdn_layers * (state_snap + conv) + ple + hidden;
-    Ok((live + checkpoints * snapshot) as u64)
+    let bytes = crate::engine::memory::with_snapshots(
+        live as u64,
+        snapshot as u64,
+        checkpoints,
+    );
+    ensure!(bytes != u64::MAX, "Qwen4 session memory estimate overflow");
+    Ok(bytes)
 }
 
 pub(super) fn compute_session_peak(
@@ -381,8 +387,9 @@ pub(super) fn compute_session_peak(
     capacity: usize,
     checkpoints: usize,
 ) -> Result<u64> {
-    Ok(compute_session_bytes(cfg, mtp, kv_format, capacity, checkpoints)?
-        + attn_layer_bytes(cfg, kv_format, round_capacity(capacity)?) as u64)
+    compute_session_bytes(cfg, mtp, kv_format, capacity, checkpoints)?
+        .checked_add(attn_layer_bytes(cfg, kv_format, round_capacity(capacity)?) as u64)
+        .context("Qwen4 session growth estimate overflow")
 }
 
 fn compute_longest_context(

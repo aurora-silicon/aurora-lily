@@ -1031,7 +1031,8 @@ pub trait MemoryPolicy: ModelState {
 
     /// GPU bytes one session holds with caches for `capacity` tokens and
     /// `checkpoints` recurrent snapshots, from the model's shapes; `None`
-    /// for architectures that do not compute it.
+    /// for architectures that do not compute it. Report overflow as
+    /// `u64::MAX` so admission fails instead of falling back to a KV estimate.
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> Option<u64> {
         let _ = (capacity, checkpoints);
         None

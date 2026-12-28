@@ -146,7 +146,10 @@ fn run<M: LanguageModel>(path: &Path, speculative: bool, disk: bool) -> Result<(
     // including optional assistants and any non-growing recurrent storage.
     let base = model.session_bytes(128, 0).context("missing session cost")?;
     let saved = model.session_bytes(128, 1).context("missing checkpoint cost")?;
-    ensure!(base > 0 && saved >= base, "invalid session costs {base}, {saved}");
+    ensure!(
+        base > 0 && saved >= base && saved < usize::MAX as u64,
+        "invalid session costs {base}, {saved}"
+    );
     ensure!(!model.kv_format_name().is_empty(), "missing KV format");
     assert_eq!(
         model.expert_cache_slots().is_some(),

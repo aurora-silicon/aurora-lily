@@ -203,3 +203,21 @@ fn dense_ane_keeps_a_ceiling_when_gguf_needs_no_global_limit() {
         Some((17 << 30) - 1_500_000_000)
     );
 }
+
+#[test]
+fn snapshot_estimates_saturate_and_overflow_cannot_pass_admission() {
+    assert_eq!(with_snapshots(10, 3, 2), 16);
+    assert_eq!(with_snapshots(u64::MAX - 2, 1, 1), u64::MAX - 1);
+    assert_eq!(with_snapshots(1, u64::MAX, 0), 1);
+    for bytes in [with_snapshots(u64::MAX - 1, 2, 1), with_snapshots(0, 1 << 63, 2)] {
+        assert_eq!(bytes, u64::MAX);
+        assert!(admission_size(Some(bytes), || panic!("known size")).is_err());
+    }
+}
+
+#[test]
+fn admission_uses_the_fallback_only_for_an_unknown_estimate() {
+    assert_eq!(admission_size(Some(0), || panic!("stateless")).unwrap(), 0);
+    assert_eq!(admission_size(None, || 123).unwrap(), 123);
+    assert!(admission_size(None, || usize::MAX).is_err());
+}

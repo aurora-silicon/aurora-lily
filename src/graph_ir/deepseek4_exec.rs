@@ -1139,7 +1139,7 @@ impl ExecutorMemory for Ds4GraphExec {
     /// snapshots (including DSpark support rings when loaded).
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
         let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
-        session_size(&self.cfg, capacity, checkpoints, support).unwrap_or(0)
+        session_size(&self.cfg, capacity, checkpoints, support).unwrap_or(u64::MAX)
     }
 
     fn kv_format_name(&self) -> &'static str {
@@ -2273,8 +2273,9 @@ impl Ds4GraphExec {
     #[allow(dead_code)]
     pub(crate) fn session_peak(&self, capacity: usize, checkpoints: usize) -> usize {
         let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
-        session_peak_bytes(&self.cfg, capacity, checkpoints, support).unwrap_or(0)
-            as usize
+        session_peak_bytes(&self.cfg, capacity, checkpoints, support)
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(usize::MAX)
     }
 
     /// Peak memory reserve required when rotating sessions up to `max_seq`.
@@ -2300,12 +2301,12 @@ impl Ds4GraphExec {
         let Some(capacity) =
             max_seq.max(64).checked_next_multiple_of(4).and_then(|c| c.checked_mul(2))
         else {
-            return 0;
+            return usize::MAX;
         };
         let support = self.dspark.as_ref().map_or(0, GraphDspark::state_bytes);
         session_peak_bytes(&self.cfg, capacity, checkpoints, support)
             .and_then(|b| usize::try_from(b).ok())
-            .unwrap_or(0)
+            .unwrap_or(usize::MAX)
     }
 
     /// Persistence format tag binding disk snapshots to this checkpoint and

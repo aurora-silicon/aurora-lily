@@ -3012,7 +3012,9 @@ impl LoadedGraph {
     /// `checkpoints` snapshots (KV caches including optional MTP head, GDN
     /// windows/states and verify alternates, MTP `pending_h`, and DFlash2 KV rings).
     pub(crate) fn session_bytes_for(&self, capacity: usize, checkpoints: usize) -> u64 {
-        let cap = capacity.next_multiple_of(4) as u64;
+        let Some(cap) = capacity.checked_next_multiple_of(4) else {
+            return u64::MAX;
+        };
         let mut kv_row_bytes_total = 0u64;
         for &(kvh, hd) in &self.kv_shapes {
             kv_row_bytes_total += kvh as u64 * self.kv_format.row_bytes(hd) as u64;
@@ -3021,7 +3023,7 @@ impl LoadedGraph {
             kv_row_bytes_total +=
                 m.kv_heads as u64 * KvFormat::Bf16.row_bytes(m.head_dim) as u64;
         }
-        let kv = 2 * kv_row_bytes_total * cap;
+        let kv = (2 * kv_row_bytes_total).saturating_mul(cap as u64);
         let mut gdn_conv = 0u64;
         let mut gdn_state = 0u64;
         let mut gdn_state_snap = 0u64;
@@ -3049,10 +3051,12 @@ impl LoadedGraph {
             if self.mtp.is_some() { 4 * self.spec.dims.hidden_size as u64 } else { 0 };
         let df_ring = self.dflash2.as_ref().map_or(0u64, |df| {
             let full_slots = if df.config.has_full_attention() {
-                crate::dflash2::full_ring_slots_for_tokens(
+                let Ok(slots) = crate::dflash2::full_ring_slots_for_tokens(
                     capacity.max(df.config.sliding_window),
-                )
-                .unwrap_or(df.config.ring_slots)
+                ) else {
+                    return u64::MAX;
+                };
+                slots
             } else {
                 df.config.ring_slots
             };
@@ -3062,17 +3066,18 @@ impl LoadedGraph {
                 .map(|w| {
                     let slots =
                         if w.is_some() { df.config.ring_slots } else { full_slots };
-                    2u64 * slots as u64
-                        * df.config.num_key_value_heads as u64
-                        * df.config.head_dim as u64
-                        * 2
+                    (slots as u64).saturating_mul(
+                        4 * df.config.num_key_value_heads as u64
+                            * df.config.head_dim as u64,
+                    )
                 })
-                .sum()
+                .fold(0, u64::saturating_add)
         });
-        kv + 2 * gdn_live
-            + pending
-            + df_ring
-            + checkpoints as u64 * (gdn_snap + pending + df_ring)
+        crate::engine::memory::with_snapshots(
+            kv.saturating_add(2 * gdn_live + pending).saturating_add(df_ring),
+            (gdn_snap + pending).saturating_add(df_ring),
+            checkpoints,
+        )
     }
 
     /// Under `--memory-limit-gb`: binary searches the longest context whose

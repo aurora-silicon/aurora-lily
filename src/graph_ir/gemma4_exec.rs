@@ -239,9 +239,15 @@ fn session_bytes_with_ring(
             .map(|il| 2 * (cfg.k_cache_width(il) + cfg.kv_width(il)))
             .sum()
     };
-    (per_row(false) * capacity
-        + per_row(true) * (swa_ring_slots + checkpoints * cfg.window)
-        + 4 * cfg.hidden * (1 + checkpoints)) as u64
+    let global = per_row(false) as u64;
+    let ring = per_row(true) as u64;
+    let hidden = (4 * cfg.hidden) as u64;
+    let live = global
+        .saturating_mul(capacity as u64)
+        .saturating_add(ring.saturating_mul(swa_ring_slots as u64))
+        .saturating_add(hidden);
+    let snapshot = ring.saturating_mul(cfg.window as u64).saturating_add(hidden);
+    crate::engine::memory::with_snapshots(live, snapshot, checkpoints)
 }
 
 /// Peak GPU bytes of one session on its way to `capacity` tokens, counting the
@@ -258,7 +264,7 @@ fn session_peak_with_ring(
         .max()
         .unwrap_or(0);
     session_bytes_with_ring(cfg, capacity, checkpoints, swa_ring_slots)
-        + (2 * widest * capacity) as u64
+        .saturating_add((2 * widest as u64).saturating_mul(capacity as u64))
 }
 
 /// Widest row width an int8 `q8x` activation buffer must hold.
