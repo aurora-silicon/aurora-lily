@@ -28,16 +28,18 @@ use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
 use crate::weights::{GgufLinear, LinearWeights, Loader, QuantMode, QuantWeights};
 
+mod experts;
 mod forward;
 mod load;
 mod mtp;
+mod projection;
+mod recurrent;
 mod spec;
 
+use experts::{gguf_moe_down_supports, gguf_moe_gate_up_supports};
 #[cfg(target_os = "linux")]
 use forward::match_dense_attn_at;
-use forward::{
-    dequant_affine_row_into, gguf_moe_down_supports, gguf_moe_gate_up_supports,
-};
+use projection::dequant_affine_row_into;
 
 /// Default prompt prefill chunk cap on unconstrained matrix-unit GPUs,
 /// matching [`crate::qwen36::Qwen36Model::PREFILL_ROWS`] so 1024–2048 token

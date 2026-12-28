@@ -35,6 +35,9 @@ for its loaded layout. The adapter applies the common 1 MiB minimum, takes
 expert statistics and capacity from the same cache, and reports or warms the
 same n-gram table. The generic runner keeps its KV-only floor. Exact schedules
 use a 256-token session unless their executor specifies a different minimum.
+A failed size calculation saturates at `u64::MAX` during fit searches and
+fails admission before slot allocation. Only an unknown cost (`None`) uses
+the bytes-per-token fallback.
 
 `GraphModel` (`src/graph_ir/`) is the single, default, unified generation
 engine registered in `generation_backends!` (`src/registry.rs`). It combines
@@ -153,6 +156,11 @@ declarative `ModelGraphSpec` (`schema_version = 1`):
 - `graph_ir::runner`: loads and executes any validated `ModelGraphSpec` on
   Lily's Vulkan (and optional ANE token/channel-split) kernels (`--verify-gpu`
   runs a finite-logit smoke test under the instance lock).
+  [Forward execution](../src/graph_ir/runner/forward.rs) owns pass ordering.
+  [Projections](../src/graph_ir/runner/projection.rs) pair scratch requirements
+  with device and host routes. [Experts](../src/graph_ir/runner/experts.rs)
+  and [Gated DeltaNet](../src/graph_ir/runner/recurrent.rs) consume those
+  same routes.
 - `graph_ir::engine`: implements `GraphModel` (`ARCH = "graph_ir"`), uniting
   preset executors, generic `LoadedGraph`, multimodal towers
   (`src/graph_ir/vision.rs`: Qwen4 3-axis M-RoPE vision, Gemma 4 vision/audio,

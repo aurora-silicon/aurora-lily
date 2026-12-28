@@ -3,7 +3,7 @@
 
 #[cfg(target_os = "linux")]
 use super::forward::find_dense_ffn_qweights;
-use super::forward::{linear_uses_gpu_for, qweight_route};
+use super::projection::{linear_uses_gpu_for, qweight_route};
 use super::*;
 
 /// Resolves the attention K/V cache format for the generic GraphIR runner

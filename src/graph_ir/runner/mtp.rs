@@ -1,7 +1,8 @@
 //! Companion Qwen3.5/3.6 MTP drafter input assembly, hidden-state
 //! encoding, draft head projection, and verify-block handoff.
 
-use super::forward::{dispatch_fused_linear_pass, dispatch_linear_pass, run_moe_block};
+use super::experts::run_moe_block;
+use super::projection::{dispatch_fused_linear_pass, dispatch_linear_pass};
 use super::*;
 
 impl LoadedGraph {
