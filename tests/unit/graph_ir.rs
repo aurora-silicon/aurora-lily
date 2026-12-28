@@ -1427,6 +1427,7 @@ fn graph_model_serves_synthetic_mlx_checkpoint() {
     assert!(!model.can_trim_drafts(1));
     assert!(model.supports_sampled_copy());
     assert_eq!(model.session_bytes(usize::MAX, 0), Some(u64::MAX));
+    assert_eq!(model.rotation_reserve(usize::MAX, 0), None);
     assert_eq!(model.default_mtp_drafts(&ctx), 2);
 
     let mut state = model.new_state(&ctx, 16).expect("new_state");

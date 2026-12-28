@@ -1059,6 +1059,9 @@ impl Scheduling for GraphModel {
             generic: |graph| graph.rotation_reserve(max_seq, checkpoints),
             other: |exec| Some(exec.rotation_reserve_with_checkpoints(max_seq, checkpoints))
         )
+        // Rotation can require more space than an admissible single session.
+        // An unrepresentable reserve makes rotation unavailable.
+        .filter(|&bytes| bytes != usize::MAX)
     }
 
     fn resize_session_slots(

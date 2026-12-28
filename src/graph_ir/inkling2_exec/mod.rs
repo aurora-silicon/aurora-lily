@@ -124,7 +124,7 @@ pub(crate) const LOOKAHEAD: usize = 8;
 const ATTN_SPLIT_MAX_ROWS: usize = 8;
 
 fn capacity_cap(context: usize) -> usize {
-    (context + LOOKAHEAD).min(MAX_SEQ)
+    context.saturating_add(LOOKAHEAD).min(MAX_SEQ)
 }
 
 /// Parses `LILY_KV_CACHE` (`q8`, `bf16`, `nvfp4`) if set.
@@ -1078,7 +1078,9 @@ fn session_peak_for_cfg(
     let live_rec = recurrent_bytes_for_cfg(cfg, kv_format) as u64;
     let snap_rec = snapshot_bytes_for_cfg(cfg, cfg.window, kv_format) as u64;
     crate::engine::memory::with_snapshots(
-        live_rec.saturating_add((capacity as u64).saturating_mul(per_tok + resize)),
+        live_rec.saturating_add(
+            (capacity as u64).saturating_mul(per_tok.saturating_add(resize)),
+        ),
         snap_rec,
         checkpoints,
     )
@@ -1177,8 +1179,9 @@ impl ExecutorMemory for Inkling2GraphExec {
     /// snapshots.
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
         let rows = capacity_cap(capacity).max(64);
-        let live = rows as u64 * self.bytes_per_token() as u64
-            + self.live_recurrent_bytes(rows) as u64;
+        let live = (rows as u64)
+            .saturating_mul(self.bytes_per_token() as u64)
+            .saturating_add(self.live_recurrent_bytes(rows) as u64);
         crate::engine::memory::with_snapshots(
             live,
             self.snapshot_bytes(capacity) as u64,
@@ -1483,7 +1486,9 @@ impl Inkling2GraphExec {
         let snap_rec = self.snapshot_bytes(self.cfg.window) as u64;
         let resize = self.widest_global_kv_bytes_per_token() as u64;
         crate::engine::memory::with_snapshots(
-            live_rec.saturating_add((capacity as u64).saturating_mul(per_tok + resize)),
+            live_rec.saturating_add(
+                (capacity as u64).saturating_mul(per_tok.saturating_add(resize)),
+            ),
             snap_rec,
             checkpoints,
         ) as usize

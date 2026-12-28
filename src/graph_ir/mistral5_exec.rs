@@ -2911,7 +2911,10 @@ impl ExecutorMemory for Mistral5GraphExec {
     /// recurrent snapshots.
     fn session_bytes(&self, capacity: usize, checkpoints: usize) -> u64 {
         capacity.saturating_mul(self.bytes_per_token()).saturating_add(
-            1usize.saturating_add(checkpoints).saturating_mul(self.state_words() * 4),
+            1usize
+                .saturating_add(checkpoints)
+                .saturating_mul(self.state_words())
+                .saturating_mul(4),
         ) as u64
     }
 
@@ -3230,7 +3233,7 @@ impl Mistral5GraphExec {
         let cap_limit = self.context;
         let capacity =
             max_seq.saturating_add(ROWS).saturating_mul(2).max(64).min(cap_limit);
-        let widest_kv = 256 * 4 * capacity;
+        let widest_kv = capacity.saturating_mul(256 * 4);
         (self.session_bytes(capacity, checkpoints) as usize).saturating_add(widest_kv)
     }
 

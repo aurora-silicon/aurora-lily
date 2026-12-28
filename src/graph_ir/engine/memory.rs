@@ -31,7 +31,7 @@ pub(in crate::graph_ir) trait ExecutorMemory {
     /// Match the short-session admission probe unless the model needs a
     /// different minimum (e.g. a fixed ring or multiple recurrent copies).
     fn cache_budget_floor(&self) -> usize {
-        self.session_bytes(256, 0) as usize
+        usize::try_from(self.session_bytes(256, 0)).unwrap_or(usize::MAX)
     }
 
     fn expert_cache(&self) -> Option<&ExpertCache> {

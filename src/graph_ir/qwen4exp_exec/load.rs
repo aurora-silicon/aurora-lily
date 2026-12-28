@@ -349,7 +349,7 @@ pub(super) fn compute_session_bytes_for(
     let count =
         |kind: LayerType| cfg.layer_types.iter().filter(|t| **t == kind).count();
     let attn_layers = count(LayerType::FullAttention) + usize::from(mtp);
-    let caches = attn_layers * attn_layer_bytes(cfg, kv_format, capacity);
+    let caches = attn_layers.saturating_mul(attn_layer_bytes(cfg, kv_format, capacity));
     let state = cfg.linear_num_value_heads
         * GDN_HEAD_DIM
         * GDN_HEAD_DIM
@@ -369,8 +369,16 @@ pub(super) fn compute_session_bytes_for(
         .map_or(0, |p| cfg.hc_width() * p.conv_state_len() * DType::BF16.size());
     let hidden = if mtp { cfg.hc_width() * DType::BF16.size() } else { 0 };
     let gdn_layers = count(LayerType::LinearAttention);
-    let live = caches + gdn_layers * (state + 2 * conv) + 2 * ple + hidden;
-    let snapshot = gdn_layers * (state_snap + conv) + ple + hidden;
+    let live = caches
+        .saturating_add(
+            gdn_layers.saturating_mul(state.saturating_add(conv.saturating_mul(2))),
+        )
+        .saturating_add(ple.saturating_mul(2))
+        .saturating_add(hidden);
+    let snapshot = gdn_layers
+        .saturating_mul(state_snap.saturating_add(conv))
+        .saturating_add(ple)
+        .saturating_add(hidden);
     let bytes = crate::engine::memory::with_snapshots(
         live as u64,
         snapshot as u64,

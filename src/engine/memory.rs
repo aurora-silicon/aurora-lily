@@ -514,6 +514,10 @@ impl ExecutionPlan {
             admission_size(model.session_bytes(req.max_seq, req.checkpoints), || {
                 model.bytes_per_token().saturating_mul(req.max_seq)
             })?;
+        let floor = model
+            .cache_budget_floor()
+            .unwrap_or_else(|| budget_floor(model.kv_format()));
+        anyhow::ensure!(floor != usize::MAX, "session cache floor overflow");
         let gpu_rows = model.max_batch_rows();
         let slots = req.requested_batch.min(gpu_rows);
         if slots > 1 {
@@ -540,9 +544,7 @@ impl ExecutionPlan {
         let limits = Limits {
             working_set,
             paged: model.paged_storage_bytes(),
-            floor: model
-                .cache_budget_floor()
-                .unwrap_or_else(|| budget_floor(model.kv_format())),
+            floor,
             limit,
             reserved,
             gpu_rows,

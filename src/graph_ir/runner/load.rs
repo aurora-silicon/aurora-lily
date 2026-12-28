@@ -3017,13 +3017,17 @@ impl LoadedGraph {
         };
         let mut kv_row_bytes_total = 0u64;
         for &(kvh, hd) in &self.kv_shapes {
-            kv_row_bytes_total += kvh as u64 * self.kv_format.row_bytes(hd) as u64;
+            kv_row_bytes_total = kv_row_bytes_total.saturating_add(
+                (kvh as u64).saturating_mul(self.kv_format.row_bytes(hd) as u64),
+            );
         }
         if let Some(m) = &self.mtp {
-            kv_row_bytes_total +=
-                m.kv_heads as u64 * KvFormat::Bf16.row_bytes(m.head_dim) as u64;
+            kv_row_bytes_total = kv_row_bytes_total.saturating_add(
+                (m.kv_heads as u64)
+                    .saturating_mul(KvFormat::Bf16.row_bytes(m.head_dim) as u64),
+            );
         }
-        let kv = (2 * kv_row_bytes_total).saturating_mul(cap as u64);
+        let kv = kv_row_bytes_total.saturating_mul(2).saturating_mul(cap as u64);
         let mut gdn_conv = 0u64;
         let mut gdn_state = 0u64;
         let mut gdn_state_snap = 0u64;
@@ -3034,19 +3038,21 @@ impl LoadedGraph {
             } else {
                 0
             };
-            gdn_conv += 4 * (conv_taps * qkv_dim) as u64 + conv_bf16;
+            gdn_conv = gdn_conv
+                .saturating_add(4 * (conv_taps * qkv_dim) as u64)
+                .saturating_add(conv_bf16);
             let st_bytes = 4 * (vh * hd * hd) as u64;
-            gdn_state += st_bytes;
-            gdn_state_snap += match self.cached_states {
+            gdn_state = gdn_state.saturating_add(st_bytes);
+            gdn_state_snap = gdn_state_snap.saturating_add(match self.cached_states {
                 crate::kernels::state_codec::CachedStates::Exact => st_bytes,
                 crate::kernels::state_codec::CachedStates::Int8 => {
                     crate::kernels::state_codec::state_codec_layer_bytes(vh * hd, hd)
                         as u64
                 }
-            };
+            });
         }
-        let gdn_live = gdn_conv + gdn_state;
-        let gdn_snap = gdn_conv + gdn_state_snap;
+        let gdn_live = gdn_conv.saturating_add(gdn_state);
+        let gdn_snap = gdn_conv.saturating_add(gdn_state_snap);
         let pending =
             if self.mtp.is_some() { 4 * self.spec.dims.hidden_size as u64 } else { 0 };
         let df_ring = self.dflash2.as_ref().map_or(0u64, |df| {
@@ -3074,8 +3080,10 @@ impl LoadedGraph {
                 .fold(0, u64::saturating_add)
         });
         crate::engine::memory::with_snapshots(
-            kv.saturating_add(2 * gdn_live + pending).saturating_add(df_ring),
-            (gdn_snap + pending).saturating_add(df_ring),
+            kv.saturating_add(gdn_live.saturating_mul(2))
+                .saturating_add(pending)
+                .saturating_add(df_ring),
+            gdn_snap.saturating_add(pending).saturating_add(df_ring),
             checkpoints,
         )
     }
@@ -3129,9 +3137,11 @@ impl LoadedGraph {
         if self.memory_limit.is_some() {
             return None;
         }
-        let need = max_seq + self.verify_max_drafts + 2;
-        let capacity =
-            (2 * need).next_multiple_of(4).min(capacity_cap(self.context_cap));
+        let need = max_seq.checked_add(self.verify_max_drafts)?.checked_add(2)?;
+        let capacity = need
+            .checked_mul(2)?
+            .checked_next_multiple_of(4)?
+            .min(capacity_cap(self.context_cap));
         usize::try_from(self.session_bytes_for(capacity, checkpoints)).ok()
     }
 

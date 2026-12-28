@@ -127,7 +127,7 @@ fn chain_min_prob() -> f32 {
 /// Maximum KV cache capacity (rounded down to a multiple of 4) for `context`,
 /// reserving [`LOOKAHEAD`] speculative verification rows.
 pub(crate) fn capacity_cap(context: usize) -> usize {
-    (context + LOOKAHEAD).min(attention::MAX_SEQ) / 4 * 4
+    context.saturating_add(LOOKAHEAD).min(attention::MAX_SEQ) / 4 * 4
 }
 
 /// Whether a draft may be proposed for the token at `p`: its verify pass feeds

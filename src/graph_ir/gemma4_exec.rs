@@ -120,7 +120,7 @@ const PROMPT_RUN_POLICY: PrefillPolicy = PrefillPolicy::KeepContext(16384);
 
 /// Rows a state of `context` tokens may grow to with default narrow lookahead.
 fn capacity_cap(context: usize) -> usize {
-    (context + MAX_ROWS).min(MAX_SEQ)
+    context.saturating_add(MAX_ROWS).min(MAX_SEQ)
 }
 
 /// Drafts a verify pass from position `pos` may carry within `max_capacity`.
@@ -236,12 +236,14 @@ fn session_bytes_with_ring(
     let per_row = |swa: bool| -> usize {
         (0..cfg.n_kv_layers())
             .filter(|&il| cfg.swa[il] == swa)
-            .map(|il| 2 * (cfg.k_cache_width(il) + cfg.kv_width(il)))
-            .sum()
+            .map(|il| {
+                cfg.k_cache_width(il).saturating_add(cfg.kv_width(il)).saturating_mul(2)
+            })
+            .fold(0, usize::saturating_add)
     };
     let global = per_row(false) as u64;
     let ring = per_row(true) as u64;
-    let hidden = (4 * cfg.hidden) as u64;
+    let hidden = 4u64.saturating_mul(cfg.hidden as u64);
     let live = global
         .saturating_mul(capacity as u64)
         .saturating_add(ring.saturating_mul(swa_ring_slots as u64))
@@ -260,11 +262,12 @@ fn session_peak_with_ring(
 ) -> u64 {
     let widest = (0..cfg.n_kv_layers())
         .filter(|&il| !cfg.swa[il])
-        .map(|il| cfg.k_cache_width(il) + cfg.kv_width(il))
+        .map(|il| cfg.k_cache_width(il).saturating_add(cfg.kv_width(il)))
         .max()
         .unwrap_or(0);
-    session_bytes_with_ring(cfg, capacity, checkpoints, swa_ring_slots)
-        .saturating_add((2 * widest as u64).saturating_mul(capacity as u64))
+    session_bytes_with_ring(cfg, capacity, checkpoints, swa_ring_slots).saturating_add(
+        2u64.saturating_mul(widest as u64).saturating_mul(capacity as u64),
+    )
 }
 
 /// Widest row width an int8 `q8x` activation buffer must hold.
@@ -721,7 +724,8 @@ impl Gemma4GraphExec {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Gemma4GraphState> {
-        let max_capacity = (self.context_cap + self.verify_max_rows).min(MAX_SEQ);
+        let max_capacity =
+            self.context_cap.saturating_add(self.verify_max_rows).min(MAX_SEQ);
         let cap = capacity.max(1).min(max_capacity);
         let plans = self.state_plans();
         if let Some(cache) = &self.expert_cache {
@@ -829,9 +833,9 @@ impl Gemma4GraphExec {
         max_seq: usize,
         checkpoints: usize,
     ) -> usize {
-        let cap_limit = (self.context_cap + self.verify_max_rows).min(MAX_SEQ);
-        let capacity =
-            (max_seq + MAX_ROWS).min(MAX_SEQ).saturating_mul(2).max(64).min(cap_limit);
+        let cap_limit =
+            self.context_cap.saturating_add(self.verify_max_rows).min(MAX_SEQ);
+        let capacity = capacity_cap(max_seq).saturating_mul(2).max(64).min(cap_limit);
         self.session_peak(capacity, checkpoints)
     }
 
