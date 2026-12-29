@@ -40,6 +40,7 @@
 //! needs `Authorization: Bearer <key>`.
 
 mod admission;
+pub mod anthropic;
 pub mod api;
 pub mod batch;
 pub mod dashboard;
@@ -939,6 +940,7 @@ fn relay(
     http11: bool,
     rx: Receiver<Out>,
     cancelled: Arc<AtomicBool>,
+    mut reply: Option<anthropic::Reply>,
 ) {
     let watched = http::Watched::new(stream, http11, cancelled.clone());
     let (status, content_type) = match rx.recv() {
@@ -965,7 +967,10 @@ fn relay(
     };
     while let Ok(message) = rx.recv() {
         match message {
-            Out::Body(bytes) => {
+            Out::Body(mut bytes) => {
+                if let Some(reply) = &mut reply {
+                    bytes = reply.translate(&bytes);
+                }
                 if response.write_chunk(&bytes).is_err() {
                     // Keep draining so the engine's sends never block.
                     for _ in rx.iter() {}
@@ -3819,7 +3824,13 @@ fn handle(front: &Front, stream: TcpStream) {
                 "data": [{"id": front.model_id, "object": "model", "created": 0, "owned_by": "lily"}]
             }),
         ),
-        ("POST", "/v1/chat/completions" | "/v1/completions") => {
+        (
+            "POST",
+            "/v1/chat/completions"
+            | "/v1/completions"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens",
+        ) => {
             // What can refuse the request without its body comes before the
             // body is read, parsed, rendered and tokenized.
             match state {
@@ -3876,18 +3887,25 @@ fn handle(front: &Front, stream: TcpStream) {
             // One look at the runtime settings for the whole request: a
             // change made while it runs never reaches it.
             let snapshot = front.shared.settings.snapshot();
-            let prepared = if path == "/v1/chat/completions" {
-                serde_json::from_slice::<api::ChatRequest>(&request.body)
-                    .context("parsing the chat request")
-                    .and_then(|r| {
-                        api::prepare_chat(
-                            r,
-                            front.shared.generator.tokenizer(),
-                            &snapshot.defaults,
-                            front.max_seq,
-                            &front.images,
-                        )
+            let messages_route = path.starts_with("/v1/messages");
+            let prepared = if path != "/v1/completions" {
+                let chat = if messages_route {
+                    anthropic::chat_request(&request.body).and_then(|chat| {
+                        Ok(serde_json::from_value::<api::ChatRequest>(chat)?)
                     })
+                } else {
+                    serde_json::from_slice::<api::ChatRequest>(&request.body)
+                        .map_err(Into::into)
+                };
+                chat.context("parsing the chat request").and_then(|r| {
+                    api::prepare_chat(
+                        r,
+                        front.shared.generator.tokenizer(),
+                        &snapshot.defaults,
+                        front.max_seq,
+                        &front.images,
+                    )
+                })
             } else {
                 serde_json::from_slice::<api::CompletionRequest>(&request.body)
                     .context("parsing the completion request")
@@ -3914,6 +3932,11 @@ fn handle(front: &Front, stream: TcpStream) {
                     return;
                 }
             };
+            if path == "/v1/messages/count_tokens" {
+                let count = json!({"input_tokens": prepared.prompt.len()});
+                send_json(stream, 200, &count);
+                return;
+            }
             prepared.prepare_secs = prepare_started.elapsed().as_secs_f64();
             if let Some(asked) = prepared.clamped_from {
                 eprintln!(
@@ -3924,6 +3947,8 @@ fn handle(front: &Front, stream: TcpStream) {
                     front.max_seq
                 );
             }
+            let reply = messages_route
+                .then(|| anthropic::Reply::new(prepared.prompt.len(), prepared.stream));
             let (tx, rx) = mpsc::channel();
             let cancelled = Arc::new(AtomicBool::new(false));
             let job = Job {
@@ -3947,7 +3972,7 @@ fn handle(front: &Front, stream: TcpStream) {
                 return;
             }
             match front.jobs.try_send(Cmd::Job(Box::new(job))) {
-                Ok(()) => relay(stream, request.http11, rx, cancelled),
+                Ok(()) => relay(stream, request.http11, rx, cancelled, reply),
                 Err(TrySendError::Full(_)) => {
                     queue.left();
                     refuse(
@@ -4044,6 +4069,8 @@ fn is_api_route(path: &str) -> bool {
             | "/v1/chat/completions"
             | "/v1/completions"
             | "/v1/embeddings"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens"
     )
 }
 
@@ -4103,9 +4130,15 @@ fn api_guard(
     path: &str,
     gate: &ApiGate<'_>,
 ) -> Result<(), (u16, &'static str)> {
-    let keyed = gate
-        .api_key
-        .is_some_and(|key| bearer_matches(request.header("Authorization"), key));
+    // Anthropic's clients send their key as `x-api-key`. A browser attaches
+    // neither header by itself.
+    let keyed = gate.api_key.is_some_and(|key| {
+        bearer_matches(request.header("Authorization"), key)
+            || (path.starts_with("/v1/messages")
+                && request.header("x-api-key").is_some_and(|given| {
+                    bearer_matches(Some(&format!("Bearer {given}")), key)
+                }))
+    });
     if gate.loopback_listener
         && !keyed
         && !api_host_allowed(request.header("Host"), gate)

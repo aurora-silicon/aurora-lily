@@ -116,6 +116,30 @@ reused token count is reported to every client. Run one server per
 principal (and keep the API key to the one user) rather than sharing one
 between parties that must be kept apart.
 
+## Anthropic Messages
+
+`POST /v1/messages` (streaming or not) and `POST /v1/messages/count_tokens`
+speak the Anthropic Messages API, for clients such as Claude Code. A request is
+translated into a chat request, so sessions, speculation, limits and the
+sections above apply to it unchanged.
+
+```sh
+ANTHROPIC_BASE_URL=http://127.0.0.1:8000 ANTHROPIC_API_KEY=local \
+ANTHROPIC_MODEL=local ANTHROPIC_DEFAULT_HAIKU_MODEL=local \
+CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 claude --permission-mode manual
+```
+
+- `CLAUDE_CODE_MAX_CONTEXT_TOKENS` tells Claude Code the real context; give it
+  the server's `--max-seq`. It assumes 1M for a model it does not know.
+- With `--api-key-file`, the key is accepted as `x-api-key` or as a bearer.
+- Claude Code's auto mode needs a server-side review that lily does not
+  provide; use another permission mode.
+- Text, images (base64), tools, tool results and thinking are translated.
+  Server tools such as web search are dropped from the request. Documents and
+  image URLs are refused.
+- A reply that ends at a `stop_sequences` string reports `end_turn`.
+- `thinking.budget_tokens` is ignored; the server's thinking budgets apply.
+
 ## The dashboard
 
 `http://127.0.0.1:8000/` (the `--bind` address) serves a dashboard built into
