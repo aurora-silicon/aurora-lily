@@ -462,7 +462,9 @@ available bytes to whole expert slots, `SlotPolicy::grow_borrowed` /
 `shrink_borrowed` expands and shrinks trailing borrowed slots under a
 busy-tick guard without eroding base pinned slots, and `ExpertBorrowManager`
 deterministically reclaims borrowed slots before KV cache growth or vision
-tower passes.
+tower passes. A Qwen4 GGUF without DFlash2 or a vision tower lends whole layers
+instead, in buffers of their own that are freed when the KV caches grow
+(`src/experts/expert_cache/lend.rs`).
 
 ## The session cache
 

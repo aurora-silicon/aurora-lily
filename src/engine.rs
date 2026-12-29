@@ -993,6 +993,12 @@ pub trait MemoryPolicy: ModelState {
         0
     }
 
+    /// Bytes of `ctx.current_allocated()` that sessions get back as they grow
+    /// (an expert cache's loan of idle KV memory).
+    fn lent_bytes(&self) -> usize {
+        0
+    }
+
     /// The GPU buffers that hold the model's weights (the vision tower's and
     /// the draft head's included), without an expert cache's slab and slot
     /// tables, weights served from the page cache, or anything allocated

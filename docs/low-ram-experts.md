@@ -84,6 +84,9 @@ Environment and CLI controls:
   before it runs the resident ones (for A/B measurements).
 - `LILY_EXPERT_LOOKAHEAD=<N>`: experts of the next layer predicted per row and
   read ahead in GGUF decode (default: as many as a row routes to; `0` off).
+- `LILY_EXPERT_LEND=0`: keep the KV memory a Qwen4 GGUF session does not use yet
+  idle instead of lending it to the experts (default on, see
+  [below](#idle-kv-memory-of-a-qwen4-gguf)).
 
 ## Architecture (`src/experts/`)
 
@@ -155,6 +158,54 @@ idle headroom (`src/experts/expert_cache/plan.rs`):
   pinned slots.
 - `ExpertBorrowManager` deterministically reclaims borrowed slots before KV
   cache growth or vision tower passes run.
+
+These slots are part of a slab that is allocated whole, so they move no memory.
+
+### Idle KV memory of a Qwen4 GGUF
+
+A Qwen4 GGUF load plans memory for its longest context, and a session allocates
+its KV caches in steps of 8 192 tokens. `ExpertLender`
+(`src/experts/expert_cache/lend.rs`) puts experts in the difference:
+
+- **A block** is a buffer of its own with a slot for every expert of one layer.
+  The kernels take the address of a layer's stacks and its slot table per
+  dispatch, so a layer that has a block costs the GPU nothing extra. No shader
+  knows of it, and there is no sparse binding.
+- **Lending** happens at the start of a prefill, layer by layer, in the order of
+  how often the experts the slab leaves on disk are used. The layer's resident
+  experts are copied to the block, the rest are read when they are routed to,
+  and its slab slots go to the layers that stay. Two growth steps stay free.
+- **Taking back** happens before the KV caches grow or a new session allocates,
+  last lent first and only as many blocks as needed: the GPU comes to rest, the
+  layer's most used experts are copied back to the slab, its passes read the slab
+  again, and the buffer is freed. The layer gets back every pinned slot it gave
+  up. Its other experts take only slots that the last pass did not use. Verify
+  passes encoded ahead are dropped and encoded again, because they name the
+  buffers as they were.
+
+What the process has allocated on the device is the only account. While a layer
+has a block it stays within the weights, the scratch and one session at the
+longest context, which is what the load planned within `--memory-limit-gb`. So
+whatever is allocated later asks for room first: session checkpoints, also those
+restored from disk, the wider scratch of a long copy burst, and the logits of a
+prefill that returns them all. The checkpoints the load planned for take no
+block. Those of further sessions do. Only the buffers for the parameters of a
+pass do not ask. They start at 1 MiB for each pass in flight, and the next
+request for room counts them.
+
+How much there is to lend follows from the context the load settled on and the
+size of a layer. A block is lent whole, so a short context or a large quant can
+leave room for none; the log names each change and the time it took (`expert
+cache: N layers lent idle KV memory`).
+
+A load lends only with a memory limit, given or automatic, and it does not use
+the logical slots above. Nothing is lent, and those slots stay as they are, with
+
+- DFlash2, whose rings are allocated after the load;
+- a vision tower, whose scratch is allocated with the first image and is in no
+  budget. An `mmproj` found beside the checkpoint counts; `--vision off` leaves
+  it out;
+- `LILY_EXPERT_LEND=0`.
 
 ### The read threads
 

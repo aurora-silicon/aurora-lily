@@ -63,6 +63,7 @@ use crate::engine::{
     BatchRow, Draw, LoadOptions, PrefixVisitor, Segment, VisionMode, VisionTower,
     checkpoint, expect_layout_end, rows, scheduling,
 };
+use crate::experts::expert_cache::lend::{ExpertLender, LendableMoe, lending_enabled};
 use crate::experts::expert_cache::{ExpertCache, ExpertCacheBuilder};
 use crate::experts::expert_prefetch::PrefetchSetup;
 use crate::experts::expert_store::{
@@ -820,7 +821,7 @@ struct LayerW {
     attn_hc: HcW,
     mixer: MixerW,
     mlp_hc: HcW,
-    ffn: Box<MoeWeights>,
+    ffn: LendableMoe,
 }
 
 impl LayerW {
@@ -849,7 +850,7 @@ impl LayerW {
                 &mut a.indexer.qk_proj,
             ]),
         }
-        let f = &mut *self.ffn;
+        let f = self.ffn.home_mut();
         out.extend([
             &mut f.gate,
             &mut f.shared_gate,
@@ -1331,6 +1332,21 @@ impl Qwen4ExpGraphExec {
         )
     }
 
+    /// GPU bytes of one checkpoint of a session.
+    fn snapshot_bytes(&self) -> u64 {
+        self.session_bytes(1, 1).saturating_sub(self.session_bytes(1, 0))
+    }
+
+    /// Has to come before every GPU allocation after the load that is no KV
+    /// cache: the experts may hold the memory
+    /// ([`ExpertLender::make_room_beside`]).
+    pub(super) fn make_room(&self, ctx: &MetalContext, bytes: u64) -> Result<()> {
+        match self.expert_cache.as_ref().and_then(ExpertCache::lender) {
+            Some(lender) => lender.make_room_beside(ctx, bytes),
+            None => Ok(()),
+        }
+    }
+
     pub(crate) fn read_snapshot(
         &self,
         ctx: &MetalContext,
@@ -1338,6 +1354,7 @@ impl Qwen4ExpGraphExec {
     ) -> Result<Qwen4ExpGraphSnapshot> {
         let cfg = &self.cfg;
         let pos = checkpoint::read_position(r, MAX_SEQ)?;
+        self.make_room(ctx, self.snapshot_bytes())?;
         let heads = cfg.linear_num_value_heads;
         let c = cfg.gdn_conv_channels();
         let kd = cfg.linear_conv_kernel_dim;
@@ -1428,6 +1445,10 @@ impl Qwen4ExpGraphExec {
     ) -> Result<Qwen4ExpGraphState> {
         let max_capacity = self.context_cap.min(MAX_SEQ);
         let capacity = round_capacity(capacity.max(1).min(max_capacity))?;
+        let lender = self.expert_cache.as_ref().and_then(ExpertCache::lender);
+        if let Some(lender) = lender {
+            lender.make_room(ctx, self.session_bytes(capacity, 0))?;
+        }
         let cfg = &self.cfg;
         let c = cfg.gdn_conv_channels();
         let kd = cfg.linear_conv_kernel_dim;
@@ -1541,6 +1562,8 @@ impl Qwen4ExpGraphExec {
             kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
             ratio,
+            lender: lender.cloned(),
+            snapshot_bytes: self.snapshot_bytes(),
         })
     }
 
@@ -1549,6 +1572,8 @@ impl Qwen4ExpGraphExec {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Qwen4ExpGraphScratch> {
+        // The load planned one, allocated before anything is lent.
+        self.make_room(ctx, u64::MAX)?;
         Qwen4ExpGraphScratch::new(ctx, self, capacity)
     }
 
@@ -1557,6 +1582,7 @@ impl Qwen4ExpGraphExec {
         ctx: &MetalContext,
         capacity: usize,
     ) -> Result<Qwen4ExpGraphBatchScratch> {
+        self.make_room(ctx, u64::MAX)?;
         Qwen4ExpGraphBatchScratch::new(ctx, self, capacity)
     }
 }
@@ -1572,3 +1598,7 @@ mod layer_major_tests;
 #[cfg(test)]
 #[path = "../../../tests/unit/graph_ir/qwen4exp_trunk_reduction.rs"]
 mod trunk_reduction_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_lend.rs"]
+mod lend_tests;

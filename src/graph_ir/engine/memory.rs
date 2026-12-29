@@ -122,6 +122,11 @@ impl MemoryPolicy for GraphModel {
         dispatch_backend!(&self.backend, |exec| exec.extra_resident_bytes())
     }
 
+    fn lent_bytes(&self) -> usize {
+        let lender = self.expert_cache().and_then(ExpertCache::lender);
+        lender.map_or(0, |lender| lender.lent_bytes())
+    }
+
     fn planned_memory(&self) -> Option<u64> {
         dispatch_backend!(&self.backend, |exec| exec.planned_memory())
     }

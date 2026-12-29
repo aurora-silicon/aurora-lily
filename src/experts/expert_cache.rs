@@ -69,8 +69,10 @@ use crate::metal::{
 use crate::tensor::{DType, Tensor};
 use crate::weights::QuantWeights;
 
+pub(crate) mod lend;
 pub(crate) mod plan;
 
+use lend::{ExpertLender, LentLayer};
 use plan::BorrowPlan;
 
 /// Outcome of a dynamic borrow expand or pressure-triggered shrink step.
@@ -301,13 +303,25 @@ pub(crate) struct BorrowInit {
 
 enum BorrowControl {
     Expand,
-    PrepareKv { new_kv_active: u64, busy_from: Option<u64> },
-    PrepareVision { new_vision_active: u64, busy_from: Option<u64> },
+    PrepareKv {
+        new_kv_active: u64,
+        busy_from: Option<u64>,
+    },
+    PrepareVision {
+        new_vision_active: u64,
+        busy_from: Option<u64>,
+    },
+    /// Give a layer (its number in the model) a block of its own ([`lend`]).
+    Lend(usize, GgufSlabPointers),
+    /// Move the layer back to the slab.
+    Reclaim(usize),
     Stats,
 }
 
 enum BorrowReply {
     Delta(BorrowDelta),
+    /// The layer reads its experts where it was asked to.
+    Moved,
     Stats(Option<ExpertBorrowStats>),
 }
 
@@ -394,7 +408,7 @@ pub(crate) fn prepare_active_kv_bytes(
         .send_control(BorrowControl::PrepareKv { new_kv_active, busy_from: None })?
     {
         BorrowReply::Delta(delta) => Ok(Some(delta)),
-        BorrowReply::Stats(_) => Ok(None),
+        _ => Ok(None),
     }
 }
 
@@ -412,7 +426,7 @@ pub(crate) fn prepare_active_vision_bytes(
         busy_from: None,
     })? {
         BorrowReply::Delta(delta) => Ok(Some(delta)),
-        BorrowReply::Stats(_) => Ok(None),
+        _ => Ok(None),
     }
 }
 
@@ -422,7 +436,7 @@ pub(crate) fn active_borrow_stats() -> Option<ExpertBorrowStats> {
     let service = active_borrow_service()?;
     match service.send_control(BorrowControl::Stats).ok()? {
         BorrowReply::Stats(stats) => stats,
-        BorrowReply::Delta(_) => None,
+        _ => None,
     }
 }
 
@@ -780,7 +794,7 @@ impl Service {
             busy_from: None,
         }) {
             Ok(BorrowReply::Delta(delta)) => Ok(delta),
-            Ok(BorrowReply::Stats(_)) => Ok(BorrowDelta::default()),
+            Ok(_) => Ok(BorrowDelta::default()),
             Err(err) => {
                 let mut map = self.kv_states.lock().unwrap_or_else(|e| e.into_inner());
                 match prev {
@@ -1116,6 +1130,12 @@ impl ExpertCacheLink {
         move || service.cancel(seq, seq)
     }
 
+    /// Cancels every request the service thread has not served. For a GPU at
+    /// rest: they are of passes that were encoded and not committed.
+    fn cancel_unserved(&self) {
+        self.service.cancel(0, self.next_seq.get());
+    }
+
     /// The sequence number of the last request enqueued (0 before any).
     pub fn last_seq(&self) -> u64 {
         self.next_seq.get()
@@ -1218,6 +1238,10 @@ pub struct ExpertCache {
     pending_borrow: Option<BorrowInit>,
     /// True while a live [`ExpertBorrowManager`] is active in the worker.
     borrow_active: bool,
+    /// Layers in the order they are worth a block of idle KV memory.
+    lend_order: Vec<usize>,
+    /// Its blocks outlive the service thread, which `drop` joins first.
+    lender: Option<Rc<ExpertLender>>,
 }
 
 /// GGUF placement and startup are independent of the projection layout.
@@ -1461,6 +1485,8 @@ impl ExpertCache {
             usage_out: None,
             pending_borrow: None,
             borrow_active: false,
+            lend_order: Vec::new(),
+            lender: None,
         })
     }
 
@@ -1526,6 +1552,8 @@ impl ExpertCache {
             usage_out: None,
             pending_borrow: None,
             borrow_active: false,
+            lend_order: Vec::new(),
+            lender: None,
         })
     }
 
@@ -1648,7 +1676,7 @@ impl ExpertCache {
         }
         match self.link.service.send_control(BorrowControl::Expand)? {
             BorrowReply::Delta(delta) => Ok(delta),
-            BorrowReply::Stats(_) => Ok(BorrowDelta::default()),
+            _ => Ok(BorrowDelta::default()),
         }
     }
 
@@ -1684,7 +1712,7 @@ impl ExpertCache {
             .send_control(BorrowControl::PrepareKv { new_kv_active, busy_from: None })?
         {
             BorrowReply::Delta(delta) => Ok(delta),
-            BorrowReply::Stats(_) => Ok(BorrowDelta::default()),
+            _ => Ok(BorrowDelta::default()),
         }
     }
 
@@ -1700,7 +1728,7 @@ impl ExpertCache {
             busy_from: None,
         })? {
             BorrowReply::Delta(delta) => Ok(delta),
-            BorrowReply::Stats(_) => Ok(BorrowDelta::default()),
+            _ => Ok(BorrowDelta::default()),
         }
     }
 
@@ -1712,7 +1740,7 @@ impl ExpertCache {
         }
         match self.link.service.send_control(BorrowControl::Stats).ok()? {
             BorrowReply::Stats(stats) => stats,
-            BorrowReply::Delta(_) => None,
+            _ => None,
         }
     }
 
@@ -2019,6 +2047,7 @@ impl ExpertCache {
         let mut runtimes = Vec::with_capacity(buckets.len());
         let mut initial_entries: Vec<(usize, u32, usize, usize)> = Vec::new();
         let mut total_pinned = 0usize;
+        let mut cold: Vec<(usize, usize, u64)> = Vec::new();
         for (b_idx, bucket) in buckets.iter().enumerate() {
             let sub_counts: Vec<Vec<u64>> =
                 bucket.layers.iter().map(|&l| ranking.counts[l].clone()).collect();
@@ -2062,14 +2091,25 @@ impl ExpertCache {
             for (slot, local_l, expert) in policy.initial_fill() {
                 initial_entries.push((b_idx, slot, bucket.layers[local_l], expert));
             }
+            for (local_l, &layer) in bucket.layers.iter().enumerate() {
+                let uses = (0..experts)
+                    .filter(|&e| policy.slot_of(local_l, e).is_none())
+                    .map(|e| ranking.counts[layer][e])
+                    .fold(0, u64::saturating_add);
+                cold.push((b_idx, layer, uses));
+            }
             runtimes.push(GgufBucketRuntime {
                 prefetcher: None,
                 policy,
                 usage,
                 slab: bucket.pointers(),
                 layers: bucket.layers.clone(),
+                lent: bucket.layers.iter().map(|_| None).collect(),
             });
         }
+        let sizes: Vec<(usize, usize)> =
+            buckets.iter().map(|b| (b.n_slots, b.layers.len())).collect();
+        self.lend_order = lend::lend_order(cold, &sizes, experts);
         if borrow_mgr.is_some() {
             register_active_borrow(&self.link.service);
             self.borrow_active = true;
@@ -2263,6 +2303,9 @@ fn execute_borrow_control(
                 busy_from,
                 &mut clear_table,
             )?))
+        }
+        BorrowControl::Lend(..) | BorrowControl::Reclaim(_) => {
+            anyhow::bail!("only a GGUF expert cache moves layers to blocks")
         }
         BorrowControl::Stats => Ok(BorrowReply::Stats(Some(mgr.stats(policy)))),
     }
@@ -3497,10 +3540,13 @@ fn serve(
 struct GgufBucketRuntime {
     /// Reads predicted experts of the bucket's layers, by local index.
     prefetcher: Option<Prefetcher>,
+    /// Slots of the slab. A layer in `lent` has none.
     policy: SlotPolicy,
     usage: LiveUsage,
     slab: GgufSlabPointers,
     layers: Vec<usize>,
+    /// By local index, the layers that have a block of their own.
+    lent: Vec<Option<LentLayer>>,
 }
 
 fn merge_gguf_usage(
@@ -3661,6 +3707,7 @@ fn serve_gguf(
     let mut unpublished: Vec<(usize, usize, u32)> = Vec::new();
     // Bucket holding queued routed lookahead picks from the previous request.
     let mut predicted_bucket: Option<usize> = None;
+    let mut last_seq = 0u64;
     let mut trace = MissTrace::from_env();
     let mut warmer = spawn_warmer_if_enabled();
     let mut served = 0u64;
@@ -3691,6 +3738,25 @@ fn serve_gguf(
                             publish(&tables, late_table, experts, &mut unpublished)
                         };
                         let reply = match borrow_mgr.as_mut() {
+                            _ if matches!(
+                                ctrl.op,
+                                BorrowControl::Lend(..) | BorrowControl::Reclaim(_)
+                            ) =>
+                            {
+                                // SAFETY: the lender waited for the GPU, and
+                                // keeps the block until it is reclaimed.
+                                unsafe {
+                                    lend::execute_loan(
+                                        ctrl.op,
+                                        runtimes,
+                                        layer_bucket,
+                                        &pool,
+                                        &tables,
+                                        experts,
+                                        last_seq,
+                                    )
+                                }
+                            }
                             Some((b_idx, mgr)) => {
                                 let bucket = &mut runtimes[*b_idx];
                                 let bucket_layers = &bucket.layers;
@@ -3845,15 +3911,24 @@ fn serve_gguf(
         if let Some(pf) = bucket.prefetcher.as_mut() {
             pf.begin_routed(local_l, decode, request.layer == 0, &mut bucket.policy);
         }
-        let missed = match look_up(
-            &mut bucket.policy,
-            &mut bucket.usage,
-            bucket.prefetcher.as_mut(),
-            (local_l, request.seq, decode),
-            &ids,
-            &mut res,
-            &mut set_bucket_table,
-        ) {
+        last_seq = request.seq;
+        let mut slab = bucket.slab;
+        let looked_up = match bucket.lent[local_l].as_mut() {
+            Some(lent) => {
+                slab = lent.block;
+                Ok(lent.look_up(&mut bucket.usage, (local_l, decode), &ids, &mut res))
+            }
+            None => look_up(
+                &mut bucket.policy,
+                &mut bucket.usage,
+                bucket.prefetcher.as_mut(),
+                (local_l, request.seq, decode),
+                &ids,
+                &mut res,
+                &mut set_bucket_table,
+            ),
+        };
+        let missed = match looked_up {
             Ok(missed) => missed,
             Err(expert) => {
                 eprintln!(
@@ -3889,14 +3964,7 @@ fn serve_gguf(
         // either waits at this layer or, for a split request, reads only the
         // slots of its hits.
         if let Err(e) = unsafe {
-            load_gguf_slots(
-                &pool,
-                store,
-                &bucket.slab,
-                &bucket.layers,
-                &res.misses,
-                traced,
-            )
+            load_gguf_slots(&pool, store, &slab, &bucket.layers, &res.misses, traced)
         } {
             eprintln!("expert cache: loading layer {}: {e:#}", request.layer);
             std::process::abort();
@@ -3975,8 +4043,9 @@ fn serve_gguf(
         }
         if let Some(a) = request.ahead.filter(|_| !ahead_ids.is_empty()) {
             let (b, local) = layer_bucket[a.layer];
-            let GgufBucketRuntime { prefetcher, policy, layers, .. } = &mut runtimes[b];
-            if let Some(pf) = prefetcher.as_mut() {
+            let GgufBucketRuntime { prefetcher, policy, layers, lent, .. } =
+                &mut runtimes[b];
+            if let Some(pf) = prefetcher.as_mut().filter(|_| lent[local].is_none()) {
                 pf.issue_routed(
                     local,
                     &ahead_ids,

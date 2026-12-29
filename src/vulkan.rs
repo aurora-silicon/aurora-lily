@@ -3897,6 +3897,12 @@ impl MetalContext {
         self.begun.get()
     }
 
+    /// Makes the passes encoded ahead so far invalid, as if another had begun:
+    /// what they read has moved.
+    pub(crate) fn outdate_detached(&self) {
+        self.begun.set(self.begun.get() + 1);
+    }
+
     fn begin_pass(&self, concurrent: bool) -> Result<ComputePass<'_>> {
         self.begun.set(self.begun.get() + 1);
         let slot = self.pool.take()?;
@@ -4003,6 +4009,12 @@ impl MetalContext {
     /// Metal's return from idle; nothing to start here.
     pub fn wake(&self) -> Result<()> {
         self.fault.check()
+    }
+
+    /// Waits for every pass committed so far, so that what they read can be
+    /// freed.
+    pub fn wait_idle(&self) -> Result<()> {
+        self.wait_fence(self.fence_value.load(Ordering::Acquire))
     }
 
     /// Copies byte ranges between buffers on the GPU and waits.

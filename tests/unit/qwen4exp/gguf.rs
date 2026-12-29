@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use half::bf16;
 
 use super::*;
+use crate::weights::{GgufLinear, LinearWeights, MlpWeights, MoeWeights};
 
 /// The keys lily reads from ds4's `Qwen3.8-Flash-Next-Q2.gguf`, with its
 /// values.
@@ -1063,7 +1064,20 @@ fn gguf_expert_cache_heterogeneous_buckets_match_resident_bit_exact() {
     // Two distinct quant buckets interleaved across layers, mirroring UD-IQ1_M.
     let even = (GgmlType::Iq2Xxs, GgmlType::Iq2Xs);
     let odd = (GgmlType::Iq1M, GgmlType::Iq2Xxs);
-    gguf_expert_cache_matches_resident("mixed", [even, odd, even, odd], &[1, 3, 8, 1]);
+    let layers = [even, odd, even, odd];
+    gguf_expert_cache_matches_resident("mixed", layers, &[1, 3, 8, 1], false);
+}
+
+/// The same with idle KV memory lent and taken back between the rounds, so
+/// that every kernel reads both blocks and the slab, and each move is seen by
+/// the round after it.
+#[test]
+fn gguf_expert_cache_with_lent_layers_matches_resident_bit_exact() {
+    let even = (GgmlType::Iq2Xxs, GgmlType::Iq2Xs);
+    let odd = (GgmlType::Iq1M, GgmlType::Iq2Xxs);
+    let layers = [even, odd, even, odd];
+    let rows = [1, 3, 8, 1, 3, 8, 1, 1];
+    gguf_expert_cache_matches_resident("lent", layers, &rows, true);
 }
 
 /// A split request runs the resident experts while the service thread reads
@@ -1084,20 +1098,41 @@ fn gguf_expert_cache_split_requests_match_resident_bit_exact() {
         "split",
         [even, odd, even, odd],
         &[40, 1, 40, 40, 1, 16, 16, 67],
+        false,
+    );
+}
+
+/// Split requests over layers that move to a block and back.
+#[cfg(target_os = "linux")]
+#[test]
+fn gguf_expert_cache_split_requests_with_lent_layers_match_resident_bit_exact() {
+    if !MetalContext::new().expect("GPU context").matrix16_int8() {
+        return;
+    }
+    let even = (GgmlType::Iq4Xs, GgmlType::Q4K);
+    let odd = (GgmlType::Q5K, GgmlType::Q5K);
+    gguf_expert_cache_matches_resident(
+        "split-lent",
+        [even, odd, even, odd],
+        &[40, 40, 1, 40, 16, 16, 67, 1],
+        true,
     );
 }
 
 /// Runs each row count of `rows` over every layer through a cache holding
 /// half the experts and compares it with the resident weights. More than 8
-/// rows go as split requests through the INT8 kernels.
+/// rows go as split requests through the INT8 kernels. With `lend`, a layer of
+/// each bucket has a block in the first two rounds of every three.
 fn gguf_expert_cache_matches_resident(
     tag: &str,
     layer_tys: [(GgmlType, GgmlType); 4],
     rows: &[usize],
+    lend: bool,
 ) {
     use std::io::Write as _;
 
     use crate::experts::expert_cache::ExpertCache;
+    use crate::experts::expert_cache::lend::LendableMoe;
     use crate::experts::expert_store::{GgufExpertStore, UsageRanking};
     use crate::kernels::moe as moe_k;
     use crate::kernels::qwen_gguf::{
@@ -1240,6 +1275,8 @@ fn gguf_expert_cache_matches_resident(
     // guaranteeing misses, evictions, and disk reloads across layers 0..4!
     let bucket_slots = store.split_slots_for_total(2 * experts).unwrap();
     assert_eq!(bucket_slots, vec![experts, experts]);
+    let lent_bytes: usize =
+        store.buckets().iter().map(|b| experts * b.slice_bytes()).sum();
 
     let mut cache = ExpertCache::new_gguf(&ctx, &store, &bucket_slots).unwrap();
     let ranking = UsageRanking::uniform(layers, experts);
@@ -1247,6 +1284,11 @@ fn gguf_expert_cache_matches_resident(
         .fill_and_serve_gguf(store, &ranking, used, Some(0.1), 500, true, None)
         .unwrap();
     let link = cache.link();
+    let moe: Vec<LendableMoe> =
+        (0..layers).map(|layer| moe_of_cached_layer(&ctx, &cache, layer)).collect();
+    if lend {
+        cache.enable_lending(1 << 40, 0, |layer| &moe[layer]).unwrap();
+    }
 
     let mut rand_f32 = |n: usize| -> Vec<f32> {
         (0..n).map(|_| (next_u32() as f32 / u32::MAX as f32 - 0.5) * 0.5).collect()
@@ -1258,6 +1300,22 @@ fn gguf_expert_cache_matches_resident(
     let mut mixed = 0usize;
     let mut all_hits = 0usize;
     for (round, &m) in rows.iter().enumerate() {
+        if let Some(lender) = cache.lender() {
+            let before = ctx.current_allocated();
+            match round % 3 {
+                0 => lender.lend(&ctx, 0).unwrap(),
+                2 => lender.make_room(&ctx, 1 << 40).unwrap(),
+                _ => {}
+            }
+            // One layer of each bucket, with all its experts.
+            let blocks = if round % 3 == 2 { 0 } else { lent_bytes };
+            assert_eq!(lender.lent_bytes(), blocks, "round {round}");
+            match round % 3 {
+                0 => assert!(ctx.current_allocated() >= before + lent_bytes),
+                2 => assert!(ctx.current_allocated() + lent_bytes <= before),
+                _ => {}
+            }
+        }
         let pairs = m * used;
         let x = Tensor::from_f32_as_bf16(&ctx, &rand_f32(m * hidden), &[m * hidden])
             .unwrap();
@@ -1301,7 +1359,12 @@ fn gguf_expert_cache_matches_resident(
                 DType::U32,
             )
             .unwrap();
-            let (cg, cu, cd, table) = cache.gguf_layer_weights(layer).unwrap();
+            let weights = moe[layer].get();
+            let stack = |w: &LinearWeights| w.gguf().unwrap().parts[0].clone();
+            let cg = stack(&weights.expert_gate);
+            let cu = stack(&weights.expert_up);
+            let cd = stack(&weights.expert_down);
+            let table = weights.slot_of.clone().unwrap();
             let out_res = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
             let out_cch = Tensor::zeros(&ctx, &[m * hidden], DType::BF16).unwrap();
 
@@ -1548,6 +1611,7 @@ fn gguf_expert_cache_matches_resident(
         ahead.useful > 0 && ahead.issued > ahead.useful,
         "expected right and wrong predictions: {ahead:?}"
     );
+    drop(moe);
     drop(cache);
 
     // Budget below the minimum 1-layer-per-bucket slab must fail rather than
@@ -1577,6 +1641,36 @@ fn gguf_expert_cache_matches_resident(
     drop(cache_bad);
 
     let _ = std::fs::remove_file(&tmp_path);
+}
+
+/// `layer`'s FFN weights over `cache`; what is not an expert is a stand-in.
+fn moe_of_cached_layer(
+    ctx: &MetalContext,
+    cache: &crate::experts::expert_cache::ExpertCache,
+    layer: usize,
+) -> crate::experts::expert_cache::lend::LendableMoe {
+    let linear = |q: QWeight| LinearWeights::Gguf(GgufLinear { parts: vec![q] });
+    let other = || {
+        let t = Tensor::zeros(ctx, &[4], DType::F32).unwrap();
+        linear(QWeight::new(t, GgmlType::F32, 4, 1).unwrap())
+    };
+    let (gate, up, down, table) = cache.gguf_layer_weights(layer).unwrap();
+    crate::experts::expert_cache::lend::LendableMoe::new(Box::new(MoeWeights {
+        gate: other(),
+        expert_gate: linear(gate),
+        expert_up: linear(up),
+        expert_down: linear(down),
+        slot_of: Some(table),
+        cache: Some((cache.link(), layer)),
+        ahead: None,
+        shared: MlpWeights {
+            gate_up_proj: other(),
+            gate_proj: other(),
+            up_proj: other(),
+            down_proj: other(),
+        },
+        shared_gate: other(),
+    }))
 }
 
 fn push_gguf_str(out: &mut Vec<u8>, s: &str) {
