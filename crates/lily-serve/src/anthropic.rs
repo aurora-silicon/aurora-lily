@@ -72,7 +72,8 @@ fn user_turn(content: &Value, messages: &mut Vec<Value>) -> Result<()> {
             "text" => parts.push(json!({"type": "text", "text": block["text"]})),
             "image" => parts.push(image_part(&block)?),
             "tool_result" => {
-                let mut text = String::new();
+                let failed = block["is_error"] == true;
+                let mut text = String::from(if failed { "Error: " } else { "" });
                 for inner in blocks(&block["content"])? {
                     match kind_of(&inner) {
                         "text" => text.push_str(inner["text"].as_str().unwrap_or("")),
@@ -201,15 +202,43 @@ pub fn chat_request(body: &[u8]) -> Result<Value> {
     if request["tool_choice"]["type"] == "none" {
         chat.insert("tool_choice".into(), "none".into());
     }
-    match request["thinking"]["type"].as_str() {
-        Some("disabled") => chat.insert("enable_thinking".into(), false.into()),
-        Some(_) => chat.insert("enable_thinking".into(), true.into()),
-        None => None,
-    };
+    // The Messages API thinks only when asked to.
+    let thinks = request["thinking"]["type"].as_str().is_some_and(|t| t != "disabled");
+    chat.insert("enable_thinking".into(), thinks.into());
+    // Clients return earlier thinking blocks; rendering them keeps the prompt
+    // a prefix of the next one, which the session cache needs.
+    chat.insert("chat_template_kwargs".into(), json!({"preserve_thinking": true}));
     if let Some(user) = request["metadata"]["user_id"].as_str() {
         chat.insert("prompt_cache_key".into(), user.into());
     }
     Ok(Value::Object(chat))
+}
+
+/// The body for `count_tokens`, which also takes a conversation that ends in
+/// an assistant turn: the chat route renders only one that awaits a reply.
+pub fn count_request(body: &[u8]) -> Result<Value> {
+    let mut chat = chat_request(body)?;
+    chat["stream"] = false.into();
+    if let Some(object) = chat.as_object_mut() {
+        object.remove("stream_options");
+        object.remove("max_tokens");
+    }
+    let messages = chat["messages"].as_array_mut().context("no messages")?;
+    if messages.last().is_some_and(|m| m["role"] == "assistant") {
+        messages.push(json!({"role": "user", "content": ""}));
+    }
+    Ok(chat)
+}
+
+/// A refused request's body. Clients compact a conversation on an error that
+/// says "prompt is too long".
+pub fn refusal(why: &str) -> Value {
+    let message = if why.contains("prompt exceeds the") {
+        format!("prompt is too long: {why}")
+    } else {
+        why.to_owned()
+    };
+    json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}})
 }
 
 /// The content block a stream has open.
@@ -263,7 +292,9 @@ fn error_body(chat: &Value) -> Value {
         Some("invalid_request_error") => "invalid_request_error",
         _ => "api_error",
     };
-    json!({"type": "error", "error": {"type": kind, "message": chat["error"]["message"]}})
+    let mut body = refusal(chat["error"]["message"].as_str().unwrap_or("error"));
+    body["error"]["type"] = kind.into();
+    body
 }
 
 fn event(out: &mut Vec<u8>, kind: &str, mut data: Value) {

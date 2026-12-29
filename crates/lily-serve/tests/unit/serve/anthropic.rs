@@ -46,9 +46,31 @@ fn a_conversation_with_tools_becomes_chat_messages() {
     assert_eq!(messages[3]["content"], "A");
     assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
     assert_eq!(chat["enable_thinking"], false);
+    assert_eq!(chat["chat_template_kwargs"]["preserve_thinking"], true);
     assert_eq!(chat["stop"], json!(["END"]));
     assert_eq!(chat["prompt_cache_key"], "u");
     assert_eq!(chat["stream_options"]["include_usage"], true);
+}
+
+#[test]
+fn errors_counting_and_defaults_follow_the_messages_api() {
+    let body = json!({"messages": [
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "is_error": true,
+            "content": "no file"}]},
+        {"role": "assistant", "content": "partial"},
+    ]});
+    let chat = count_request(body.to_string().as_bytes()).unwrap();
+    let messages = chat["messages"].as_array().unwrap();
+    assert_eq!(messages[0]["content"], "Error: no file");
+    assert_eq!(messages.last().unwrap()["role"], "user");
+    assert_eq!(chat["enable_thinking"], false);
+    let long = refusal(
+        "prompt exceeds the server context: 9 prompt tokens, 8 tokens of context",
+    );
+    assert!(
+        long["error"]["message"].as_str().unwrap().starts_with("prompt is too long")
+    );
+    assert_eq!(long["type"], "error");
 }
 
 #[test]

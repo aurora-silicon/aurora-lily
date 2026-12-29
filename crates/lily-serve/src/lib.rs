@@ -3890,7 +3890,12 @@ fn handle(front: &Front, stream: TcpStream) {
             let messages_route = path.starts_with("/v1/messages");
             let prepared = if path != "/v1/completions" {
                 let chat = if messages_route {
-                    anthropic::chat_request(&request.body).and_then(|chat| {
+                    let translate = if path == "/v1/messages" {
+                        anthropic::chat_request
+                    } else {
+                        anthropic::count_request
+                    };
+                    translate(&request.body).and_then(|chat| {
                         Ok(serde_json::from_value::<api::ChatRequest>(chat)?)
                     })
                 } else {
@@ -3921,6 +3926,12 @@ fn handle(front: &Front, stream: TcpStream) {
             release_body(&mut request, held);
             let mut prepared = match prepared {
                 Ok(p) => p,
+                Err(error) if messages_route => {
+                    let why = format!("{error:#}");
+                    eprintln!("rejected {what} with 400: {why}");
+                    send_json(stream, 400, &anthropic::refusal(&why));
+                    return;
+                }
                 Err(error) => {
                     refuse(
                         stream,
@@ -4005,7 +4016,9 @@ fn handle(front: &Front, stream: TcpStream) {
             | "/v1/timings"
             | "/v1/chat/completions"
             | "/v1/completions"
-            | "/v1/embeddings",
+            | "/v1/embeddings"
+            | "/v1/messages"
+            | "/v1/messages/count_tokens",
         ) => {
             // The body such a request may carry was not read.
             refuse_unread(

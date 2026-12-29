@@ -138,7 +138,9 @@ CLAUDE_CODE_MAX_CONTEXT_TOKENS=32768 claude --permission-mode manual
   Server tools such as web search are dropped from the request. Documents and
   image URLs are refused.
 - A reply that ends at a `stop_sequences` string reports `end_turn`.
-- `thinking.budget_tokens` is ignored; the server's thinking budgets apply.
+- The model thinks only when the request has `thinking`. Its
+  `budget_tokens` is ignored; the server's thinking budgets apply.
+- `tool_choice` `any` and `tool`, and `output_config`, are not enforced.
 
 ## The dashboard
 
