@@ -3,10 +3,14 @@
 
 use super::*;
 
-/// Less than a 2-bit checkpoint needs with all its experts resident. What the
-/// load reserves for a session has room for a block or two of such a file; a
-/// layer of a larger quant may not fit.
+/// Less than a 2-bit checkpoint needs with all its experts resident.
 const LIMIT: u64 = 10 << 30;
+
+/// Half the experts. A slab planned from the limit leaves a session so little
+/// that the prefill chunk the fit settles on decides whether a block fits.
+/// With this one the rest of the limit is the session's, enough for blocks of
+/// a 2-bit file beside any chunk.
+const SLOTS: usize = 5120;
 
 /// The checkpoint with its experts streamed and its draft head, one NVFP4
 /// session of `max_seq` tokens planned within `limit` bytes.
@@ -21,6 +25,7 @@ fn load(limit: u64, max_seq: usize) -> (MetalContext, Qwen4ExpGraphExec) {
         .expect("a Qwen4 GGUF");
     let options = crate::engine::LoadOptions {
         memory_limit: Some(limit),
+        expert_slots: Some(SLOTS),
         mtp_drafts: 5,
         session_checkpoints: Some(1),
         cached_states: CachedStates::Int8,

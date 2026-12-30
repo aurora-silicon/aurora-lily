@@ -501,17 +501,16 @@ impl Qwen4ExpGraphState {
         raw_key_rings(&self.layers, self.mtp.as_ref()).count()
     }
 
-    /// What growing the caches to `capacity` allocates before it frees: they
-    /// grow a layer at a time, so what they gain and one layer as it is now,
-    /// without its raw-key ring, which stays.
+    fn layer_bytes(&self, capacity: usize) -> usize {
+        let (heads, dim) = (self.kv_heads, self.head_dim);
+        kv_layer_bytes(self.kv_format, heads, dim, self.ratio, capacity)
+    }
+
+    /// What growing the caches to `capacity` allocates before it frees
+    /// ([`kv_growth_bytes`]).
     fn growth_bytes(&self, capacity: usize) -> u64 {
-        let now = self.cache_bytes(self.capacity);
-        let then = self.cache_bytes(capacity.max(self.capacity));
-        if then == now {
-            return 0;
-        }
-        let layer = now / self.attn_layers() - raw_key_bytes(self.idx_rows);
-        (then - now + layer) as u64
+        let (now, then) = (self.layer_bytes(self.capacity), self.layer_bytes(capacity));
+        kv_growth_bytes(self.attn_layers(), now, then) as u64
     }
 
     /// Lends the experts the memory the caches will not grow into soon.
@@ -523,12 +522,7 @@ impl Qwen4ExpGraphState {
     }
 
     fn cache_bytes(&self, capacity: usize) -> usize {
-        let attn_layers = self.attn_layers();
-        let per_token = 2 * self.kv_heads * self.kv_format.row_bytes(self.head_dim);
-        let blocks = block_key_rows(capacity, self.ratio) * INDEXER_D * 2;
-        let fixed = 2 * self.kv_format.fixed_bytes(self.kv_heads)
-            + raw_key_bytes(self.idx_rows);
-        attn_layers * (capacity * per_token + blocks + fixed)
+        self.attn_layers() * (self.layer_bytes(capacity) + raw_key_bytes(self.idx_rows))
     }
 
     pub(crate) fn bytes(&self) -> usize {

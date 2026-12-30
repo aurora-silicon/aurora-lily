@@ -196,8 +196,10 @@ request for room counts them.
 
 How much there is to lend follows from the context the load settled on and the
 size of a layer. A block is lent whole, so a short context or a large quant can
-leave room for none; the log names each change and the time it took (`expert
-cache: N layers lent idle KV memory`).
+leave room for none. The load keeps the longest prefill chunk that leaves room
+for 32 768 tokens, and the scratch of a longer chunk can take the room of a
+block. The log names each change and the time it took (`expert cache: N layers
+lent idle KV memory`).
 
 A load lends only with a memory limit, given or automatic, and it does not use
 the logical slots above. Nothing is lent, and those slots stay as they are, with

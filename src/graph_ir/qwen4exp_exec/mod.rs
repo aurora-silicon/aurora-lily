@@ -355,10 +355,28 @@ fn attn_layer_bytes(
     kv_format: KvFormat,
     capacity: usize,
 ) -> usize {
-    let per_token = 2 * cfg.num_key_value_heads * kv_format.row_bytes(cfg.head_dim);
-    capacity * per_token
-        + block_key_rows(capacity, cfg.indexer.compress_ratio) * INDEXER_D * 2
-        + 2 * kv_format.fixed_bytes(cfg.num_key_value_heads)
+    let (heads, ratio) = (cfg.num_key_value_heads, cfg.indexer.compress_ratio);
+    kv_layer_bytes(kv_format, heads, cfg.head_dim, ratio, capacity)
+}
+
+/// [`attn_layer_bytes`] from the sizes a session state keeps.
+fn kv_layer_bytes(
+    kv_format: KvFormat,
+    kv_heads: usize,
+    head_dim: usize,
+    ratio: usize,
+    capacity: usize,
+) -> usize {
+    capacity * 2 * kv_heads * kv_format.row_bytes(head_dim)
+        + block_key_rows(capacity, ratio) * INDEXER_D * 2
+        + 2 * kv_format.fixed_bytes(kv_heads)
+}
+
+/// What growing `layers` attention layers from `now` to `then` bytes each
+/// allocates before it frees: they grow one at a time, so what they gain and
+/// one layer as it is now. Both without the raw-key ring, which stays.
+fn kv_growth_bytes(layers: usize, now: usize, then: usize) -> usize {
+    if then <= now { 0 } else { layers * (then - now) + now }
 }
 
 /// Which rows' logits a forward step computes.

@@ -141,3 +141,77 @@ fn raw_keys_cost_a_ring_and_a_checkpoint_tail_and_nothing_per_token() {
     let checkpoint = bytes(4096, 16_384, 1) - bytes(4096, 16_384, 0);
     assert_eq!(checkpoint - without_tail, 11 * 1024);
 }
+
+/// What [`ExpertLender`] can lend a new session: the plan less its checkpoints,
+/// the session's first step and the two steps kept free. The raw-key ring is in
+/// the plan and in the session, so it cancels out whatever its size.
+#[test]
+fn the_raw_key_ring_takes_nothing_from_what_is_lent() {
+    let cfg = config_35b();
+    for format in [Nvfp4, KvFormat::Nvfp4H, Q8, Bf16] {
+        let layer = |capacity| attn_layer_bytes(&cfg, format, capacity);
+        for checkpoints in [0, 1, 7] {
+            for steps in [4, 9, 32] {
+                let longest = steps * CAPACITY_STEP;
+                let lendable = lendable(&cfg, format, 4096, longest, checkpoints);
+                for chunk in [512, 1024, 2048] {
+                    let other =
+                        self::lendable(&cfg, format, chunk, longest, checkpoints);
+                    assert_eq!(other, lendable, "{} at {chunk}", format.name());
+                }
+                // Eleven layers grow from the third step to the last, and the
+                // copy made at the end is larger than the one made now.
+                let idle = 11 * (layer(longest) - layer(3 * CAPACITY_STEP))
+                    + layer(longest)
+                    - layer(CAPACITY_STEP);
+                assert_eq!(lendable, idle as u64, "{}", format.name());
+            }
+        }
+    }
+}
+
+/// The planned context alone decides whether a block fits. A smaller session
+/// (the ring) can keep a longer prefill chunk above the 32768 tokens the fit
+/// asks for; the chunk's scratch then takes the room of a block.
+#[test]
+fn a_context_kept_short_by_a_longer_chunk_leaves_no_room_for_a_block() {
+    let cfg = config_35b();
+    // A layer of a 2-bit Qwen4-35B-A3B, the smallest there is.
+    let block = 230 << 20;
+    let longest = |chunk, room| {
+        let cap = 131_072;
+        compute_longest_context(&cfg, true, Nvfp4, Int8, chunk, cap, room, 1).unwrap()
+    };
+    let lends = |chunk, context: usize| {
+        lendable(&cfg, Nvfp4, chunk, context + LOOKAHEAD, 1) >= block
+    };
+    let room = compute_session_peak(&cfg, true, Nvfp4, Int8, 2048, 40_960, 1).unwrap();
+    let context = longest(2048, room);
+    assert_eq!(context, 40_960 - LOOKAHEAD);
+    assert!(!lends(2048, context));
+    // Half the chunk gives back 1024 rows of scratch.
+    let context = longest(1024, room + (1024 * LAYER_GROUP_ROW_BYTES) as u64);
+    assert!(context > 73_728, "{context}");
+    assert!(lends(1024, context));
+}
+
+fn lendable(
+    cfg: &Qwen4ExpConfig,
+    format: KvFormat,
+    chunk: usize,
+    longest: usize,
+    checkpoints: usize,
+) -> u64 {
+    let peak = |checkpoints| {
+        compute_session_peak(cfg, true, format, Int8, chunk, longest, checkpoints)
+            .unwrap()
+    };
+    let margin = peak(checkpoints) - peak(0);
+    let session =
+        compute_session_bytes_for(cfg, true, format, Int8, chunk, CAPACITY_STEP, 0)
+            .unwrap();
+    let layer = |capacity| attn_layer_bytes(cfg, format, capacity);
+    let soon = (3 * CAPACITY_STEP).min(longest);
+    let growth = kv_growth_bytes(11, layer(CAPACITY_STEP), layer(soon)) as u64;
+    peak(checkpoints).saturating_sub(margin + session + growth)
+}
