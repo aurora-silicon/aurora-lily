@@ -290,6 +290,9 @@ pub struct DFlash2Config {
     pub output_multiplier: f32,
     pub final_logit_softcapping: f32,
     pub softcap_mode: SoftcapMode,
+    /// Digest of the checkpoint files and packing behind loaded weights,
+    /// which a drafter section on disk has to match. Zero until they load.
+    pub identity: [u8; 32],
 }
 
 impl DFlash2Config {
@@ -505,6 +508,7 @@ impl DFlash2Config {
             output_multiplier: dc.output_multiplier,
             final_logit_softcapping: dc.final_logit_softcapping.unwrap_or(0.0),
             softcap_mode,
+            identity: [0; 32],
         })
     }
 
@@ -1222,7 +1226,12 @@ impl DFlash2Weights {
         pack: DFlash2Pack,
         q8_codebooks: bool,
     ) -> Result<Self> {
-        let cfg = DFlash2Config::from_dir(dir, target)?;
+        let mut cfg = DFlash2Config::from_dir(dir, target)?;
+        // Before the weights open, so a later replacement never passes for them.
+        let generation = checkpoint::dir_generation(dir)?;
+        cfg.identity = crate::sha256::sha256(
+            format!("{generation}-{}-{q8_codebooks}", pack.label()).as_bytes(),
+        );
         #[cfg(target_os = "linux")]
         crate::engine::calibration::note_m5_ultra(ctx.is_m5_ultra());
         let ckpt = Checkpoint::open(dir).with_context(|| {
@@ -2137,7 +2146,7 @@ impl DFlash2Weights {
             )?;
             pass.level_barrier(&[&o_out])?;
             if let Some(aconv) = &layer.attention_conv {
-                if h <= 4096 {
+                if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                     kd::conv_add_rmsnorm_bf16(
                         ctx,
                         pass,
@@ -2250,7 +2259,7 @@ impl DFlash2Weights {
                 &self.norm
             };
             if let Some(mconv) = &layer.mlp_conv {
-                if h <= 4096 {
+                if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                     kd::conv_add_rmsnorm_bf16(
                         ctx,
                         pass,
@@ -2526,7 +2535,7 @@ impl DFlash2Weights {
             )?;
             pass.level_barrier(&[&o_out])?;
             if let Some(aconv) = &layer.attention_conv {
-                if h <= 4096 {
+                if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                     kd::conv_add_rmsnorm_bf16(
                         ctx,
                         pass,
@@ -2638,7 +2647,7 @@ impl DFlash2Weights {
                 &self.norm
             };
             if let Some(mconv) = &layer.mlp_conv {
-                if h <= 4096 {
+                if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                     kd::conv_add_rmsnorm_bf16(
                         ctx,
                         pass,
@@ -3140,6 +3149,8 @@ pub struct DFlash2State {
     head_dim: usize,
     pub ring_slots: usize,
     pub window: usize,
+    /// [`DFlash2Config::identity`] of the weights that fill the rings.
+    identity: [u8; 32],
     /// Monotonic per-session draft RNG counter so rejected proposals,
     /// checkpoint restores, and adaptive depth changes never reuse a uniform.
     rng_counter: std::cell::Cell<u32>,
@@ -3151,6 +3162,7 @@ pub struct DFlash2Snapshot {
     k_rings: Vec<Tensor>,
     v_rings: Vec<Tensor>,
     rings: Vec<Ring>,
+    identity: [u8; 32],
 }
 
 /// The rows a drafter resumed at `pos` can attend to, layer by layer, keys
@@ -3169,36 +3181,224 @@ fn ring_layout(
     out
 }
 
+/// Opens the drafter section that follows a target's state in a checkpoint
+/// file. No target layout ends in it, so a load without a drafter can tell a
+/// section it does not need from a damaged file.
+const SECTION_MAGIC: [u8; 8] = *b"LILYDF2\0";
+/// Raise it when the header or the order of the rows changes.
+const SECTION_VERSION: u64 = 1;
+/// Magic, version, then the caller's flag.
+const SECTION_FLAG_AT: usize = 16;
+
+/// Everything a reader knows beforehand from its own drafter and the position,
+/// so it compares the header instead of trusting a length in the file. Only
+/// `flag` is news to it.
+fn section_header(
+    identity: &[u8; 32],
+    shape: [usize; 2],
+    rings: &[Ring],
+    pos: usize,
+    flag: bool,
+) -> Vec<u8> {
+    let mut out = SECTION_MAGIC.to_vec();
+    let mut put = |n: usize| out.extend_from_slice(&(n as u64).to_le_bytes());
+    put(SECTION_VERSION as usize);
+    put(usize::from(flag));
+    for n in [pos, shape[0], shape[1], rings.len()] {
+        put(n);
+    }
+    for ring in rings {
+        put(pos.min(ring.window));
+    }
+    out.extend_from_slice(identity);
+    out
+}
+
+/// Continues the checksum `h` over `row`, in four lanes because it reads tens
+/// of megabytes. It finds damage, not forgery. The rings of a reader may wrap
+/// elsewhere than the writer's, so the unit is a row, never a run of them.
+fn section_checksum(h: u64, row: &[u8]) -> u64 {
+    const K: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mix = |h: u64, w: u64| (h ^ w).wrapping_mul(K).rotate_left(29);
+    let word = |b: &[u8]| {
+        let mut w = [0; 8];
+        w[..b.len()].copy_from_slice(b);
+        u64::from_le_bytes(w)
+    };
+    let mut lanes = [h, h ^ 1, h ^ 2, h ^ 3];
+    let mut blocks = row.chunks_exact(32);
+    for block in &mut blocks {
+        for (lane, w) in lanes.iter_mut().zip(block.chunks_exact(8)) {
+            *lane = mix(*lane, word(w));
+        }
+    }
+    for (lane, w) in lanes.iter_mut().zip(blocks.remainder().chunks(8)) {
+        *lane = mix(*lane, word(w));
+    }
+    lanes.into_iter().fold(row.len() as u64, mix)
+}
+
+/// [`section_header`], then the checksum of it and of the `rows` that follow.
+fn section_head<'a>(
+    mut header: Vec<u8>,
+    rows: impl Iterator<Item = &'a [u8]>,
+) -> Vec<u8> {
+    let sum = rows.fold(section_checksum(0, &header), section_checksum);
+    header.extend_from_slice(&sum.to_le_bytes());
+    header
+}
+
+/// The drafter section of a checkpoint file at `pos`: its head, then the rows of
+/// [`ring_layout`]. The checksum reads the rows now, so the rings must be idle
+/// as for writing the layout.
+fn section_layout(
+    k_rings: &[Tensor],
+    v_rings: &[Tensor],
+    rings: &[Ring],
+    identity: &[u8; 32],
+    pos: usize,
+    flag: bool,
+) -> Vec<Segment> {
+    let shape = k_rings.first().map_or([0, 0], |k| [k.shape()[1], k.shape()[2]]);
+    let rows = k_rings.iter().zip(v_rings).zip(rings).flat_map(|((k, v), &ring)| {
+        [k, v].into_iter().flat_map(move |t| {
+            let stride = t.byte_len() / ring.slots;
+            ring.runs(pos).flat_map(move |(start, n)| {
+                t.contents()[start * stride..(start + n) * stride].chunks_exact(stride)
+            })
+        })
+    });
+    let head = section_head(section_header(identity, shape, rings, pos, flag), rows);
+    let mut out = vec![Segment::Bytes(head)];
+    out.extend(ring_layout(k_rings, v_rings, rings, pos));
+    out
+}
+
+/// Ends a checkpoint file for a load without a drafter: a drafter section is
+/// left unread, anything else past the target's state is an error.
+pub(crate) fn skip_section(r: &mut dyn std::io::Read, kind: &str) -> Result<()> {
+    use std::io::Read as _;
+    let mut magic = Vec::new();
+    (&mut *r).take(SECTION_MAGIC.len() as u64).read_to_end(&mut magic)?;
+    ensure!(
+        magic.is_empty() || magic == SECTION_MAGIC,
+        "{kind} layout holds bytes past its end"
+    );
+    Ok(())
+}
+
 impl DFlash2Snapshot {
     /// Disk layout of a snapshot taken at `pos` ([`DFlash2State::layout`]).
     pub(crate) fn layout(&self, pos: usize) -> Vec<Segment> {
         ring_layout(&self.k_rings, &self.v_rings, &self.rings, pos)
     }
 
-    /// Reads what [`Self::layout`] wrote at `pos`. Every size comes from `cfg`.
+    /// The drafter section of a snapshot taken at `pos`
+    /// ([`DFlash2State::section`]).
+    pub(crate) fn section(&self, pos: usize, flag: bool) -> Vec<Segment> {
+        section_layout(
+            &self.k_rings,
+            &self.v_rings,
+            &self.rings,
+            &self.identity,
+            pos,
+            flag,
+        )
+    }
+
+    /// Reads the drafter section [`Self::section`] wrote at `pos`, and its flag,
+    /// to the end of the file, into rings of `slots` rows. A section that is
+    /// missing, damaged or another drafter's gives `None`: the target's state
+    /// before it is good, and the drafter only proposes.
+    pub(crate) fn read_section(
+        ctx: &MetalContext,
+        cfg: &DFlash2Config,
+        slots: usize,
+        pos: usize,
+        r: &mut dyn std::io::Read,
+    ) -> Result<Option<(Self, bool)>> {
+        match Self::section_rows(cfg, slots, pos, r) {
+            Ok((rows, flag)) => {
+                let snapshot = Self::read(ctx, cfg, slots, pos, &mut &rows[..])?;
+                Ok(Some((snapshot, flag)))
+            }
+            Err(why) => {
+                eprintln!(
+                    "dflash2: a session from disk resumes at {pos} without its draft context: {why:#}"
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// The checked rows of a drafter section, and its flag.
+    fn section_rows(
+        cfg: &DFlash2Config,
+        slots: usize,
+        pos: usize,
+        r: &mut dyn std::io::Read,
+    ) -> Result<(Vec<u8>, bool)> {
+        use std::io::Read as _;
+        let rings = Self::rings_at(cfg, slots, pos)?;
+        let shape = [cfg.num_key_value_heads, cfg.head_dim];
+        let header = |flag| section_header(&cfg.identity, shape, &rings, pos, flag);
+        let stride = shape[0] * shape[1] * DType::BF16.size();
+        let rows: usize = rings.iter().map(|ring| 2 * pos.min(ring.window)).sum();
+        let head_len = header(false).len();
+        let len = head_len + 8 + rows * stride;
+        let mut bytes = Vec::new();
+        // One byte more, to see a section that is too long.
+        (&mut *r).take(len as u64 + 1).read_to_end(&mut bytes)?;
+        ensure!(!bytes.is_empty(), "the file has none");
+        ensure!(bytes.len() >= head_len + 8, "it ends in its header");
+        let flag = bytes[SECTION_FLAG_AT] != 0;
+        ensure!(
+            bytes[..head_len] == header(flag),
+            "it is of another drafter, version or shape"
+        );
+        ensure!(bytes.len() == len, "it does not hold {len} bytes");
+        let rows = bytes.split_off(head_len + 8);
+        ensure!(
+            bytes == section_head(header(flag), rows.chunks_exact(stride)),
+            "its checksum is wrong"
+        );
+        Ok((rows, flag))
+    }
+
+    /// The rings of a drafter read back at `pos`, with `slots` rows for each
+    /// sliding layer.
+    fn rings_at(cfg: &DFlash2Config, slots: usize, pos: usize) -> Result<Vec<Ring>> {
+        let full = full_ring_slots_for_tokens(pos)?.max(slots);
+        Ok(cfg
+            .layer_sliding_window
+            .iter()
+            .map(|window| match window {
+                Some(_) => Ring { window: cfg.sliding_window, slots },
+                None => Ring { window: full, slots: full },
+            })
+            .collect())
+    }
+
+    /// Reads what [`Self::layout`] wrote at `pos` into rings of `slots` rows.
+    /// Every size comes from `cfg`.
     pub(crate) fn read(
         ctx: &MetalContext,
         cfg: &DFlash2Config,
+        slots: usize,
         pos: usize,
         r: &mut dyn std::io::Read,
     ) -> Result<Self> {
-        let full_slots = full_ring_slots_for_tokens(pos)?.max(cfg.ring_slots);
+        let rings = Self::rings_at(cfg, slots, pos)?;
         let shape = [cfg.num_key_value_heads, cfg.head_dim];
-        let (mut k_rings, mut v_rings, mut rings) =
-            (Vec::new(), Vec::new(), Vec::new());
-        for window in &cfg.layer_sliding_window {
-            let ring = match window {
-                Some(_) => Ring { window: cfg.sliding_window, slots: cfg.ring_slots },
-                None => Ring { window: full_slots, slots: full_slots },
-            };
+        let (mut k_rings, mut v_rings) = (Vec::new(), Vec::new());
+        for &ring in &rings {
             for out in [&mut k_rings, &mut v_rings] {
                 let width = shape[0] * shape[1];
                 let t = checkpoint::read_ring(ctx, r, pos, ring, width, DType::BF16)?;
                 out.push(t.view(0, &[ring.slots, shape[0], shape[1]])?);
             }
-            rings.push(ring);
         }
-        Ok(Self { k_rings, v_rings, rings })
+        Ok(Self { k_rings, v_rings, rings, identity: cfg.identity })
     }
 
     pub fn bytes(&self) -> usize {
@@ -3272,6 +3472,7 @@ impl DFlash2State {
             head_dim: cfg.head_dim,
             ring_slots: sliding,
             window: cfg.sliding_window,
+            identity: cfg.identity,
             rng_counter: std::cell::Cell::new(0),
         })
     }
@@ -3388,6 +3589,19 @@ impl DFlash2State {
         ring_layout(&self.k_rings, &self.v_rings, &self.rings(), pos)
     }
 
+    /// Drafter section of a checkpoint file for the live state at `pos`, the
+    /// bytes a snapshot taken now would write. `flag` is the caller's to use.
+    pub(crate) fn section(&self, pos: usize, flag: bool) -> Vec<Segment> {
+        section_layout(
+            &self.k_rings,
+            &self.v_rings,
+            &self.rings(),
+            &self.identity,
+            pos,
+            flag,
+        )
+    }
+
     pub fn snapshot(&self, ctx: &MetalContext) -> Result<DFlash2Snapshot> {
         let mut k_rings = Vec::with_capacity(self.k_rings.len());
         let mut v_rings = Vec::with_capacity(self.v_rings.len());
@@ -3399,7 +3613,12 @@ impl DFlash2State {
             ctx,
             self.k_rings.iter().zip(&k_rings).chain(self.v_rings.iter().zip(&v_rings)),
         )?;
-        Ok(DFlash2Snapshot { k_rings, v_rings, rings: self.rings() })
+        Ok(DFlash2Snapshot {
+            k_rings,
+            v_rings,
+            rings: self.rings(),
+            identity: self.identity,
+        })
     }
 
     pub fn restore(

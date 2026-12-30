@@ -55,10 +55,23 @@ other OpenAI-compatible servers:
   requests (checked before the body is read) and past twice `--queue` plus
   64 open connections, the answer is 503. A response written in one piece
   must be taken by the client within 30 s, and a streamed one is given up
-  when the client has taken nothing for 120 s while bytes wait for it.
+  when the client has taken nothing for 120 s while bytes wait for it, or
+  is 4 096 messages (about as many tokens) behind the engine.
   These limits are per server, not per client: all clients share them, and
   one that keeps its connections open to their limits leaves fewer for the
   others.
+- **A silent stream stays open.** A tool call is sent whole once it is
+  complete, which can take minutes for one that carries a file. After every
+  10 s without output a streamed response gets an SSE comment
+  (`: keepalive`), which clients skip, so their read timeouts do not fire.
+- **`--tool-loop-max-repeats N`** (default `0`, off; at least 2) ends a chat
+  turn when the model makes the same tool call N times in a row. Counted are
+  the calls since the last user message, those in the request's history
+  included, with the same name, the same arguments and, where the client
+  answered them, the same result. The N-th call is withheld, the response
+  ends with `finish_reason: "stop"` and the log names the tool. It also stops
+  a deliberate poll whose result never changes, and does not notice a loop
+  whose calls vary.
 - **Message text is always text.** A special token spelled in a message, a
   tool result or a tool definition (`<|im_end|>`, `<|image_pad|>`) is
   tokenized as the characters it is, never as conversation structure or an
@@ -342,6 +355,11 @@ The single-request draft limit is unchanged.
   such as a rename, after seeing the same replacement twice in a copied
   span. The target model still verifies every proposal. Set
   `LILY_CONTEXT_COPY_SUBSTITUTE=0` to disable just this predictor.
+* A file quoted in a tool result as a JSON string, or with line numbers,
+  has other tokens than the code a model writes back. When a request that
+  decodes alone starts to repeat such a line, Lily decodes that part of the
+  prompt once and copies from its plain text. Set
+  `LILY_CONTEXT_COPY_UNESCAPE=0` to copy exact tokens only.
 * `LILY_BATCH_VERIFY=neural` is experimental. Where shared verification
   is available, it replaces the turn comparison with shared steps and
   can run the drafter separately for each request lacking predictions.
@@ -403,16 +421,29 @@ can spill the rest to disk (`--disk-cache-bytes`). All eight generation
 backends support disk reuse for base text checkpoints. The new Gemma 4
 and Inkling 2 formats require GGUF loads without vision or ANE. Gemma 4
 also requires a load without an external drafter. Inkling 2 stores the
-DFlash2 context with the session and disables reuse with DSpark. DeepSeek
+DFlash2 context with the session and disables reuse with DSpark. Glimmer and
+Qwen4 store it in a section of its own behind the session, with a checksum and
+the drafter's identity. Without a usable section the session still resumes, and
+DFlash2 starts with an empty context, so fewer drafts are accepted until its
+window fills again. DeepSeek
 disables reuse with DSpark, and GLM with DFlash2. The server keeps
 incompatible layouts separate by checkpoint, drafter and execution
 settings.
+
+`--disk-cache-daily-writes 50` lets the disk tier write at most 50 GB in any
+24 hours, to limit the wear of a soldered SSD (default `0`: no limit). The
+count covers all formats under `--disk-cache-dir` and survives a restart
+(`write-ledger.json` there). It goes by the hour, so a write counts for 24 to
+25 hours. Once the budget is used up, nothing fails: a session or durable
+prefix that does not fit is not written, sessions stay in memory, and one
+evicted from there is dropped, so its next prompt is prefilled again. What is
+on disk already can still be read. The log says so at most once an hour.
 
 The following KV sizes and defaults apply to Qwen3.8-Flash-Next.
 
 | | default | otherwise |
 |---|---|---|
-| `--kv-cache` | `q8`: 8-bit attention K/V caches (q8_0), 18 304 bytes per token of context (Inkling 2 also defaults to `q8` on GPUs without matrix units, `17/32` of F16) | `q4`: affine 4-bit block-32 K/V caches (`q4_gs32`, 20 bytes per 32 values = `0.625 B/val`, 1.7x smaller than `q8` and 3.2x smaller than `bf16`, shared across Qwen4 and generic GraphIR full-attention models such as Qwen3.5/3.6 and wired checkpoints; rejected on Inkling 2, ignored by specialized non-`KvCache` backends such as Gemma 4, Glimmer, Mistral 5, GLM 5.3, and DeepSeek V4); `nvfp4`: block-16 E2M1 K/V caches; `bf16`: the model's precision, 30 784 bytes per token (F16 on Inkling 2) |
+| `--kv-cache` | `q8`: 8-bit attention K/V caches (q8_0), 14 976 bytes per token of context (Inkling 2 also defaults to `q8` on GPUs without matrix units, `17/32` of F16) | `q4`: affine 4-bit block-32 K/V caches (`q4_gs32`, 20 bytes per 32 values = `0.625 B/val`, 1.7x smaller than `q8` and 3.2x smaller than `bf16`, shared across Qwen4 and generic GraphIR full-attention models such as Qwen3.5/3.6 and wired checkpoints; rejected on Inkling 2, ignored by specialized non-`KvCache` backends such as Gemma 4, Glimmer, Mistral 5, GLM 5.3, and DeepSeek V4); `nvfp4`: block-16 E2M1 K/V caches; `nvfp4h`: `nvfp4` hardened against outliers, Qwen4 only ([K/V cache formats](architecture.md)); `bf16`: the model's precision, 27 456 bytes per token (F16 on Inkling 2) |
 | `--cached-states` | `int8`: block-32 INT8 codes + BF16 scales for cached GDN recurrent-state checkpoints (~3.76x smaller than FP32; overridden by `LILY_CACHED_STATES`) | `exact`: uncompressed FP32 recurrent-state checkpoints |
 | `--cache-bytes` | the remaining working set after weights and headroom, subject to the model floor and memory limit | explicit budgets must meet the model's minimum. Without a model floor, bf16 requires at least 8 GiB |
 | `--max-batch` | 4 | 1 serves one request at a time |
@@ -520,8 +551,8 @@ block size. Cost-aware multi-branch Markov tree verification
 `LILY_QWEN4_TREE_BUDGET` and `LILY_QWEN4_TREE_OVERHEAD` tune pruning)
 automatically falls back to linear drafting when branching does not pay off.
 Past DFlash2's sliding window, low acceptance triggers a timed probe of
-native MTP. DFlash2 disables disk persistence, while resident Qwen4,
-Qwen3.5/3.6 and Glimmer loads can still batch requests with it.
+native MTP. Qwen4 and Glimmer sessions with DFlash2 persist to disk, and
+resident Qwen4, Qwen3.5/3.6 and Glimmer loads can batch requests with it.
 
 On Qwen4-35B-A3B, `--loop-sidecar <path>` (`LILY_LOOP_SIDECAR`;
 [qwen4-35b-a3b.md](qwen4-35b-a3b.md)) loads an Adaptive-Looped-Qwen4 core

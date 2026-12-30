@@ -92,6 +92,10 @@ struct Cli {
     /// `nvfp4` (block-16 packed
     /// E2M1 codes with one E4M3 scale byte per 16 values, ~1.9x smaller than
     /// q8, matching Qwen4's native QAT KV format; unsupported on Inkling 2),
+    /// `nvfp4h` (Qwen4 only: `nvfp4` with the key mean taken out, rows
+    /// Hadamard-rotated, and the first 16 and newest 256 tokens in bf16; 6 MB
+    /// more a session, drafts are verified as a line instead of a tree, not
+    /// with `--loop-sidecar`),
     /// or `bf16` (F16 on Inkling 2; not with the Qwen expert cache). Each
     /// format keeps its own disk tier directory, each with the full
     /// `--disk-cache-bytes`. The `LILY_KV_CACHE` environment variable
@@ -121,6 +125,14 @@ struct Cli {
     /// Least recently used sessions go first.
     #[arg(long, default_value = "100G")]
     disk_cache_bytes: String,
+
+    /// Most gigabytes the disk tier may write in any 24 hours, e.g. `50`
+    /// (or with a unit, `500M`), to limit the wear of the SSD; `0` sets no
+    /// limit. Once they are used up, sessions stay in memory only, and one
+    /// evicted from there is dropped and prefilled again when it returns.
+    /// The count covers the whole --disk-cache-dir and survives a restart.
+    #[arg(long, value_name = "GB", default_value = "0")]
+    disk_cache_daily_writes: String,
 
     /// How long an evicted session may sit unused on disk before it is
     /// deleted, e.g. `3d`, `12h`, `90m`; `0` keeps entries until the budget
@@ -314,7 +326,7 @@ struct Cli {
     /// checkpoint files as requests route to them, which costs prefill and
     /// decode speed the more experts are left out; requests are served one
     /// at a time (--max-batch above 1 refuses to start), speculative
-    /// decoding stays on and K/V caches support q8, q4 and nvfp4. The
+    /// decoding stays on and K/V caches support q8, q4, nvfp4 and nvfp4h. The
     /// automatic native plan budgets one full session in memory. See
     /// docs/low-ram-experts.md. To try that mode on a bigger machine,
     /// LILY_MEMORY_GB=64 plans as if the machine had 64 GB.
@@ -403,6 +415,14 @@ struct Cli {
     #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true", action = clap::ArgAction::Set)]
     strict_thinking: bool,
 
+    /// End a chat turn (`finish_reason: "stop"`) when the model makes the
+    /// same tool call this many times in a row since the last user message,
+    /// with the same arguments and, where the client answered, the same
+    /// result. The last call is withheld. 0 (the default) never does; 1 is
+    /// refused, as it would withhold every call.
+    #[arg(long, default_value_t = 0, value_parser = parse_tool_loop_max_repeats)]
+    tool_loop_max_repeats: usize,
+
     /// JSON file replacing the texts the thinking controls insert:
     /// `{"close": ["..."], "nudges": [{"at": 0.5, "texts": ["..."]}]}`.
     #[arg(long)]
@@ -463,6 +483,13 @@ struct Cli {
     debug_inject_metal_fault: Option<u64>,
 }
 
+fn parse_tool_loop_max_repeats(text: &str) -> Result<usize, String> {
+    match text.parse::<usize>().map_err(|e| format!("{e}"))? {
+        1 => Err("use 0 (off) or at least 2".to_owned()),
+        n => Ok(n),
+    }
+}
+
 fn parse_positive_usize(text: &str) -> Result<usize, String> {
     let n: usize = text.parse().map_err(|e| format!("{e}"))?;
     if n == 0 {
@@ -495,6 +522,17 @@ fn parse_bytes(text: &str) -> Result<usize> {
         other => anyhow::bail!("unknown byte unit {other:?}"),
     };
     Ok((value * scale) as usize)
+}
+
+/// [`parse_bytes`] with a bare number in gigabytes.
+fn parse_gigabytes(text: &str) -> Result<u64> {
+    let text = text.trim();
+    let bytes = if text.ends_with(|c: char| c.is_ascii_digit()) {
+        parse_bytes(&format!("{text}G"))
+    } else {
+        parse_bytes(text)
+    };
+    Ok(bytes? as u64)
 }
 
 /// The disk tier's default directory: `$XDG_CACHE_HOME/lily/sessions`, or
@@ -668,6 +706,7 @@ fn run() -> Result<()> {
             None => default_disk_cache_dir()?,
         }),
         disk_cache_bytes: parse_bytes(&cli.disk_cache_bytes)? as u64,
+        disk_cache_daily_writes: parse_gigabytes(&cli.disk_cache_daily_writes)?,
         disk_cache_ttl_secs: parse_duration_secs(&cli.disk_cache_ttl)?,
         durable_min_tokens: cli.durable_min_tokens,
         decode_checkpoint_tokens: cli.decode_checkpoint_tokens,
@@ -711,6 +750,7 @@ fn run() -> Result<()> {
             strict_thinking: cli.strict_thinking,
             grace: cli.thinking_budget_grace,
         },
+        tool_loop_max_repeats: cli.tool_loop_max_repeats,
         thinking_texts: cli.thinking_texts,
         queue: cli.queue,
         max_batch: cli.max_batch,
@@ -787,6 +827,17 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_tool_loop_guard_is_off_unless_given_and_refuses_one() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["lily", "--model", "m"][..], args].concat())
+                .map(|cli| cli.tool_loop_max_repeats)
+        };
+        assert_eq!(parse(&[]).expect("parse"), 0);
+        assert_eq!(parse(&["--tool-loop-max-repeats", "3"]).expect("parse"), 3);
+        assert!(parse(&["--tool-loop-max-repeats", "1"]).is_err());
+    }
+
     /// `--kv-cache` and `--max-batch` stay unset unless given, so the server
     /// tells an explicit value (which may refuse to start) from the default.
     #[test]
@@ -821,10 +872,35 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(nvfp4.kv_cache, Some(KvFormat::Nvfp4));
+        let nvfp4h =
+            Cli::try_parse_from(["lily", "--model", "m", "--kv-cache", "nvfp4h"])
+                .unwrap();
+        assert_eq!(nvfp4h.kv_cache, Some(KvFormat::Nvfp4H));
         assert_eq!(
             nvfp4.cached_states,
             Some(lily::kernels::state_codec::CachedStates::Exact)
         );
+    }
+
+    #[test]
+    fn daily_writes_are_gigabytes_and_off_by_default() {
+        let daily = |args: &[&str]| {
+            let cli = Cli::try_parse_from(["lily", "--model", "m"].iter().chain(args))
+                .expect("parse");
+            parse_gigabytes(&cli.disk_cache_daily_writes)
+        };
+        assert_eq!(daily(&[]).expect("default"), 0);
+        for (text, bytes) in [
+            ("0", 0),
+            ("50", 53_687_091_200),
+            ("0.5", 536_870_912),
+            ("50G", 53_687_091_200),
+            ("500M", 524_288_000),
+        ] {
+            let given = daily(&["--disk-cache-daily-writes", text]);
+            assert_eq!(given.expect(text), bytes, "{text}");
+        }
+        assert!(daily(&["--disk-cache-daily-writes", "lots"]).is_err());
     }
 
     /// `--reasoning-effort` takes the template's names and the request

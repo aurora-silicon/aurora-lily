@@ -55,6 +55,12 @@ pub(crate) fn small_matrices(ctx: &MetalContext) -> bool {
         && ctx.max_workgroup_shared_memory() >= 17_408
 }
 
+/// Whether [`attention`] splits the keys of a prompt's rows, and so needs `partial`
+/// for each of them. Both matrix paths reduce a prompt row in one group.
+pub(crate) fn prompt_uses_partial(ctx: &MetalContext) -> bool {
+    !ctx.matrix_units() && !small_matrices(ctx)
+}
+
 /// Keys of a decoded row to a group of `glimmer_attn_m8.comp`, and the most groups.
 /// With all keys in one group, one row takes 1.21 ms a layer behind 32,768 tokens and
 /// 4.78 behind 131,072, eight rows 2.20 and 8.70; so 0.35 and 1.24, 1.93 and 7.37

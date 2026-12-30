@@ -130,7 +130,7 @@ fn want_stream_exact_accounting_fits_iq2_xxs_resident_under_budget() {
         let dspark_limit = match kv {
             KvFormat::Bf16 => limit_8_8_gib,
             KvFormat::Q8 => limit_8_6_gib,
-            KvFormat::Q4 | KvFormat::Nvfp4 => unreachable!(),
+            KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => unreachable!(),
         };
         assert!(
             est_dspark.should_stream(dspark_limit),

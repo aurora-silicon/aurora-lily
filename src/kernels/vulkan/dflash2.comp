@@ -447,11 +447,17 @@ void main() {
 #endif
 
 // Fused side-1 grouped dynamic causal convolution + residual add + RMSNorm
-// (w_bias = 0) for DFlash2 (`H <= 4096`). Replaces grouped_conv_bf16(side=1) +
+// (w_bias = 0) for DFlash2 (`H <= 4096`, or `H <= 8192` for the `_wide` build,
+// which caches twice as many values per thread). Replaces grouped_conv_bf16(side=1) +
 // add_rmsnorm_bf16, eliminating 10 dispatches, 10 barriers, and 10 full-tensor
 // intermediate round-trips per draft pass while matching BF16 boundaries.
 // Grid: Threadgroups (1, rows, 1), threadgroup (256, 1, 1).
-#ifdef KERNEL_dflash2_conv_add_rmsnorm_bf16
+#if defined(KERNEL_dflash2_conv_add_rmsnorm_bf16) || defined(KERNEL_dflash2_conv_add_rmsnorm_wide_bf16)
+#ifdef KERNEL_dflash2_conv_add_rmsnorm_wide_bf16
+#define CAR_ITERS 32u
+#else
+#define CAR_ITERS 16u
+#endif
 shared float car_partial[8];
 shared float car_inv_rms;
 void main() {
@@ -479,9 +485,9 @@ void main() {
     const uint delta_base = (r * 2u + side) * taps * num_groups;
     const uint base_side = side * taps * H;
 
-    uint16_t cached[16];
+    uint16_t cached[CAR_ITERS];
     float sq_acc = 0.0;
-    for (uint j = 0u; j < 16u; ++j) {
+    for (uint j = 0u; j < CAR_ITERS; ++j) {
         const uint c = tid + j * 256u;
         if (c >= H) break;
         const uint g = c / group_size;
@@ -511,7 +517,7 @@ void main() {
     }
     barrier();
     const float inv = car_inv_rms;
-    for (uint j = 0u; j < 16u; ++j) {
+    for (uint j = 0u; j < CAR_ITERS; ++j) {
         const uint c = tid + j * 256u;
         if (c >= H) break;
         out_norm.v[r * H + c] = bf16_bits(bf16_value(cached[j]) * inv * bf16_value(norm_w.v[c]));
@@ -520,10 +526,16 @@ void main() {
 #endif
 
 // Vectorized 4-BF16-per-iteration fused side-1 grouped dynamic causal conv +
-// residual add + RMSNorm (w_bias = 0) for H <= 4096, H % 4 == 0, group_size % 4 == 0.
+// residual add + RMSNorm (w_bias = 0) for H <= 4096 (H <= 8192 for the `_wide`
+// build), H % 4 == 0, group_size % 4 == 0.
 // Cuts global loads/stores and delta reads 4x while preserving exact BF16 boundaries.
 // Grid: Threadgroups (1, rows, 1), threadgroup (256, 1, 1).
-#ifdef KERNEL_dflash2_conv_add_rmsnorm_vec4_bf16
+#if defined(KERNEL_dflash2_conv_add_rmsnorm_vec4_bf16) || defined(KERNEL_dflash2_conv_add_rmsnorm_vec4_wide_bf16)
+#ifdef KERNEL_dflash2_conv_add_rmsnorm_vec4_wide_bf16
+#define CAR4_ITERS 8u
+#else
+#define CAR4_ITERS 4u
+#endif
 shared float car4_partial[8];
 shared float car4_inv_rms;
 void main() {
@@ -552,9 +564,9 @@ void main() {
     const uint delta_base = (r * 2u + side) * taps * num_groups;
     const uint base_side = side * taps * H;
 
-    uvec2 cached[4];
+    uvec2 cached[CAR4_ITERS];
     float sq_acc = 0.0;
-    for (uint j = 0u; j < 4u; ++j) {
+    for (uint j = 0u; j < CAR4_ITERS; ++j) {
         const uint c4 = tid + j * 256u;
         if (c4 >= h4) break;
         const uint c = c4 << 2u;
@@ -587,7 +599,7 @@ void main() {
     }
     barrier();
     const float inv = car4_inv_rms;
-    for (uint j = 0u; j < 4u; ++j) {
+    for (uint j = 0u; j < CAR4_ITERS; ++j) {
         const uint c4 = tid + j * 256u;
         if (c4 >= h4) break;
         const uint c = c4 << 2u;

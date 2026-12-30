@@ -33,7 +33,7 @@ use crate::kernels::gemm::{gemm_bf16_nt, gemm_bf16_nt_prefill};
 use crate::kernels::loop_sidecar::{
     loop_entry_combine, loop_entry_prep, loop_mixer_combine, loop_mixer_norm,
 };
-use crate::kernels::qsa::INDEXER_D;
+use crate::kernels::qsa::{INDEXER_D, raw_key_spans};
 use crate::metal::{Buffer, ComputePass, MetalContext};
 use crate::safetensors::{Checkpoint, SafetensorsDType};
 use crate::tensor::{DType, Tensor};
@@ -317,6 +317,11 @@ impl QsaLayerSnap {
                     Tensor::zeros(ctx, &[kvh, m_cap, hd / 2], DType::I8)?,
                     Some(Tensor::zeros(ctx, &[kvh, m_cap, groups], DType::F16)?),
                 )
+            }
+            // Its bf16 ring and header would keep the last pass's row where
+            // the snapshots put back an earlier one.
+            KvFormat::Nvfp4H => {
+                bail!("--kv-cache nvfp4h does not run with a multi-pass --loop-sidecar")
             }
             KvFormat::Nvfp4 => {
                 let groups = hd / crate::kernels::attention::KV_NVFP4_GROUP;
@@ -602,7 +607,7 @@ fn qsa_layer_snap_bytes(
                 .saturating_mul(DType::F16.size() as u64);
             vals.saturating_add(scales).saturating_mul(2)
         }
-        KvFormat::Nvfp4 => {
+        KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
             let groups =
                 (cfg.head_dim / crate::kernels::attention::KV_NVFP4_GROUP) as u64;
             let vals = kvh.saturating_mul(m).saturating_mul(hd / 2);
@@ -1718,10 +1723,14 @@ fn copy_qsa_layer(
             copy_dir(&vs.view(cs_off, &[m, g])?, &svs.view(ss_off, &[m, g])?)?;
         }
     }
-    copy_dir(
-        &idx_keys.view(pos * INDEXER_D, &[m, INDEXER_D])?,
-        &snap.idx_keys.view(0, &[m, INDEXER_D])?,
-    )?;
+    let ring = idx_keys.shape()[0];
+    ensure!(m <= ring, "QSA snap rows {m} exceed a raw-key ring of {ring}");
+    for (row, offset, n) in raw_key_spans(pos, m, ring) {
+        copy_dir(
+            &idx_keys.view(row * INDEXER_D, &[n, INDEXER_D])?,
+            &snap.idx_keys.view(offset * INDEXER_D, &[n, INDEXER_D])?,
+        )?;
+    }
     let first_blk = pos / ratio;
     let complete = (pos + m) / ratio;
     let n_blk = complete.saturating_sub(first_blk);

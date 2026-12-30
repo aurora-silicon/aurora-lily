@@ -1888,10 +1888,10 @@ impl Gemma4GraphExec {
             )?;
             pass.memory_barrier()?;
             // When streaming experts from SSD, run the tiny router projection
-            // first and signal `routed` immediately so the host SSD read threads
+            // first and post the request immediately so the host SSD read threads
             // fetch missed experts in parallel while the GPU executes the dense
             // GeGLU MLP (`gate`, `up`, `geglu`, `down`).
-            let cached_seq = if let Some(cache) = &self.expert_cache
+            let requested = if let Some(cache) = &self.expert_cache
                 && mw.slot_of.is_some()
             {
                 self.proj(ctx, pass, sc, &[(&mw.router, &ms.rlogits)], &sc.t, m)?;
@@ -1907,10 +1907,10 @@ impl Gemma4GraphExec {
                     cfg.n_expert,
                     cfg.n_expert_used,
                 )?;
+                pass.memory_barrier()?;
                 let link = cache.link();
-                let seq = link.enqueue(il, &ms.sel, m * cfg.n_expert_used);
-                pass.on_abandon(link.canceller(seq));
-                pass.signal_event(&link.routed, seq)?;
+                let request =
+                    link.encode_request(pass, il, &ms.sel, m * cfg.n_expert_used)?;
                 self.proj_q8(
                     ctx,
                     pass,
@@ -1924,7 +1924,7 @@ impl Gemma4GraphExec {
                 g4::geglu(ctx, pass, &sc.g, &sc.u, &sc.mid, m * cfg.ff_of(il))?;
                 pass.memory_barrier()?;
                 self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
-                Some((link, seq))
+                Some((link, request))
             } else {
                 self.proj_q8(
                     ctx,
@@ -1959,8 +1959,8 @@ impl Gemma4GraphExec {
                 self.proj(ctx, pass, sc, &[(&l.down, &sc.m1)], &sc.mid, m)?;
                 None
             };
-            if let Some((link, seq)) = cached_seq {
-                pass.wait_event(&link.ready, seq)?;
+            if let Some((link, request)) = requested {
+                link.encode_request_wait(pass, request)?;
             }
 
             let is_mlx_moe =

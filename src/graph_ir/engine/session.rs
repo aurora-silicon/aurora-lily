@@ -601,9 +601,7 @@ impl Persistence for GraphModel {
             GraphBackend::Ds4(exec) => {
                 (!exec.has_dspark()).then(|| exec.persistence_format())
             }
-            GraphBackend::Qwen4Exp(exec) => {
-                (!exec.has_dflash2()).then(|| exec.persistence_format())
-            }
+            GraphBackend::Qwen4Exp(exec) => Some(exec.persistence_format()),
             GraphBackend::Inkling2(exec) => exec.persistence_format(),
             #[cfg(target_os = "linux")]
             GraphBackend::Mistral5(exec) => Some(exec.persistence_format()),

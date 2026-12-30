@@ -55,7 +55,7 @@ turn and end of text stop generation. Raw completions keep the wire format.
 * Local KV rings keep one extra prefill chunk for parallel writes. The
   13 global layers grow with the session, adding 13 KiB per token. Both
   use FP16 regardless of `--kv-cache`. Checkpoints save the live windows.
-  Disk persistence is available for the target alone.
+  Sessions persist to disk with the assistant's context when it is loaded.
 * With or without DFlash2, a resident target without a memory limit can
   decode up to four requests in one GPU pass. Each request keeps its own
   position, rings, global cache and sampler. Set `--max-batch 1` for

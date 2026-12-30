@@ -550,6 +550,7 @@ pub(super) fn compute_session_bytes_for(
     mtp: bool,
     kv_format: KvFormat,
     cached_states: CachedStates,
+    prefill_chunk: usize,
     capacity: usize,
     checkpoints: usize,
 ) -> Result<u64> {
@@ -557,7 +558,12 @@ pub(super) fn compute_session_bytes_for(
     let count =
         |kind: LayerType| cfg.layer_types.iter().filter(|t| **t == kind).count();
     let attn_layers = count(LayerType::FullAttention) + usize::from(mtp);
-    let caches = attn_layers.saturating_mul(attn_layer_bytes(cfg, kv_format, capacity));
+    let raw_keys = raw_key_bytes(qsa::raw_key_ring_rows(prefill_chunk));
+    let caches = attn_layers.saturating_mul(
+        attn_layer_bytes(cfg, kv_format, capacity).saturating_add(raw_keys),
+    );
+    let raw_tail =
+        attn_layers.saturating_mul(raw_key_bytes(cfg.indexer.compress_ratio));
     let state = cfg.linear_num_value_heads
         * GDN_HEAD_DIM
         * GDN_HEAD_DIM
@@ -586,7 +592,8 @@ pub(super) fn compute_session_bytes_for(
     let snapshot = gdn_layers
         .saturating_mul(state_snap.saturating_add(conv))
         .saturating_add(ple)
-        .saturating_add(hidden);
+        .saturating_add(hidden)
+        .saturating_add(raw_tail);
     let bytes = crate::engine::memory::with_snapshots(
         live as u64,
         snapshot as u64,
@@ -596,15 +603,16 @@ pub(super) fn compute_session_bytes_for(
     Ok(bytes)
 }
 
-/// A session at its largest: all of it, and the second copy of one attention
-/// layer's cache that growing makes. Checkpoints count in the format they are
-/// kept in, as in the plan: counted as FP32 where they are INT8, each would take
-/// about 44 MiB of a Qwen4-35B-A3B context that nothing allocates.
+/// A session at its largest: all of it, and the second copy of the stores of
+/// one attention layer that growing makes. Checkpoints count in the format they
+/// are kept in, as in the plan: counted as FP32 where they are INT8, each would
+/// take about 44 MiB of a Qwen4-35B-A3B context that nothing allocates.
 pub(super) fn compute_session_peak(
     cfg: &Qwen4ExpConfig,
     mtp: bool,
     kv_format: KvFormat,
     cached_states: CachedStates,
+    prefill_chunk: usize,
     capacity: usize,
     checkpoints: usize,
 ) -> Result<u64> {
@@ -613,6 +621,7 @@ pub(super) fn compute_session_peak(
         mtp,
         kv_format,
         cached_states,
+        prefill_chunk,
         capacity,
         checkpoints,
     )?
@@ -620,11 +629,13 @@ pub(super) fn compute_session_peak(
     .context("Qwen4 session growth estimate overflow")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_longest_context(
     cfg: &Qwen4ExpConfig,
     mtp: bool,
     kv_format: KvFormat,
     cached_states: CachedStates,
+    prefill_chunk: usize,
     cap: usize,
     room: u64,
     checkpoints: usize,
@@ -635,6 +646,7 @@ fn compute_longest_context(
             mtp,
             kv_format,
             cached_states,
+            prefill_chunk,
             (context + LOOKAHEAD).min(MAX_SEQ),
             checkpoints,
         )
@@ -2350,6 +2362,7 @@ impl Qwen4ExpGraphExec {
             load_mtp,
             kv_format,
             cached_states,
+            prefill_chunk,
             default_session_ctx,
             checkpoints,
         )?
@@ -2361,6 +2374,7 @@ impl Qwen4ExpGraphExec {
                     load_mtp,
                     sc.kv_format,
                     cached_states,
+                    prefill_chunk,
                     sc.max_seq,
                     sc.checkpoints,
                 )?
@@ -2378,6 +2392,7 @@ impl Qwen4ExpGraphExec {
                     load_mtp,
                     sc.kv_format,
                     cached_states,
+                    prefill_chunk,
                     sc.max_seq,
                     sc.checkpoints,
                 )?
@@ -3054,6 +3069,10 @@ impl Qwen4ExpGraphExec {
                     !with_mtp,
                     "--loop-sidecar (num_passes > 1) cannot be combined with speculative decoding (--mtp-drafts > 0)"
                 );
+                ensure!(
+                    kv_format != KvFormat::Nvfp4H,
+                    "--loop-sidecar (num_passes > 1) cannot be combined with --kv-cache nvfp4h"
+                );
             }
             eprintln!(
                 "qwen4 loop: loaded core [{}..{}) T={}, adaptive={}, tau=({:.3}, {:.3}), {:.1} MiB from {}",
@@ -3462,6 +3481,7 @@ impl Qwen4ExpGraphExec {
                 drafts_under_cache,
                 s.kv_format,
                 cached_states,
+                configured_prefill_chunk(),
                 s.max_seq,
                 s.checkpoints,
             )?,
@@ -3738,6 +3758,10 @@ impl Qwen4ExpGraphExec {
                 ensure!(
                     !with_mtp,
                     "--loop-sidecar (num_passes > 1) cannot be combined with speculative decoding (--mtp-drafts > 0)"
+                );
+                ensure!(
+                    kv_format != KvFormat::Nvfp4H,
+                    "--loop-sidecar (num_passes > 1) cannot be combined with --kv-cache nvfp4h"
                 );
             }
             eprintln!(
@@ -4124,6 +4148,7 @@ impl Qwen4ExpGraphExec {
                 mtp,
                 exec.kv_format,
                 exec.cached_states,
+                exec.prefill_chunk,
                 capacity,
                 checkpoints,
             )?
@@ -4145,6 +4170,7 @@ impl Qwen4ExpGraphExec {
                 mtp,
                 exec.kv_format,
                 exec.cached_states,
+                exec.prefill_chunk,
                 exec.context_cap,
                 limit.saturating_sub(allocated).saturating_sub(df_ring_total(exec)?),
                 checkpoints,
@@ -4189,6 +4215,7 @@ impl Qwen4ExpGraphExec {
                 mtp,
                 self.kv_format,
                 self.cached_states,
+                self.prefill_chunk,
                 capacity,
                 0,
             )?;

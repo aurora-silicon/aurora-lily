@@ -337,7 +337,7 @@ mod store {
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     use anyhow::{Result, bail};
@@ -1184,6 +1184,66 @@ mod store {
         let disk = store.disk().expect("disk");
         assert_eq!(disk.len(), 1);
         assert_eq!(disk.entries()[0].tokens, b, "real spill replaces A with B");
+
+        store.drop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With the daily writes used up the write ahead settles, an eviction
+    /// drops the session without writing it, and both work again a day later.
+    #[test]
+    fn used_up_daily_writes_cost_only_the_copies() {
+        let root = std::env::temp_dir()
+            .join(format!("lily-session-test-daily-writes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let time = Arc::new(AtomicU64::new(1_800_000_000));
+        let clock = time.clone();
+        // Room for the 316 bytes of one session, not for two.
+        let disk = DiskStore::open(&root, "fake", 1 << 30, 0)
+            .expect("disk")
+            .with_daily_writes_at(600, Box::new(move || clock.load(Ordering::Relaxed)));
+        let mut store = SessionStore::<Model>::new(2_000_000, 16, 3)
+            .with_disk(disk)
+            .with_write_ahead(2_000_000);
+        for seed in 1..=4 {
+            store.entries.push(resident_session(
+                prompt(seed, 300),
+                seed.into(),
+                seed.into(),
+            ));
+        }
+
+        assert!(store.write_ahead_when(true), "A fits");
+        store.join_write_ahead();
+        // B and C are refused once each, then nothing is left to try.
+        for _ in 0..3 {
+            assert!(!store.write_ahead_when(true));
+        }
+        assert_eq!(store.len(), 4, "every session stays in memory");
+        let deferred = |store: &SessionStore<Model>| {
+            store.entries.iter().filter(|s| s.disk == DiskCopy::Deferred).count()
+        };
+        assert_eq!(deferred(&store), 2);
+
+        // A is on disk, B is dropped unwritten.
+        assert!(store.evict_lru_when(true));
+        assert!(store.evict_lru_when(true));
+        let evictions = store.evictions;
+        assert_eq!(
+            (evictions.evicted, evictions.written_ahead, evictions.spilled),
+            (2, 1, 0)
+        );
+        let on_disk = |store: &SessionStore<Model>| -> Vec<Vec<u32>> {
+            let disk = store.disk().expect("disk");
+            disk.entries().iter().map(|e| e.tokens.clone()).collect()
+        };
+        assert_eq!(on_disk(&store), vec![prompt(1, 300)]);
+
+        // A day later C, once deferred, spills.
+        time.fetch_add(25 * 3600, Ordering::Relaxed);
+        assert!(store.evict_lru_when(true));
+        assert_eq!(store.evictions.spilled, 1);
+        assert_eq!(on_disk(&store), vec![prompt(1, 300), prompt(3, 300)]);
 
         store.drop_all();
         let _ = std::fs::remove_dir_all(&root);

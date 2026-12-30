@@ -1543,6 +1543,20 @@ impl UnifiedState {
         cached_states: CachedStates,
         r: &mut dyn Read,
     ) -> Result<UnifiedSnapshot> {
+        let snapshot = Self::read_snapshot_head(ctx, plans, max_seq, cached_states, r)?;
+        expect_layout_end(r, "snapshot")?;
+        Ok(snapshot)
+    }
+
+    /// [`Self::read_snapshot_with_mode`] for a file that goes on after the
+    /// snapshot. Leaves `r` there.
+    pub(crate) fn read_snapshot_head(
+        ctx: &MetalContext,
+        plans: &[LayerStatePlan],
+        max_seq: usize,
+        cached_states: CachedStates,
+        r: &mut dyn Read,
+    ) -> Result<UnifiedSnapshot> {
         validate_plans(plans)?;
         let pos = checkpoint::read_position(r, max_seq)?;
         let use_int8 = cached_states == CachedStates::Int8;
@@ -1648,7 +1662,6 @@ impl UnifiedState {
             };
             slots.push(snap);
         }
-        expect_layout_end(r, "snapshot")?;
         Ok(UnifiedSnapshot { pos, slots, gdn_codes })
     }
 
@@ -1810,6 +1823,7 @@ fn kv_format_row_bytes(format: KvFormat, head_dim: usize) -> Result<Vec<usize>> 
                 (head_dim / KV_NVFP4_GROUP) * DType::I8.size(),
             ])
         }
+        KvFormat::Nvfp4H => bail!("nvfp4h K/V caches are for Qwen4 only"),
     }
 }
 

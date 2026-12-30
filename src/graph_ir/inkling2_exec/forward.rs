@@ -2416,11 +2416,16 @@ impl Inkling2GraphExec {
                     && layer.slot_of.is_some()
                 {
                     let link = cache.link();
-                    let seq = link.enqueue_after(ip, route_ids, rows_k, delay);
-                    cp.on_abandon(link.canceller(seq));
-                    if delay == 0 {
-                        cp.signal_event(&link.routed, seq)?;
-                        cp.wait_event(&link.ready, seq)?;
+                    if !defer_routes || waits_alone(&self.decode_delays, visit_idx) {
+                        let request = link.encode_request(cp, ip, route_ids, rows_k)?;
+                        link.encode_request_wait(cp, request)?;
+                    } else {
+                        let seq = link.enqueue_after(ip, route_ids, rows_k, delay);
+                        cp.on_abandon(link.canceller(seq));
+                        if delay == 0 {
+                            cp.signal_event(&link.routed, seq)?;
+                            cp.wait_event(&link.ready, seq)?;
+                        }
                     }
                 }
             }

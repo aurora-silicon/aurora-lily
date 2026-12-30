@@ -1329,6 +1329,160 @@ fn direct_lane_posts_ahead_ids_with_routed_ids() {
     assert!(!host.take_with_ahead(9, &mut got, 4, &mut got_ahead, 4, 16));
 }
 
+/// The lane takes requests that fit, rests after a slow answer and opens again
+/// by itself.
+#[test]
+fn direct_lane_rests_after_a_slow_answer_and_opens_again() {
+    use super::{LANE_IDS, LANE_REST, LANE_SLOW};
+    let service = service();
+    assert!(service.lane_open(0, LANE_IDS));
+    assert!(!service.lane_open(0, LANE_IDS + 1), "ids past the lane's room");
+
+    service.lane_answered(10, LANE_SLOW);
+    assert!(service.lane_open(10, 8), "an answer in time keeps it open");
+    service.lane_answered(10, LANE_SLOW + std::time::Duration::from_nanos(1));
+    assert!(!service.lane_open(10, 8));
+    assert!(!service.lane_open(10 + LANE_REST - 1, 8), "the last one to rest");
+    assert!(service.lane_open(10 + LANE_REST, 8));
+    assert!(!service.lane_open(10 + LANE_REST, LANE_IDS + 1));
+}
+
+/// Each reason to end the command buffer picks the events, and a pass dropped
+/// between a request and its wait leaves nothing for the service thread.
+#[test]
+fn requests_fall_back_to_the_events_and_die_with_their_pass() {
+    let ctx = MetalContext::new().expect("context");
+    let link = super::new_link(&ctx, true, None).expect("link");
+    if link.lane.is_none() {
+        return;
+    }
+    let ids = Tensor::zeros(&ctx, &[super::LANE_IDS + 1], DType::U32).expect("ids");
+    let encode = |link: &super::ExpertCacheLink, short: bool, count: usize| {
+        let pass = ctx.begin_concurrent().expect("pass");
+        if short {
+            pass.set_short();
+        }
+        let request = link.encode_request(&pass, 0, &ids, count).expect("request");
+        let queue = link.service.requests.lock().unwrap();
+        let last = queue.back().expect("queued");
+        assert_eq!((last.seq, last.count), (request.seq, count));
+        assert_eq!(last.direct, request.direct);
+        drop(queue);
+        drop(pass);
+        assert!(queued(&link.service).is_empty(), "an abandoned request stayed queued");
+        assert!(link.service.is_cancelled(request.seq));
+        request.direct
+    };
+    assert!(encode(&link, true, 8));
+    assert!(encode(&link, true, super::LANE_IDS));
+    assert!(!encode(&link, false, 8), "a prefill pass");
+    assert!(!encode(&link, true, super::LANE_IDS + 1), "too many ids");
+
+    let rests_to = link.last_seq() + 2;
+    link.service.lane_rests_to.store(rests_to, Ordering::Relaxed);
+    assert!(!encode(&link, true, 8), "resting");
+    assert!(!encode(&link, true, 8), "still resting");
+    assert!(encode(&link, true, 8), "rested");
+
+    let events_only = super::new_link(&ctx, false, None).expect("link");
+    assert!(!encode(&events_only, true, 8), "no lane");
+}
+
+/// One pass whose layers go through the lane, then the events while it rests,
+/// then the lane again: at every layer the host gets that layer's ids, and the
+/// GPU reads what the host wrote for it. Other work runs before each wait.
+#[test]
+fn a_pass_mixes_direct_and_event_requests() {
+    const LAYERS: usize = 12;
+    const N: usize = 1024;
+    let ctx = MetalContext::new().expect("context");
+    let link = super::new_link(&ctx, true, None).expect("link");
+    let Some(lane) = link.lane.as_ref().map(super::DirectLane::host) else { return };
+    let ids = Tensor::zeros(&ctx, &[8], DType::U32).expect("ids");
+    let data = Tensor::zeros(&ctx, &[N], DType::U32).expect("data");
+    let out = Tensor::zeros(&ctx, &[LAYERS, N], DType::U32).expect("out");
+    let side = Tensor::zeros(&ctx, &[8], DType::U32).expect("side");
+    let sources: Vec<Tensor> = (0..LAYERS as u32)
+        .map(|l| {
+            let ids: Vec<u32> = (0..8).map(|i| l * 8 + i).collect();
+            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&ids), &[8], DType::U32)
+                .expect("source")
+        })
+        .collect();
+
+    let pass = ctx.begin_concurrent().expect("pass");
+    pass.set_short();
+    let mut direct = Vec::new();
+    for (l, source) in sources.iter().enumerate() {
+        if l == 4 {
+            let rests_to = link.last_seq() + 4;
+            link.service.lane_rests_to.store(rests_to, Ordering::Relaxed);
+        }
+        copy_words(&ctx, &pass, source, &ids).expect("ids");
+        pass.memory_barrier().expect("barrier");
+        let request = link.encode_request(&pass, l, &ids, 8).expect("request");
+        direct.push(request.direct);
+        copy_words(&ctx, &pass, source, &side).expect("side work");
+        link.encode_request_wait(&pass, request).expect("wait");
+        let row = out.view(l * N, &[N]).expect("row");
+        copy_words(&ctx, &pass, &data, &row).expect("read");
+        pass.memory_barrier().expect("barrier");
+    }
+    let want: Vec<bool> = (0..LAYERS).map(|l| !(4..8).contains(&l)).collect();
+    assert_eq!(direct, want);
+
+    let service = link.service.clone();
+    let (routed, ready) = (link.routed.clone(), link.ready.clone());
+    let bytes = data.contents_ptr() as usize;
+    let served = std::thread::spawn(move || {
+        let began = std::time::Instant::now();
+        let mut ids = Vec::new();
+        for l in 0..LAYERS as u32 {
+            let request = service.requests.lock().unwrap().pop_front().expect("queued");
+            loop {
+                let reached = if request.direct {
+                    lane.take(request.seq, &mut ids, request.count)
+                } else {
+                    routed.signaled_value() >= request.signal_seq
+                };
+                if reached {
+                    break;
+                }
+                assert!(!lane.gave_up(), "the pass gave up at layer {l}");
+                assert!(began.elapsed().as_secs() < 5, "layer {l} not posted");
+                std::hint::spin_loop();
+            }
+            if !request.direct {
+                // SAFETY: the pass wrote them before signalling, and the
+                // tensor outlives the thread, joined below.
+                ids = unsafe {
+                    core::slice::from_raw_parts(
+                        request.ids as *const u32,
+                        request.count,
+                    )
+                }
+                .to_vec();
+            }
+            assert_eq!(ids, (l * 8..l * 8 + 8).collect::<Vec<_>>());
+            for i in 0..N {
+                // SAFETY: `data` outlives the thread, and the GPU waits.
+                unsafe { (bytes as *mut u32).add(i).write_volatile(l + 1) };
+            }
+            if request.direct {
+                lane.signal(request.seq);
+            }
+            ready.signal(request.seq);
+        }
+    });
+    let pass_res = pass.commit_wait();
+    let host_res = served.join();
+    pass_res.expect("pass");
+    host_res.expect("host");
+    for (l, row) in out.to_u32().expect("out").chunks(N).enumerate() {
+        assert!(row.iter().all(|&v| v == l as u32 + 1), "stale bytes in layer {l}");
+    }
+}
+
 /// If a decode pass (`m = 1`) reserves lookahead slots stamped `seq + 1` and
 /// the next pass (`seq + 1`) routes more distinct experts than `keep_free`,
 /// `look_up` reclaims unrouted reservations instead of returning `Err` (`Lookup::Full`).

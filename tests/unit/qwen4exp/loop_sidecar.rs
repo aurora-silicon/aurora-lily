@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernels::attention::KvCache;
 use crate::kernels::loop_sidecar::{loop_hc_syndrome, loop_select_rows};
 
 fn hc_syndrome_cpu(x: &[f32], g: usize, h: usize) -> f32 {
@@ -447,8 +448,8 @@ fn peek_core_range_reads_sidecar_metadata_and_respects_pass_count() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn loop_sidecar_budget_bytes_accounts_for_weights_and_scratch() {
+/// The Qwen4-35B-A3B layout.
+fn config_35b() -> Qwen4ExpConfig {
     use crate::qwen4exp::config::{
         EosTokenIds, GateAct, IndexerConfig, QuantizationConfig, RopeParameters,
         StoragePolicy,
@@ -464,7 +465,7 @@ fn loop_sidecar_budget_bytes_accounts_for_weights_and_scratch() {
             }
         })
         .collect();
-    let cfg = Qwen4ExpConfig {
+    Qwen4ExpConfig {
         hidden_size: 2048,
         num_hidden_layers: 40,
         layer_types,
@@ -507,7 +508,12 @@ fn loop_sidecar_budget_bytes_accounts_for_weights_and_scratch() {
         storage: StoragePolicy::Q4,
         gguf_down_cols: None,
         checkpoint_layout: crate::qwen4exp::config::CheckpointLayout::Lily,
-    };
+    }
+}
+
+#[test]
+fn loop_sidecar_budget_bytes_accounts_for_weights_and_scratch() {
+    let cfg = config_35b();
 
     // No loop core or invalid range reserves 0 bytes.
     assert_eq!(loop_sidecar_budget_bytes(&cfg, None, 512, KvFormat::Q8), 0);
@@ -532,4 +538,51 @@ fn loop_sidecar_budget_bytes_accounts_for_weights_and_scratch() {
         delta > (24 << 20) && delta < (32 << 20),
         "unexpected chunk delta: {delta}"
     );
+}
+
+/// Pass 1's raw keys leave the ring in token order and go back to the same rows
+/// where the chunk wraps the ring's end.
+#[test]
+fn qsa_layer_copy_follows_the_raw_key_ring_across_its_end() {
+    let ctx = MetalContext::new().expect("metal context");
+    let cfg = config_35b();
+    let (ring, pos, m, ratio) = (16usize, 45usize, 6usize, 4usize);
+    let row = 2 * INDEXER_D;
+    let bytes: Vec<u8> = (0..ring * row).map(|i| (i / row * 13 + i) as u8).collect();
+    let layer = LayerState::Attn {
+        k_cache: KvCache::zeros(&ctx, KvFormat::Q8, 2, 64, 256).expect("k"),
+        v_cache: KvCache::zeros(&ctx, KvFormat::Q8, 2, 64, 256).expect("v"),
+        idx_keys: Tensor::from_bytes(&ctx, &bytes, &[ring, INDEXER_D], DType::BF16)
+            .expect("ring"),
+        blk_keys: Tensor::zeros(&ctx, &[16, INDEXER_D], DType::BF16).expect("blocks"),
+    };
+    let LayerState::Attn { idx_keys, .. } = &layer else { unreachable!() };
+    let snap = QsaLayerSnap::new(&ctx, &cfg, KvFormat::Q8, 8).expect("snap");
+    let copy = |to_snap| {
+        let pass = ctx.begin().expect("pass");
+        copy_qsa_layer(&ctx, &pass, &layer, &snap, pos, m, ratio, to_snap)
+            .expect("copy");
+        pass.commit_wait().expect("commit");
+    };
+    // Tokens 45..51 of a 16-row ring.
+    let rows = [13usize, 14, 15, 0, 1, 2];
+    copy(true);
+    for (i, r) in rows.into_iter().enumerate() {
+        assert_eq!(
+            snap.idx_keys.raw_bytes()[i * row..][..row],
+            bytes[r * row..][..row],
+            "token {}",
+            pos + i
+        );
+    }
+    idx_keys.zero_fill();
+    copy(false);
+    for r in 0..ring {
+        let got = &idx_keys.raw_bytes()[r * row..][..row];
+        if rows.contains(&r) {
+            assert_eq!(got, &bytes[r * row..][..row], "row {r}");
+        } else {
+            assert!(got.iter().all(|&b| b == 0), "row {r} is not the chunk's");
+        }
+    }
 }

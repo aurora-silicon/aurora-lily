@@ -191,6 +191,7 @@ mod gpu_tests {
                 output_multiplier: 1.0,
                 final_logit_softcapping: 0.0,
                 softcap_mode: SoftcapMode::BeforeCorrection,
+                identity: [0; 32],
             };
 
             let rng = std::cell::Cell::new(0x1234_5678_9abc_def0u64);

@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 
+use super::tool_loop::ToolLoopGuard;
 use super::tools::{
     ParsedToolCall, ToolGrammar, ToolSchema, parse_tool_calls_as, resolve_atem_tool,
 };
@@ -52,7 +53,8 @@ pub struct OutputParser<D: FnMut(&[u32]) -> Result<String>> {
     tool_grammar: ToolGrammar,
     stop_strings: Vec<String>,
     raw: bool,
-    /// Set once a stop string matched; further tokens are ignored.
+    /// Set once a stop string matched or the tool-loop guard tripped;
+    /// further tokens are ignored.
     pub stopped: bool,
     /// Whether any content or reasoning has been emitted (to trim the
     /// leading whitespace of a phase exactly once).
@@ -77,6 +79,12 @@ pub struct OutputParser<D: FnMut(&[u32]) -> Result<String>> {
     /// Exact opening tag matched when entering `Phase::ToolBlock`, preserved
     /// verbatim if an unterminated or malformed block falls back to raw text.
     tool_open: String,
+    /// How much of `buf` was searched for the closing tag in vain while in
+    /// `Phase::ToolBlock`: a call can carry a whole file, and searching it
+    /// from the start at every token is quadratic in its length.
+    tool_scanned: usize,
+    /// Ends the turn at a repeated tool call; `None` when off.
+    tool_loop: Option<ToolLoopGuard>,
     /// Optional recipient name carried by an Inkling 2 JSON tool opener
     /// (`<|message_model|><name><|content_invoke_tool_json|>`).
     inkling2_tool_recipient: Option<String>,
@@ -108,8 +116,21 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
             glimmer_header: false,
             glimmer_tool: None,
             tool_open: String::new(),
+            tool_scanned: 0,
+            tool_loop: None,
             inkling2_tool_recipient: None,
         }
+    }
+
+    /// Ends the turn ([`Self::stopped`]) at the call `guard` trips on.
+    pub fn with_tool_loop_guard(mut self, guard: Option<ToolLoopGuard>) -> Self {
+        self.tool_loop = guard;
+        self
+    }
+
+    /// The repeated call that ended the turn and its count, if one did.
+    pub fn tool_loop(&self) -> Option<(&str, usize)> {
+        self.tool_loop.as_ref()?.tripped()
     }
 
     /// Parses tool calls in `grammar` (Qwen's unless set).
@@ -424,6 +445,7 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                         let rest = self.buf[body_start..].to_string();
                         self.emit_text(&mut events, &before, Phase::Content);
                         self.phase = Phase::ToolBlock;
+                        self.tool_scanned = 0;
                         self.buf = rest;
                         continue;
                     }
@@ -472,7 +494,15 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                     let end = if mistral {
                         final_flush.then_some((self.buf.len(), self.buf.len()))
                     } else {
-                        self.buf.find(tool_end).map(|i| (i, i + tool_end.len()))
+                        // Again from where the tag may have begun already.
+                        let from = floor_char_boundary(
+                            &self.buf,
+                            self.tool_scanned.saturating_sub(tool_end.len() - 1),
+                        );
+                        self.tool_scanned = self.buf.len();
+                        self.buf[from..]
+                            .find(tool_end)
+                            .map(|i| (from + i, from + i + tool_end.len()))
                     };
                     let Some((idx, after)) = end else {
                         if final_flush {
@@ -510,6 +540,13 @@ impl<D: FnMut(&[u32]) -> Result<String>> OutputParser<D> {
                                 .is_none_or(|r| calls.iter().all(|c| c.name == r)) =>
                         {
                             for call in calls {
+                                if let Some(guard) = &mut self.tool_loop
+                                    && guard.trips(&call)
+                                {
+                                    self.stopped = true;
+                                    self.buf.clear();
+                                    return events;
+                                }
                                 self.tool_calls_emitted += 1;
                                 events.push(Event::ToolCall(call));
                             }

@@ -15,7 +15,8 @@
 //!   DFlash2 and full-context MTP with hysteresis cooldown.
 //! - [`ContextCopy`] maintains a compact two-way rolling 3-gram/4-gram suffix
 //!   table over the prompt and generated tokens. It proposes copies and
-//!   repeated one-token edits at zero GPU draft cost.
+//!   repeated one-token edits at zero GPU draft cost, and reads tool output
+//!   through its JSON escapes and line numbers ([`TextCodec`]).
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -147,7 +148,12 @@ pub fn decide_mtp_load(
 /// Whether the narrow draft vocabulary head is enabled (`LILY_DRAFT_HEAD`).
 /// Set `LILY_DRAFT_HEAD=full` to force the whole LM head.
 pub fn narrow_head_env() -> bool {
-    !std::env::var("LILY_DRAFT_HEAD").is_ok_and(|v| v == "full")
+    narrow_head_from(std::env::var("LILY_DRAFT_HEAD").ok().as_deref())
+}
+
+/// [`narrow_head_env`] for a given value of the variable.
+pub(crate) fn narrow_head_from(value: Option<&str>) -> bool {
+    value != Some("full")
 }
 
 /// Whether speculative decoding trace logging is enabled (`LILY_TRACE_SPEC`).
@@ -1228,6 +1234,11 @@ impl AdaptiveDepth {
 /// ties up to [`SUFFIX_DEEP_MATCH`] tokens, and escalates through the wide
 /// burst ladder (`15 -> 63 -> 255 -> 511`, clamped by the caller's verify
 /// limit and `LILY_CONTEXT_COPY_MAX`) on sustained full-copy streaks.
+///
+/// A file quoted in a tool result is often JSON-escaped or line-numbered, so
+/// its tokens differ from the code a model writes back and exact matches end
+/// with each line. [`Self::index_tool_text`] keeps a second index of such
+/// prompt blocks as plain text, built only after a short exact match.
 pub struct ContextCopy {
     enabled: bool,
     wide_window: bool,
@@ -1262,6 +1273,26 @@ pub struct ContextCopy {
     cooldown: usize,
     copy_alpha: f64,
     copy_steps: usize,
+    unescape: bool,
+    /// End of the first ingest. Later tokens are the model's own output.
+    prompt_end: usize,
+    /// Prompt block to normalize next, set by a short exact match in it.
+    text_wanted: Cell<Option<usize>>,
+    /// Bit per [`TEXT_BLOCK`] of `history` that was already looked at.
+    text_seen: u64,
+    /// Normalized blocks in the order they were needed, and their 3-grams.
+    text: Vec<u32>,
+    text_buckets: HashMap<u64, Vec<u32>>,
+    /// `cursor_end` and `last_proposed_end` for copies out of `text`.
+    text_cursor: Option<usize>,
+    last_text_end: Cell<Option<usize>>,
+}
+
+/// Token/text conversion for [`ContextCopy::index_tool_text`]. `None` skips
+/// the block.
+pub trait TextCodec {
+    fn to_text(&self, ids: &[u32]) -> Option<String>;
+    fn to_ids(&self, text: &str) -> Option<Vec<u32>>;
 }
 
 const TABLE_SIZE: usize = 1 << 16;
@@ -1284,6 +1315,12 @@ pub const MAX_COPY: usize = 15;
 /// Ceiling for escalating wide verbatim bursts when the verifier supports them.
 pub const CONTEXT_COPY_WIDE_MAX: usize = 511;
 const MIN_COPY: usize = 2;
+/// Tokens of tool output normalized at once. `text_seen` has a bit for each
+/// block of the longest history.
+const TEXT_BLOCK: usize = 8192;
+const _: () = assert!(2 * MAX_HISTORY / TEXT_BLOCK <= u64::BITS as usize);
+/// Shortest exact match that makes a block worth decoding.
+const TEXT_ENTER_MATCH: usize = 8;
 /// Check nearby alignments before inferring a single-token substitution.
 const ALIGNMENT_SEARCH: usize = 4;
 const REJOIN_MATCH: usize = 4;
@@ -1312,6 +1349,175 @@ fn hash4(a: u32, b: u32, c: u32, d: u32) -> usize {
     h ^= (c as u64).wrapping_mul(0x94D0_49BB_1331_11EB);
     h ^= (d as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93);
     ((h ^ (h >> 32)) as usize) & TABLE_MASK
+}
+
+#[inline]
+fn index_trigram(buckets: &mut HashMap<u64, Vec<u32>>, ids: &[u32], end: usize) {
+    let entry = buckets.entry(key3(ids[end - 2], ids[end - 1], ids[end])).or_default();
+    if entry.last().copied() != Some(end as u32) {
+        if entry.len() >= BUCKET_CAP {
+            entry.drain(..BUCKET_CAP / 2);
+        }
+        entry.push(end as u32);
+    }
+}
+
+#[inline]
+fn match_len_back(
+    source: &[u32],
+    end: usize,
+    history: &[u32],
+    max_match: usize,
+) -> usize {
+    source[..=end]
+        .iter()
+        .rev()
+        .zip(history.iter().rev())
+        .take(max_match)
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// End and length of the longest match of the tail of `history` in `source`
+/// that ends before `limit`. Checks the continuation cursor first (O(1) on
+/// active verbatim copies) and breaks ties among repeated blocks up to
+/// [`SUFFIX_DEEP_MATCH`].
+fn longest_suffix(
+    source: &[u32],
+    limit: usize,
+    buckets: &HashMap<u64, Vec<u32>>,
+    cursor: Option<usize>,
+    history: &[u32],
+) -> Option<(usize, usize)> {
+    let &[.., a, b, c] = history else { return None };
+    let mut best: Option<(usize, usize)> = None;
+    // Continuation cursor fast path: stays locked on the exact occurrence
+    // being copied even across repeated boilerplate lines.
+    if let Some(cur) = cursor
+        && (2..limit).contains(&cur)
+    {
+        let len = match_len_back(source, cur, history, SUFFIX_DEEP_MATCH);
+        if len >= SUFFIX_ENTER_MATCH {
+            best = Some((cur, len));
+            if len >= SUFFIX_MAX_MATCH {
+                return best;
+            }
+        }
+    }
+    let mut checked = 0usize;
+    let ends = buckets.get(&key3(a, b, c)).map_or(&[][..], Vec::as_slice);
+    for &end in ends.iter().rev() {
+        let end = end as usize;
+        if end >= limit || end < 2 || best.is_some_and(|(e, _)| e == end) {
+            continue;
+        }
+        if checked >= SUFFIX_CANDIDATES {
+            break;
+        }
+        checked += 1;
+        let mut len = match_len_back(source, end, history, SUFFIX_MAX_MATCH);
+        if len < 3 {
+            continue;
+        }
+        // Tie at SUFFIX_MAX_MATCH: extend both up to SUFFIX_DEEP_MATCH to
+        // disambiguate duplicate code blocks.
+        if len == SUFFIX_MAX_MATCH
+            && let Some((cur, best_len)) = &mut best
+            && *best_len >= SUFFIX_MAX_MATCH
+        {
+            if *best_len == SUFFIX_MAX_MATCH {
+                *best_len = match_len_back(source, *cur, history, SUFFIX_DEEP_MATCH);
+            }
+            len = match_len_back(source, end, history, SUFFIX_DEEP_MATCH);
+        }
+        if best.is_none_or(|(_, best_len)| len > best_len) {
+            best = Some((end, len));
+        }
+        if best.is_some_and(|(_, best_len)| best_len >= SUFFIX_DEEP_MATCH) {
+            break;
+        }
+    }
+    best
+}
+
+/// `line` without the number a file viewer put in front of it: `12<tab>`,
+/// `12→`, `12: `, `12 | ` or `12|`.
+fn strip_line_number(line: &str) -> Option<&str> {
+    let body = line.trim_start_matches(' ');
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    if !(1..=7).contains(&digits) {
+        return None;
+    }
+    let rest = &body[digits..];
+    if let Some(code) =
+        ["\t", "→", ": ", " | ", "|"].iter().find_map(|sep| rest.strip_prefix(sep))
+    {
+        return Some(code);
+    }
+    // An empty line may have lost the space after its separator.
+    let bare = rest.trim_end_matches(['\r', '\n']);
+    matches!(bare, ":" | " |").then(|| &rest[bare.len()..])
+}
+
+/// The character of a `\uXXXX` escape (a surrogate pair takes two) and how
+/// many bytes it has after the first `\u`.
+fn unicode_escape(text: &str) -> Option<(char, usize)> {
+    let hex4 = |at: usize| {
+        let digits = text.get(at..at + 4)?;
+        let hex = digits.bytes().all(|b| b.is_ascii_hexdigit());
+        hex.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
+    };
+    let high = hex4(0)?;
+    if !(0xD800..0xDC00).contains(&high) {
+        return Some((char::from_u32(high)?, 4));
+    }
+    let low = text.get(4..6).filter(|&u| u == "\\u").and_then(|_| hex4(6))?;
+    let low = low.checked_sub(0xDC00).filter(|&low| low < 0x400)?;
+    Some((char::from_u32(0x1_0000 + ((high - 0xD800) << 10) + low)?, 10))
+}
+
+/// Undoes one level of JSON string escapes. Malformed ones stay as they are.
+fn unescape_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('\\') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        let (c, used) = match rest.as_bytes().first() {
+            Some(b'n') => ('\n', 1),
+            Some(b't') => ('\t', 1),
+            Some(b'r') => ('\r', 1),
+            Some(b'b') => ('\u{8}', 1),
+            Some(b'f') => ('\u{c}', 1),
+            Some(&c @ (b'"' | b'\\' | b'/')) => (c as char, 1),
+            Some(b'u') => {
+                unicode_escape(&rest[1..]).map_or(('\\', 0), |(c, n)| (c, n + 1))
+            }
+            _ => ('\\', 0),
+        };
+        out.push(c);
+        rest = &rest[used..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Tool output as the plain text it quotes, or `None` if it is that already.
+/// A numbered line is not JSON, so escapes in its code are the code's own.
+fn plain_tool_text(text: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        if let Some(code) = strip_line_number(line) {
+            out.push_str(code);
+        } else if line.contains('\\') {
+            for line in unescape_json(line).split_inclusive('\n') {
+                out.push_str(strip_line_number(line).unwrap_or(line));
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+    (out != text).then_some(out)
 }
 
 impl ContextCopy {
@@ -1345,12 +1551,21 @@ impl ContextCopy {
                 cooldown: 0,
                 copy_alpha: 0.80,
                 copy_steps: 0,
+                unescape: false,
+                prompt_end: 0,
+                text_wanted: Cell::new(None),
+                text_seen: 0,
+                text: Vec::new(),
+                text_buckets: HashMap::new(),
+                text_cursor: None,
+                last_text_end: Cell::new(None),
             };
         }
         Self {
             wide_window,
             substitute: wide_window
                 && parse_env_bool_default_on("LILY_CONTEXT_COPY_SUBSTITUTE"),
+            unescape: parse_env_bool_default_on("LILY_CONTEXT_COPY_UNESCAPE"),
             table4: vec![[0, 0]; TABLE_SIZE],
             table3: vec![[0, 0]; TABLE_SIZE],
             ..Self::suffix_only()
@@ -1381,6 +1596,14 @@ impl ContextCopy {
             cooldown: 0,
             copy_alpha: 0.80,
             copy_steps: 0,
+            unescape: false,
+            prompt_end: 0,
+            text_wanted: Cell::new(None),
+            text_seen: 0,
+            text: Vec::new(),
+            text_buckets: HashMap::new(),
+            text_cursor: None,
+            last_text_end: Cell::new(None),
         }
     }
 
@@ -1407,6 +1630,7 @@ impl ContextCopy {
     }
 
     /// Index the new suffixes and any short matches needed by greedy drafting.
+    /// The first call brings the prompt.
     pub fn ingest(&mut self, tokens: &[u32]) {
         if !self.enabled || tokens.is_empty() {
             return;
@@ -1419,7 +1643,15 @@ impl ContextCopy {
         let mut start = self.history.len();
         if start + slice.len() > 2 * MAX_HISTORY {
             let keep = MAX_HISTORY.saturating_sub(slice.len());
-            self.history.drain(..start.saturating_sub(keep));
+            let dropped = start.saturating_sub(keep);
+            self.history.drain(..dropped);
+            self.prompt_end = self.prompt_end.saturating_sub(dropped);
+            self.text_wanted.set(None);
+            self.text_seen = 0;
+            self.text.clear();
+            self.text_buckets.clear();
+            self.text_cursor = None;
+            self.last_text_end.set(None);
             self.table3.fill([0, 0]);
             self.table4.fill([0, 0]);
             self.buckets3.clear();
@@ -1427,6 +1659,9 @@ impl ContextCopy {
             self.edit = None;
             self.last_proposed_end.set(None);
             start = 0;
+        }
+        if self.history.is_empty() {
+            self.prompt_end = slice.len();
         }
         self.history.extend_from_slice(slice);
         if self.table3.is_empty() {
@@ -1453,13 +1688,7 @@ impl ContextCopy {
                     slot[0] = pos1;
                 }
             }
-            let entry = self.buckets3.entry(key3(a, b, c)).or_default();
-            if entry.last().copied() != Some(end as u32) {
-                if entry.len() >= BUCKET_CAP {
-                    entry.drain(..BUCKET_CAP / 2);
-                }
-                entry.push(end as u32);
-            }
+            index_trigram(&mut self.buckets3, &self.history, end);
         }
         if SHORT && end >= 3 {
             let b = hash4(
@@ -1476,20 +1705,36 @@ impl ContextCopy {
         }
     }
 
-    #[inline]
-    fn match_len_back(&self, end: usize, tail: usize, max_match: usize) -> usize {
-        let cap = max_match.min(end + 1);
-        let mut len = 0usize;
-        while len < cap && self.history[end - len] == self.history[tail - len] {
-            len += 1;
+    /// Normalizes the prompt block that the last lookup asked for, if any.
+    /// Each block is decoded at most once and encoded again only if it holds
+    /// escapes or line numbers, so other prompts pay for one decode a block.
+    pub fn index_tool_text(&mut self, codec: &dyn TextCodec) {
+        let Some(block) = self.text_wanted.take() else { return };
+        self.text_seen |= 1 << block;
+        let start = block * TEXT_BLOCK;
+        let end = (start + TEXT_BLOCK).min(self.prompt_end);
+        let Some(ids) = codec
+            .to_text(&self.history[start..end])
+            .and_then(|text| plain_tool_text(&text))
+            .and_then(|plain| codec.to_ids(&plain))
+        else {
+            return;
+        };
+        let from = self.text.len().max(2);
+        self.text.extend_from_slice(&ids);
+        for end in from..self.text.len() {
+            index_trigram(&mut self.text_buckets, &self.text, end);
         }
-        len
+        if trace_spec_env() {
+            eprintln!(
+                "trace context_copy tool text block={block} tokens={}",
+                ids.len()
+            );
+        }
     }
 
-    /// Finds the longest exact earlier match of the current history tail,
-    /// checking the active continuation cursor first (O(1) on active verbatim
-    /// copies) and breaking ties among repeated blocks up to
-    /// [`SUFFIX_DEEP_MATCH`].
+    /// Finds the longest exact earlier match of the current history tail, or
+    /// a longer one in the normalized tool output ([`Self::index_tool_text`]).
     pub fn propose_suffix(&self, wide_limit: usize) -> Option<(Vec<u32>, usize)> {
         let mut out = Vec::new();
         let best_len = self.propose_suffix_into(wide_limit, &mut out)?;
@@ -1505,6 +1750,7 @@ impl ContextCopy {
         out: &mut Vec<u32>,
     ) -> Option<usize> {
         self.last_proposed_end.set(None);
+        self.last_text_end.set(None);
         if !self.enabled || self.cooldown > 0 || wide_limit < MIN_COPY {
             return None;
         }
@@ -1512,90 +1758,39 @@ impl ContextCopy {
         if n <= SUFFIX_ENTER_MATCH {
             return None;
         }
-        let tail = n - 1;
-        let mut best_end: Option<usize> = None;
-        let mut best_len = 0usize;
-        let mut cursor_locked = false;
-
-        // Continuation cursor fast path: stays locked on the exact occurrence
-        // being copied even across repeated boilerplate lines.
-        if let Some(cur) = self.cursor_end
-            && cur < tail
-            && cur >= 2
-            && self.history[cur] == self.history[tail]
-            && self.history[cur - 1] == self.history[tail - 1]
-            && self.history[cur - 2] == self.history[tail - 2]
+        let exact = longest_suffix(
+            &self.history,
+            n - 1,
+            &self.buckets3,
+            self.cursor_end,
+            &self.history,
+        );
+        let exact_len = exact.map_or(0, |(_, len)| len);
+        if self.unescape
+            && (TEXT_ENTER_MATCH..SUFFIX_MAX_MATCH).contains(&exact_len)
+            && let Some((end, _)) = exact
+            && end < self.prompt_end
+            && self.text_seen & (1 << (end / TEXT_BLOCK)) == 0
         {
-            let len = self.match_len_back(cur, tail, SUFFIX_DEEP_MATCH);
-            if len >= SUFFIX_ENTER_MATCH {
-                best_end = Some(cur);
-                best_len = len;
-                cursor_locked = len >= SUFFIX_MAX_MATCH;
-            }
+            self.text_wanted.set(Some(end / TEXT_BLOCK));
         }
-
-        if !cursor_locked {
-            let k = key3(
-                self.history[tail - 2],
-                self.history[tail - 1],
-                self.history[tail],
-            );
-            if let Some(candidates) = self.buckets3.get(&k) {
-                let mut checked = 0usize;
-                for &end_u32 in candidates.iter().rev() {
-                    let end = end_u32 as usize;
-                    if end >= tail || end < 2 || best_end == Some(end) {
-                        continue;
-                    }
-                    if checked >= SUFFIX_CANDIDATES {
-                        break;
-                    }
-                    checked += 1;
-                    if self.history[end] != self.history[tail]
-                        || self.history[end - 1] != self.history[tail - 1]
-                        || self.history[end - 2] != self.history[tail - 2]
-                    {
-                        continue;
-                    }
-                    let cap = SUFFIX_MAX_MATCH.min(end + 1);
-                    let mut len = 3usize;
-                    while len < cap
-                        && self.history[end - len] == self.history[tail - len]
-                    {
-                        len += 1;
-                    }
-                    if len > best_len {
-                        best_len = len;
-                        best_end = Some(end);
-                    } else if len == SUFFIX_MAX_MATCH && best_len >= SUFFIX_MAX_MATCH {
-                        // Tie at SUFFIX_MAX_MATCH: extend both up to
-                        // SUFFIX_DEEP_MATCH to disambiguate duplicate code blocks.
-                        let cur_best = best_end?;
-                        let deep_best = if best_len == SUFFIX_MAX_MATCH {
-                            let d =
-                                self.match_len_back(cur_best, tail, SUFFIX_DEEP_MATCH);
-                            best_len = d;
-                            d
-                        } else {
-                            best_len
-                        };
-                        let deep_cand =
-                            self.match_len_back(end, tail, SUFFIX_DEEP_MATCH);
-                        if deep_cand > deep_best {
-                            best_len = deep_cand;
-                            best_end = Some(end);
-                        }
-                    }
-                    if best_len >= SUFFIX_DEEP_MATCH {
-                        break;
-                    }
-                }
-            }
-        }
+        let plain = if self.text.is_empty() || exact_len >= SUFFIX_MAX_MATCH {
+            None
+        } else {
+            longest_suffix(
+                &self.text,
+                self.text.len().saturating_sub(MIN_COPY),
+                &self.text_buckets,
+                self.text_cursor,
+                &self.history,
+            )
+            .filter(|&(_, len)| len > exact_len)
+        };
+        let source = if plain.is_some() { &self.text } else { &self.history };
+        let (end, best_len) = plain.or(exact)?;
         if best_len < SUFFIX_ENTER_MATCH {
             return None;
         }
-        let end = best_end?;
         let effective_wide = wide_limit.min(self.max_copy_cap);
         let take = if self.wide_window
             && ((self.whole_copies > 0 && best_len >= MAX_COPY)
@@ -1613,14 +1808,18 @@ impl ContextCopy {
         } else {
             effective_wide.min(NARROW_COPY)
         };
-        let avail = n - (end + 1);
+        let avail = source.len() - (end + 1);
         let len = take.min(avail);
         if len < MIN_COPY {
             return None;
         }
-        self.last_proposed_end.set(Some(end));
+        if plain.is_some() {
+            self.last_text_end.set(Some(end));
+        } else {
+            self.last_proposed_end.set(Some(end));
+        }
         out.clear();
-        out.extend_from_slice(&self.history[end + 1..end + 1 + len]);
+        out.extend_from_slice(&source[end + 1..end + 1 + len]);
         Some(best_len)
     }
 
@@ -1902,12 +2101,20 @@ impl ContextCopy {
             return;
         }
         let last_end = self.last_proposed_end.take();
+        let last_text_end = self.last_text_end.take();
         let was_verbatim_streak = self.in_verbatim_streak();
         self.exited_verbatim_streak = false;
         if used_copy {
             if accepted < drafted || last_end.is_none() {
                 self.edit = None;
             }
+            self.text_cursor = last_text_end
+                .map(|end| end.saturating_add(accepted).saturating_add(1))
+                .filter(|&next| {
+                    (accepted > 0 || clamped)
+                        && next < self.text.len()
+                        && self.history.last() == Some(&self.text[next])
+                });
             if let Some(end) = last_end {
                 let next_end = end.saturating_add(accepted).saturating_add(1);
                 let aligned = next_end < self.history.len()
@@ -2147,6 +2354,12 @@ impl SpecController {
     /// Ingests prompt or newly committed tokens into the `ContextCopy` index.
     pub fn ingest(&mut self, tokens: &[u32]) {
         self.copy.ingest(tokens);
+    }
+
+    /// Lets `ContextCopy` read tool output through its JSON escapes and line
+    /// numbers ([`ContextCopy::index_tool_text`]). Call it between steps.
+    pub fn index_tool_text(&mut self, codec: &dyn TextCodec) {
+        self.copy.index_tool_text(codec);
     }
 
     /// Computes how many neural draft proposals to pipeline inside the next
@@ -2408,6 +2621,10 @@ impl SpecController {
 #[cfg(test)]
 #[path = "../../tests/unit/context_copy_substitute.rs"]
 mod context_copy_substitute;
+
+#[cfg(test)]
+#[path = "../../tests/unit/context_copy_tool_text.rs"]
+mod context_copy_tool_text;
 
 #[cfg(test)]
 #[path = "../../tests/unit/spec_control.rs"]

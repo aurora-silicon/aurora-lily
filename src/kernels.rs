@@ -25,6 +25,7 @@ pub mod glm53;
 mod grouped_moe;
 pub mod hc;
 pub mod inkling2;
+pub mod kv_nvfp4h;
 pub(crate) mod linear;
 pub mod loop_sidecar;
 pub mod mistral_embed;

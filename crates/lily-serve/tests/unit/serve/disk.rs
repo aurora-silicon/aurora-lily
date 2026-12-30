@@ -340,7 +340,7 @@ fn commit_if_space_refuses_without_evicting_when_the_volume_is_short() {
     let b = store_fake(&mut store, &[2], 300, None).expect("b");
     store.entries[0].last_used -= 60;
 
-    let reserved = store.reserve();
+    let reserved = store.reserve(0).expect("no budget");
     let abandoned_path = reserved.path().to_path_buf();
     let bytes = write_files(
         reserved.path(),
@@ -531,7 +531,7 @@ fn a_reserved_entry_is_invisible_until_committed_and_a_crash_leaves_nothing_read
     let root = temp_root("reserve");
     let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");
     let tokens = [1u32, 2, 3];
-    let reserved = store.reserve();
+    let reserved = store.reserve(0).expect("no budget");
     let bytes = write_files(
         reserved.path(),
         &[3],
@@ -548,7 +548,7 @@ fn a_reserved_entry_is_invisible_until_committed_and_a_crash_leaves_nothing_read
     assert!(!reserved.path().exists());
 
     // A committed one is indexed; an abandoned one is deleted.
-    let reserved = store.reserve();
+    let reserved = store.reserve(0).expect("no budget");
     let id = reserved.id().to_owned();
     let bytes = write_files(
         reserved.path(),
@@ -567,7 +567,7 @@ fn a_reserved_entry_is_invisible_until_committed_and_a_crash_leaves_nothing_read
     };
     assert_eq!(store.commit(reserved, &new, bytes).expect("commit"), Some(id.clone()));
     assert!(store.contains(&id));
-    let abandoned = store.reserve();
+    let abandoned = store.reserve(0).expect("no budget");
     assert_ne!(abandoned.id(), id, "ids are never reused");
     fs::create_dir_all(abandoned.path()).expect("mkdir");
     let path = abandoned.path().to_path_buf();
@@ -819,5 +819,98 @@ fn disk_meta_records_prefix_block_granularity_and_loads_legacy_meta() {
     assert_eq!(reopened.entries().len(), 1);
     assert_eq!(reopened.entries()[0].block_tokens, None);
     assert!(reopened.entries()[0].turn_boundaries.is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn daily_writes_skip_an_entry_before_any_of_it_is_written() {
+    let root = temp_root("daily-writes");
+    let time = Arc::new(AtomicU64::new(1_800_000_000));
+    let open = |format: &str| {
+        let time = time.clone();
+        DiskStore::open(&root, format, 1 << 20, 0).expect("open").with_daily_writes_at(
+            25_000,
+            Box::new(move || time.load(Ordering::Relaxed)),
+        )
+    };
+    let mut store = open("fmt-a");
+    let a = store_fake(&mut store, &[1], 10_000, None).expect("a");
+    let b = store_fake(&mut store, &[2], 10_000, None).expect("b");
+    // The third is refused: no files, and the entries there stay readable.
+    assert_eq!(store_fake(&mut store, &[3], 10_000, None), None);
+    assert!(store.over_daily_writes());
+    assert_eq!(ids(&store), vec![a.clone(), b]);
+    assert_eq!(children(&root.join("fmt-a"), Kind::Dir).len(), 2);
+    let mut prefix = Vec::new();
+    store.open_prefix(&a).expect("prefix").read_to_end(&mut prefix).expect("read");
+    assert_eq!(prefix, vec![7u8; 10_000]);
+
+    // The files and the meta files are counted.
+    let on_disk: u64 = children(&root.join("fmt-a"), Kind::Dir)
+        .iter()
+        .flat_map(|entry| children(entry, Kind::File))
+        .map(|file| fs::metadata(file).expect("metadata").len())
+        .sum();
+    assert_eq!(store.daily_writes(), Some((25_000, on_disk)));
+    drop(store);
+
+    // After a restart another format shares the count.
+    let mut store = open("fmt-b");
+    assert_eq!(store.daily_writes(), Some((25_000, on_disk)));
+    assert_eq!(store_fake(&mut store, &[4], 10_000, None), None);
+    time.fetch_add(25 * 3600, Ordering::Relaxed);
+    assert!(store_fake(&mut store, &[4], 10_000, None).is_some());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn an_abandoned_write_counts_only_what_reached_the_disk() {
+    let root = temp_root("daily-writes-abandoned");
+    let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0)
+        .expect("open")
+        .with_daily_writes_at(1_000, Box::new(|| 1_800_000_000));
+    let reserved = store.reserve(900).expect("fits");
+    fs::create_dir_all(reserved.path()).expect("mkdir");
+    fs::write(reserved.path().join(PREFIX), [7u8; 200]).expect("write");
+    assert!(store.reserve(200).is_none(), "counted before it is written");
+    store.abandon(reserved);
+    assert_eq!(store.daily_writes(), Some((1_000, 200)));
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn without_a_daily_limit_nothing_is_refused_and_no_ledger_is_kept() {
+    let root = temp_root("daily-writes-off");
+    let mut store =
+        DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open").with_daily_writes(0);
+    assert_eq!(store.daily_writes(), None);
+    for i in 0..5 {
+        assert!(store_fake(&mut store, &[i], 100_000, None).is_some());
+    }
+    assert!(children(&root, Kind::File).is_empty());
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A reader that has the meta file open keeps a whole one: a touch puts a
+/// new file in its place, so there is no moment with half a file.
+#[test]
+fn a_touch_replaces_the_meta_file_instead_of_rewriting_it() {
+    let root = temp_root("touch-replace");
+    let mut store = DiskStore::open(&root, "fmt", 1 << 20, 0).expect("open");
+    let id = store_fake(&mut store, &[1, 2, 3], 10, Some("k")).expect("stored");
+    let entry = root.join("fmt").join(&id);
+    let read_meta = || fs::read_to_string(entry.join(META)).expect("meta");
+    // A time of its own, so the touch changes the text.
+    let mut old: serde_json::Value = serde_json::from_str(&read_meta()).expect("json");
+    old["last_used"] = 1.into();
+    fs::write(entry.join(META), old.to_string()).expect("write");
+
+    let mut open = File::open(entry.join(META)).expect("open meta");
+    store.touch(&id);
+    let mut held = String::new();
+    open.read_to_string(&mut held).expect("read");
+    assert_eq!(held, old.to_string());
+    assert_ne!(read_meta(), held);
+    assert!(!entry.join(META_NEW).exists());
     let _ = fs::remove_dir_all(&root);
 }

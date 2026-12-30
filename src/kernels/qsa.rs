@@ -34,6 +34,48 @@ const SELECT_TG: usize = 512;
 pub const INDEXER_D: usize = 128;
 /// Attention head dimension the sparse kernel is written for.
 const ATTN_D: usize = 256;
+/// Fewest rows of a raw-key ring: the deepest speculative rollback (256
+/// verified rows and 15 drafts) and an open block fit several times over.
+const RAW_KEY_RING_MIN: usize = 1024;
+
+/// Rows of the raw-key ring of a session fed at most `chunk` tokens at once.
+///
+/// Raw indexer keys are read only until their block's key is pooled, so the
+/// store is a ring: token `p` lives in row `p % rows`. Two chunks keep the
+/// rows of the open block before a chunk clear of the chunk's own rows.
+pub fn raw_key_ring_rows(chunk: usize) -> usize {
+    (2 * chunk).max(RAW_KEY_RING_MIN).next_power_of_two()
+}
+
+/// The mask that takes a token position to its row of the raw-key ring
+/// `keys`, for a pass that writes `rows` consecutive tokens. A pass may write
+/// at most half the ring and a block may span at most the other half
+/// ([`qsa_block_keys`]), so no pass overwrites the open block it completes.
+pub(crate) fn raw_key_mask(keys: &Tensor, rows: usize) -> Result<u32> {
+    ensure!(
+        keys.shape().len() == 2
+            && keys.shape()[1] == INDEXER_D
+            && keys.dtype() == DType::BF16,
+        "raw indexer keys must be BF16 [rows, {INDEXER_D}]"
+    );
+    let ring = keys.shape()[0];
+    ensure!(ring.is_power_of_two(), "raw-key ring of {ring} rows");
+    ensure!(2 * rows <= ring, "{rows} tokens do not fit a raw-key ring of {ring} rows");
+    Ok(u32::try_from(ring - 1)?)
+}
+
+/// Where the raw keys of tokens `first .. first + n` lie in a ring of `ring`
+/// rows: up to two `(ring row, offset from first, rows)` spans.
+pub(crate) fn raw_key_spans(
+    first: usize,
+    n: usize,
+    ring: usize,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    debug_assert!(n <= ring);
+    let row = first % ring;
+    let head = n.min(ring - row);
+    [(row, 0, head), (0, head, n - head)].into_iter().filter(|span| span.2 > 0)
+}
 
 /// Complete blocks visible to a query at `pos` (its causal window is `pos+1`).
 pub fn visible_blocks(pos: usize, ratio: usize) -> usize {
@@ -168,7 +210,8 @@ pub fn qsa_prep_q<'t>(
     }
 }
 
-/// Appends the raw indexer keys of `qk` (`[M, (NH+1)*D]`) to `cache` (`[max_seq, D]`).
+/// Appends the raw indexer keys of `qk` (`[M, (NH+1)*D]`) to the ring `cache`
+/// (`[raw_key_ring_rows, D]`).
 pub fn qsa_scatter_keys<'t>(
     ctx: &MetalContext,
     pass: &ComputePass<'_>,
@@ -184,24 +227,23 @@ pub fn qsa_scatter_keys<'t>(
         "qk must be BF16 [M, (NH+1)*D]"
     );
     let m = qk.numel() / ((n_heads + 1) * d);
-    ensure!(
-        cache.shape().len() == 2
-            && cache.shape()[1] == d
-            && cache.dtype() == DType::BF16,
-        "cache must be BF16 [max_seq, D]"
-    );
-    ensure!(base_pos.max + m <= cache.shape()[0], "indexer key cache overflow");
+    let ring_mask = raw_key_mask(cache, m)?;
     let pipeline = ctx.pipeline("qsa_scatter_keys_bf16", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(
         &pipeline,
         &[qk.binding(), cache.binding()],
-        &[Param::U32(d as u32), Param::U32(n_heads as u32), base_pos.param()],
+        &[
+            Param::U32(d as u32),
+            Param::U32(n_heads as u32),
+            base_pos.param(),
+            Param::U32(ring_mask),
+        ],
         Grid::Threads { grid: (d, m, 1), threadgroup: (d, 1, 1) },
     )
 }
 
 /// Builds block keys `first_block .. first_block + count` from the raw-key
-/// cache, each roped at the rotary position `rope` derives from its first
+/// ring, each roped at the rotary position `rope` derives from its first
 /// token's sequence index `block * ratio`. Both bounds may be GPU-supplied
 /// (bounded): the grid covers the largest count and threadgroups past the
 /// actual count exit.
@@ -225,10 +267,7 @@ pub fn qsa_block_keys<'t>(
         return Ok(());
     }
     let d = INDEXER_D;
-    ensure!(
-        cache.shape().len() == 2 && cache.shape()[1] == d,
-        "cache must be [max_seq, D]"
-    );
+    let ring_mask = raw_key_mask(cache, ratio)?;
     ensure!(
         blocks.shape().len() == 2
             && blocks.shape()[1] == d
@@ -236,8 +275,8 @@ pub fn qsa_block_keys<'t>(
         "blocks must be BF16 [max_blocks, D]"
     );
     ensure!(
-        (first_block.max + count.max) * ratio <= cache.shape()[0],
-        "block keys read past the cache"
+        count.max * ratio <= cache.shape()[0],
+        "block keys read more rows than the raw-key ring holds"
     );
     ensure!(
         first_block.max + count.max <= blocks.shape()[0],
@@ -265,6 +304,7 @@ pub fn qsa_block_keys<'t>(
                     Param::F32(eps),
                     count.param(),
                     Param::Bytes(&delta),
+                    Param::U32(ring_mask),
                 ],
                 grid,
             )
@@ -296,6 +336,7 @@ pub fn qsa_block_keys<'t>(
                     Param::U32(pos_base as u32),
                     Param::U32((3 * MROPE_SECTION[1]) as u32),
                     Param::U32((3 * MROPE_SECTION[2]) as u32),
+                    Param::U32(ring_mask),
                 ],
                 grid,
             )
@@ -369,7 +410,7 @@ pub(crate) fn qsa_stage_bf16_for(
     match kv_format {
         KvFormat::Bf16 => false,
         KvFormat::Q8 => !is_m5_ultra,
-        KvFormat::Q4 | KvFormat::Nvfp4 => true,
+        KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => true,
     }
 }
 
@@ -800,6 +841,7 @@ fn qsa_attention_named_inner<'t, 'c>(
         KvFormat::Q8 => ("qsa_attn_split_q8", combine),
         KvFormat::Q4 => ("qsa_attn_split_q4", combine),
         KvFormat::Nvfp4 => ("qsa_attn_split_nvfp4", combine),
+        KvFormat::Nvfp4H => ("qsa_attn_split_nvfp4h", combine),
     });
     let stage1 = ctx.pipeline(split_name, SOURCE, MslVersion::V3_1)?;
     let scales;
@@ -809,6 +851,7 @@ fn qsa_attention_named_inner<'t, 'c>(
         scales = [k_cache.scales()?, v_cache.scales()?];
         buffers.extend(scales.iter().map(|t| t.binding()));
     }
+    buffers.extend(Kv::side_bindings(&k_cache, &v_cache));
     buffers.extend([
         sel.binding(),
         n_sel.binding(),
@@ -991,7 +1034,7 @@ pub fn qsa_attention_query<'t, 'c>(
     ensure!(base_pos.max + qb <= max_seq, "queries exceed the cache");
     let group = nq / kvh;
     ensure!(
-        !matches!(format, KvFormat::Nvfp4 | KvFormat::Q4),
+        !matches!(format, KvFormat::Nvfp4 | KvFormat::Nvfp4H | KvFormat::Q4),
         "qsa_attention_query expects bf16/q8 caches (stage q4/nvfp4 to bf16 or use qsa_attention)"
     );
     #[cfg(target_os = "linux")]
@@ -1008,7 +1051,7 @@ pub fn qsa_attention_query<'t, 'c>(
             let name = match format {
                 KvFormat::Bf16 => "qsa_attn_gqa_m8",
                 KvFormat::Q8 => "qsa_attn_gqa_m8_q8",
-                KvFormat::Q4 | KvFormat::Nvfp4 => {
+                KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
                     unreachable!("q4/nvfp4 staged to bf16 or routed to split")
                 }
             };
@@ -1058,7 +1101,7 @@ pub fn qsa_attention_query<'t, 'c>(
             KvFormat::Bf16 => "qsa_attn_union_nax",
             KvFormat::Q8 if use_q8q => "qsa_attn_union_nax_q8q",
             KvFormat::Q8 => "qsa_attn_union_nax_q8",
-            KvFormat::Q4 | KvFormat::Nvfp4 => {
+            KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
                 unreachable!("q4/nvfp4 staged to bf16 or routed to split")
             }
         };
@@ -1099,7 +1142,7 @@ pub fn qsa_attention_query<'t, 'c>(
         KvFormat::Bf16 => "qsa_attn_gqa_nax",
         KvFormat::Q8 if use_q8q => "qsa_attn_gqa_nax_q8q",
         KvFormat::Q8 => "qsa_attn_gqa_nax_q8",
-        KvFormat::Q4 | KvFormat::Nvfp4 => {
+        KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
             unreachable!("q4/nvfp4 staged to bf16 or routed to split")
         }
     };

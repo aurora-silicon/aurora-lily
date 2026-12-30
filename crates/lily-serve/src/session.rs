@@ -104,7 +104,9 @@ use super::transcript::{
     DivergenceKind, PrefixDivergence, RETOKENIZATION_BOUNDARY_SLACK, TokenDecoder,
     TurnMarkers, classify_prefix_divergence,
 };
-use lily::engine::{DecodeStateApi, LanguageModel, Segment, SnapshotApi, write_layout};
+use lily::engine::{
+    DecodeStateApi, LanguageModel, Segment, SnapshotApi, layout_len, write_layout,
+};
 use lily::generate::DecodeCheckpointer;
 use lily::metal::MetalContext;
 use lily::qwen4exp::ImageSpan;
@@ -629,8 +631,9 @@ enum DiskCopy {
     /// since (budget, age): checked before it is relied on.
     Written(String),
     /// A speculative write ahead found the volume short of space and left
-    /// older disk entries alone: do not write it ahead again while idle, but
-    /// still spill it if it is evicted for real.
+    /// older disk entries alone, or found the daily write budget used up: do
+    /// not write it ahead again while idle, but still try to spill it if it
+    /// is evicted for real.
     Deferred,
     /// The tier refused it (too big for the budget, write failed, or a real
     /// spill could not fit the volume): evicting it drops it rather than
@@ -921,6 +924,15 @@ impl Plan {
             prefix: session.state.prefix_layout(n)?,
             checkpoints,
         })
+    }
+
+    /// Bytes [`Self::write`] writes.
+    fn bytes(&self) -> u64 {
+        let checkpoints = self.checkpoints.iter().map(|(_, layout)| layout);
+        std::iter::once(&self.prefix)
+            .chain(checkpoints)
+            .map(|layout| layout_len(layout) as u64)
+            .sum()
     }
 
     /// Writes the files into `path`.
@@ -1824,7 +1836,10 @@ impl<M: LanguageModel> SessionStore<M> {
                 let started = Instant::now();
                 let attempted = self.spillable_when(healthy, &session);
                 let on_disk = self.spill_when(healthy, session);
-                if attempted {
+                // A spill the daily write budget refused wrote nothing.
+                let refused =
+                    self.disk.as_ref().is_some_and(DiskStore::over_daily_writes);
+                if attempted && !refused {
                     self.evictions.spilled += 1;
                     self.evictions.spill_secs += started.elapsed().as_secs_f64();
                 }
@@ -1919,7 +1934,11 @@ impl<M: LanguageModel> SessionStore<M> {
             self.entries.push(session);
             return;
         };
-        let reserved = disk.reserve();
+        let Some(reserved) = disk.reserve(plan.bytes()) else {
+            session.disk = DiskCopy::Deferred;
+            self.entries.push(session);
+            return;
+        };
         let path = reserved.path().to_path_buf();
         let positions = plan.positions.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2153,7 +2172,9 @@ impl<M: LanguageModel> SessionStore<M> {
         let started = Instant::now();
         let n = session.tokens.len();
         let result = Plan::of(&session).and_then(|plan| {
-            let reserved = disk.reserve();
+            let Some(reserved) = disk.reserve(plan.bytes()) else {
+                return Ok(None);
+            };
             // SAFETY: `session` is owned here and at rest (the GPU is idle
             // on it), so the ranges stay valid and unchanged for the write.
             match unsafe { plan.write(reserved.path(), None) } {

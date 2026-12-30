@@ -533,7 +533,7 @@ void main() {
 //          7 k_scales, 8 v_new, 9 v_vals, 10 v_scales, 11 idx_qk,
 //          12 idx_q_norm, 13 idx_q_out, 14 idx_keys, 15 tree_depths [16] u32.
 // Params:  16 D, 17 idx_D, 18 rot, 19 pos0, 20 theta, 21 eps, 22 max_seq,
-//          23 rope_delta, 24 nq, 25 nkv, 26 n_idx.
+//          23 rope_delta, 24 nq, 25 nkv, 26 n_idx, 27 idx_ring_mask.
 // Grid:    Threadgroups (nq + 2 * nkv + n_idx + 1, M, 1), threadgroup (256, 1, 1).
 #if defined(KERNEL_qwen4_attn_tree_prep_bf16) || defined(KERNEL_qwen4_attn_tree_prep_q8) || \
     defined(KERNEL_qwen4_attn_tree_prep_q4) || defined(KERNEL_qwen4_attn_tree_prep_nvfp4)
@@ -569,6 +569,7 @@ void main() {
     const uint max_seq = arg_u32(22);
     const int rope_delta = arg_i32(23);
     const uint nq = arg_u32(24), nkv = arg_u32(25), n_idx = arg_u32(26);
+    const uint idx_ring_mask = arg_u32(27);
     const uint wg = threadgroup_position_in_grid.x;
     const uint row = threadgroup_position_in_grid.y;
     const uint tid = thread_index_in_threadgroup;
@@ -729,7 +730,7 @@ void main() {
     }
 
     if (tid < idx_D) {
-        U16(arg(14) + 2ul * uint64_t(slot_pos) * idx_D).v[tid] =
+        U16(arg(14) + 2ul * uint64_t(slot_pos & idx_ring_mask) * idx_D).v[tid] =
             U16(arg(11) + 2ul * (uint64_t(row) * (n_idx + 1u) * idx_D + uint64_t(n_idx) * idx_D)).v[tid];
     }
 }
@@ -1045,10 +1046,11 @@ void main() {
 // 7. Exact Long-Context QSA Sparse Tree Attention
 // ===========================================================================
 // Computes tree-local complete block keys [nb_prefix .. nb_total(r)) per node r.
-// Buffers: 0 idx_keys [max_seq, idx_D] bf16, 1 k_norm [idx_D] bf16,
+// Buffers: 0 idx_keys [idx_ring_mask + 1, idx_D] bf16, 1 k_norm [idx_D] bf16,
 //          2 extra_blk_keys [M, max_extra, idx_D] bf16,
 //          3 tree_depths [16] u32, 4 path_lut [16 * 16] u32.
-// Params:  5 idx_D, 6 ratio, 7 pos0, 8 max_extra, 9 rot, 10 theta, 11 eps, 12 rope_delta.
+// Params:  5 idx_D, 6 ratio, 7 pos0, 8 max_extra, 9 rot, 10 theta, 11 eps, 12 rope_delta,
+//          13 idx_ring_mask.
 // Grid:    Threadgroups (max_extra, M, 1), threadgroup (idx_D, 1, 1).
 #ifdef KERNEL_qwen4_qsa_tree_extra_blk_keys
 shared float eb_partial[TG / 32];
@@ -1060,6 +1062,7 @@ void main() {
     const uint max_extra = arg_u32(8), rot = arg_u32(9);
     const float theta = arg_f32(10), eps = arg_f32(11);
     const int rope_delta = arg_i32(12);
+    const uint idx_ring_mask = arg_u32(13);
     const uint e = threadgroup_position_in_grid.x;
     const uint r = threadgroup_position_in_grid.y;
     const uint tid = thread_index_in_threadgroup;
@@ -1075,7 +1078,7 @@ void main() {
     for (uint i = 0u; i < ratio; ++i) {
         const uint lt = b * ratio + i;
         const uint slot = (lt < pos0) ? lt : (pos0 + path_lut.v[r * TREE_MAX_NODES + (lt - pos0)]);
-        pooled += bf16_value(U16(arg(0) + 2ul * uint64_t(slot) * idx_D).v[tid]);
+        pooled += bf16_value(U16(arg(0) + 2ul * uint64_t(slot & idx_ring_mask) * idx_D).v[tid]);
     }
     precise float mean = pooled / float(ratio);
     const float value = qsa_round_bf16(mean);
@@ -1498,13 +1501,14 @@ void main() {
 // ===========================================================================
 // Copies winning-path slots `pos0 + path_nodes[j]` -> `pos0 + j` for j = 1..keep_len-1.
 // Buffers: 0 k_vals, 1 k_scales, 2 v_vals, 3 v_scales, 4 idx_keys, 5 path_nodes [16] u32.
-// Params:  6 D, 7 idx_D, 8 max_seq, 9 nkv, 10 pos0, 11 keep_len.
+// Params:  6 D, 7 idx_D, 8 max_seq, 9 nkv, 10 pos0, 11 keep_len, 12 idx_ring_mask.
 // Grid:    Threadgroups (nkv + 1, 1, 1), threadgroup (256, 1, 1).
 #if defined(KERNEL_qwen4_kv_idx_compact_tree_bf16) || defined(KERNEL_qwen4_kv_idx_compact_tree_q8) || \
     defined(KERNEL_qwen4_kv_idx_compact_tree_q4) || defined(KERNEL_qwen4_kv_idx_compact_tree_nvfp4)
 void main() {
     const uint D = arg_u32(6), idx_D = arg_u32(7), max_seq = arg_u32(8);
     const uint nkv = arg_u32(9), pos0 = arg_u32(10), keep_len = arg_u32(11);
+    const uint idx_ring_mask = arg_u32(12);
     const uint wg = threadgroup_position_in_grid.x;
     const uint tid = thread_index_in_threadgroup;
     U32 path = U32(arg(5));
@@ -1513,8 +1517,8 @@ void main() {
         for (uint j = 1u; j < keep_len; ++j) {
             const uint src_node = path.v[j];
             if (src_node != j && tid < idx_D) {
-                U16(arg(4) + 2ul * uint64_t(pos0 + j) * idx_D).v[tid] =
-                    U16(arg(4) + 2ul * uint64_t(pos0 + src_node) * idx_D).v[tid];
+                U16(arg(4) + 2ul * uint64_t((pos0 + j) & idx_ring_mask) * idx_D).v[tid] =
+                    U16(arg(4) + 2ul * uint64_t((pos0 + src_node) & idx_ring_mask) * idx_D).v[tid];
             }
             memoryBarrierBuffer();
             barrier();

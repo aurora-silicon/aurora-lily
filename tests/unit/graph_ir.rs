@@ -4757,7 +4757,7 @@ fn generic_mtp_snapshot_omits_kv_and_preserves_hybrid_valid() {
     let hidden = 256usize;
     let pending_bytes = hidden * std::mem::size_of::<f32>();
     let mut dv = DraftVocab::default();
-    dv.note(12, &[200_000]);
+    dv.note(11, &[200_000, 200_000]);
 
     let snap_small = GenericMtpSnapshot {
         pos: 0,

@@ -614,7 +614,8 @@ evicted past DFlash2's 2,048-token sliding window:
   BF16), a compact `window + 32` sliding KV ring (`2080` slots instead of
   `4096`), plus `1.72 GB` for `blk.40` when hybrid mode is active.
   Draft `lm_head` uses the narrow 98K head (`DRAFT_LOW_ROWS` + special tokens,
-  widening automatically via `DraftVocab` on non-ASCII tokens;
+  widening automatically via `DraftVocab` while 2 of the last 128 tokens are
+  outside it, as in Polish or Chinese text;
   `LILY_DRAFT_HEAD=full` disables), and `topk16_f32` skips the `-inf` gap
   (`49` vs `122` workgroups). Cumulative selector-confidence gating
   (`gate_dflash2_proposals`) trims low-confidence verify rows when the trunk
@@ -625,7 +626,7 @@ evicted past DFlash2's 2,048-token sliding window:
   picks the per-step verify depth. All 11 custom GLSL kernels use
   `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
   capabilities.
-- **Server notes:** Sessions with DFlash2 do not persist to the disk tier.
+- **Server notes:** Sessions persist to the disk tier with their DFlash2 context.
   Resident Qwen4 loads with DFlash2 support continuous batching and wide
   batched verification (`m = 17..=64`); see [docs/server.md](server.md#batching).
 - **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`

@@ -121,6 +121,8 @@ const DESCRIPTORS: &[Descriptor] = &[
     d("max_sessions", CACHES, Kind::Int),
     d("disk_cache_dir", CACHES, Kind::Text),
     d("disk_cache_bytes", CACHES, Kind::Text).help("0 turns the disk tier off."),
+    d("disk_cache_daily_writes", CACHES, Kind::Text)
+        .help("GB written in any 24 hours; 0 sets no limit."),
     d("durable_min_tokens", CACHES, Kind::Int)
         .help("0 turns durable prefix entries off."),
     d("decode_checkpoint_tokens", CACHES, Kind::Int)
@@ -131,7 +133,7 @@ const DESCRIPTORS: &[Descriptor] = &[
     d("model", ENGINE, Kind::Text),
     d("bind", ENGINE, Kind::Text),
     d("max_seq", ENGINE, Kind::Int),
-    d("kv_cache", ENGINE, Kind::Enum(&["q8", "bf16", "nvfp4", "q4"])),
+    d("kv_cache", ENGINE, Kind::Enum(&["q8", "bf16", "nvfp4", "nvfp4h", "q4"])),
     d("max_batch", ENGINE, Kind::Int),
     d("mtp_drafts", ENGINE, Kind::Int).help("0 turns speculative decoding off."),
     d("queue", ENGINE, Kind::Int),

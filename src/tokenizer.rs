@@ -26,6 +26,9 @@ use minijinja::{Environment, Error as JinjaError, ErrorKind as JinjaErrorKind};
 
 use crate::chat::{Conversation, Role};
 
+mod segment_cache;
+use segment_cache::SegmentCache;
+
 /// The tool-call syntax a model writes between `<tool_call>` and
 /// `</tool_call>`, chosen by its tokenizer ([`Tokenizer::tool_grammar`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -165,6 +168,8 @@ pub struct Tokenizer {
     /// switch is a `&mut` setting and the tokenizer is shared (a second
     /// vocabulary and merge table, some tens of MB).
     text: tokenizers::Tokenizer,
+    /// What `text` made of the chat prompt pieces it encoded lately.
+    segments: SegmentCache,
     /// The vocabulary's special tokens (spelling and id), in id order; a
     /// mark in the marked template is an index into this list.
     specials: Vec<(String, u32)>,
@@ -216,6 +221,19 @@ pub struct ChatPrompt {
     /// empty thought channel that its history never writes, so a follow-up
     /// leaves the prompt after `<|turn>`, 6 ids before its end.
     pub reply_suffix: usize,
+}
+
+impl crate::spec::control::TextCodec for Tokenizer {
+    fn to_text(&self, ids: &[u32]) -> Option<String> {
+        self.decode(ids, true).ok()
+    }
+
+    /// Text a tool returned never spells a special token.
+    fn to_ids(&self, text: &str) -> Option<Vec<u32>> {
+        let mut ids = Vec::new();
+        self.encode_text(text, &mut ids).ok()?;
+        Some(ids)
+    }
 }
 
 impl Tokenizer {
@@ -472,6 +490,7 @@ impl Tokenizer {
         config: &serde_json::Value,
         template: String,
     ) -> Result<Self> {
+        let template = scope_generation_blocks(template);
         let mut specials: Vec<(String, u32)> = inner
             .get_added_vocabulary()
             .get_added_tokens_decoder()
@@ -556,6 +575,7 @@ impl Tokenizer {
         Ok(Self {
             inner,
             text,
+            segments: SegmentCache::default(),
             specials,
             env,
             stop_tokens,
@@ -578,7 +598,14 @@ impl Tokenizer {
     /// to special tokens. A chat prompt is encoded with
     /// [`Self::encode_chat`], which tells them apart.
     pub fn render(&self, chat: &ChatRender<'_>) -> Result<String> {
-        self.render_template("chat", chat, true)
+        let messages = chat.messages.iter().map(Value::from_serialize).collect();
+        self.render_template(
+            "chat",
+            chat,
+            messages,
+            Value::from_serialize(chat.tools),
+            true,
+        )
     }
 
     /// Renders and encodes a chat prompt so that only what the template
@@ -608,15 +635,34 @@ impl Tokenizer {
     /// as `<think>` and `<tool_call>` as before). The session cache's exact
     /// prefixes and the golden prompts depend on that.
     pub fn encode_chat(&self, chat: &ChatRender<'_>) -> Result<Vec<u32>> {
-        self.encode_marked(&self.render_marked(chat, true)?)
+        let (messages, tools) = marked_values(chat);
+        self.encode_marked(&self.render_template(
+            MARKED_TEMPLATE,
+            chat,
+            messages,
+            tools,
+            true,
+        )?)
     }
 
     /// [`Self::encode_chat`], and where a follow-up request leaves the
     /// prompt ([`ChatPrompt::reply_suffix`]).
+    ///
+    /// This runs on every chat request, over the whole conversation, before
+    /// the engine sees it. The request is converted for the template once
+    /// and that conversion shared by all renders, and text encoded for an
+    /// earlier prompt comes from the segment cache.
     pub fn encode_chat_prompt(&self, chat: &ChatRender<'_>) -> Result<ChatPrompt> {
-        let marked = self.render_marked(chat, true)?;
+        let (messages, tools) = marked_values(chat);
+        let marked = self.render_template(
+            MARKED_TEMPLATE,
+            chat,
+            messages.clone(),
+            tools.clone(),
+            true,
+        )?;
         let ids = self.encode_marked(&marked)?;
-        let reply_suffix = self.reply_suffix(chat, &marked, &ids)?;
+        let reply_suffix = self.reply_suffix(chat, messages, tools, &marked, &ids)?;
         Ok(ChatPrompt { ids, reply_suffix })
     }
 
@@ -632,18 +678,37 @@ impl Tokenizer {
     /// the tool list) parts from the prompt earlier, and a checkpoint there
     /// would cost the prompt end's for nothing. 0 for those, and for a
     /// conversation the template refuses to render either way.
+    ///
+    /// Whether a template continues its prompt can depend on the messages,
+    /// so this asks it about the request itself instead of remembering an
+    /// answer for a sample conversation. `messages` and `tools` are the
+    /// request as [`marked_values`] converts it.
     fn reply_suffix(
         &self,
         chat: &ChatRender<'_>,
+        messages: Vec<Value>,
+        tools: Value,
         marked: &str,
         ids: &[u32],
     ) -> Result<usize> {
-        let mut messages = chat.messages.to_vec();
-        messages.push(serde_json::json!({ "role": "assistant", "content": "x" }));
-        messages.push(serde_json::json!({ "role": "user", "content": "x" }));
-        let follow_up = ChatRender { messages: &messages, ..*chat };
-        let (Ok(history), Ok(follow_up)) =
-            (self.render_marked(chat, false), self.render_marked(&follow_up, true))
+        let mut continued = messages.clone();
+        for role in ["assistant", "user"] {
+            continued.push(Value::from_serialize(
+                serde_json::json!({ "role": role, "content": "x" }),
+            ));
+        }
+        let Ok(follow_up) =
+            self.render_template(MARKED_TEMPLATE, chat, continued, tools.clone(), true)
+        else {
+            return Ok(0);
+        };
+        // The follow-up repeats the whole prompt: nothing is left over,
+        // wherever the generation prompt begins.
+        if follow_up.starts_with(marked) {
+            return Ok(0);
+        }
+        let Ok(history) =
+            self.render_template(MARKED_TEMPLATE, chat, messages, tools, false)
         else {
             return Ok(0);
         };
@@ -653,24 +718,6 @@ impl Tokenizer {
         }
         let tail = self.encode_marked(&marked[cut..])?;
         Ok(if tail.is_empty() || !ids.ends_with(&tail) { 0 } else { tail.len() })
-    }
-
-    /// The marked template's render of `chat`, request text escaped, with
-    /// or without the generation prompt.
-    fn render_marked(
-        &self,
-        chat: &ChatRender<'_>,
-        add_generation_prompt: bool,
-    ) -> Result<String> {
-        let messages: Vec<serde_json::Value> =
-            chat.messages.iter().map(escape_marks).collect();
-        let tools: Option<Vec<serde_json::Value>> =
-            chat.tools.map(|tools| tools.iter().map(escape_marks).collect());
-        self.render_template(
-            MARKED_TEMPLATE,
-            &ChatRender { messages: &messages, tools: tools.as_deref(), ..*chat },
-            add_generation_prompt,
-        )
     }
 
     /// The ids of a render of the marked template: each mark is its special
@@ -709,9 +756,14 @@ impl Tokenizer {
         Ok(ids)
     }
 
-    /// Appends the ids of `text` encoded with special-token matching off.
+    /// Appends the ids of `text` encoded with special-token matching off,
+    /// remembered from an earlier prompt or encoded now.
     fn encode_text(&self, text: &str, ids: &mut Vec<u32>) -> Result<()> {
         if text.is_empty() {
+            return Ok(());
+        }
+        if let Some(known) = self.segments.get(text) {
+            ids.extend_from_slice(&known);
             return Ok(());
         }
         let encoding = self
@@ -719,15 +771,21 @@ impl Tokenizer {
             .encode(text, false)
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("encoding text")?;
+        self.segments.insert(text, encoding.get_ids());
         ids.extend_from_slice(encoding.get_ids());
         Ok(())
     }
 
-    /// Renders `chat` through the compiled template `name`.
+    /// Renders `messages` and `tools` through the compiled template `name`
+    /// with the settings of `chat`. The two are passed as template values,
+    /// which are reference-counted, so rendering a conversation again does
+    /// not copy it again.
     fn render_template(
         &self,
         name: &str,
         chat: &ChatRender<'_>,
+        messages: Vec<Value>,
+        tools: Value,
         add_generation_prompt: bool,
     ) -> Result<String> {
         ensure!(
@@ -735,16 +793,16 @@ impl Tokenizer {
             "no chat template loaded: checkpoint has no chat_template.jinja, \
              tokenizer_config.json chat_template, or ChatML special tokens"
         );
-        if chat.messages.is_empty() {
+        if messages.is_empty() {
             bail!("empty conversation");
         }
         let template = self.env.get_template(name)?;
-        let mut ctx = minijinja::value::Value::from_serialize(serde_json::json!({
-            "messages": chat.messages,
-            "tools": chat.tools,
-            "add_generation_prompt": add_generation_prompt,
-            "enable_thinking": chat.enable_thinking,
-        }));
+        let mut ctx = minijinja::context! {
+            messages => Value::from(messages),
+            tools => tools,
+            add_generation_prompt => add_generation_prompt,
+            enable_thinking => chat.enable_thinking,
+        };
         // Only pass the optional knobs when set, so the template's own
         // `is undefined` defaults apply otherwise.
         let mut extra = serde_json::Map::new();
@@ -988,6 +1046,33 @@ fn conversation_render(
     }
 }
 
+/// `template` with transformers' `{% generation %}...{% endgeneration %}`
+/// block (it marks the assistant's tokens for training masks and renders its
+/// body unchanged) spelled as an empty `{% with %}...{% endwith %}`. minijinja
+/// has no custom tags. `with` gives the body its own scope, as transformers
+/// does, and the tag's whitespace control stays as written.
+///
+/// minijinja's parser finds the tags: it reports the span of a statement it
+/// does not know, so the same text in a string, a comment or a `raw` block is
+/// left alone. Any other error is left for the caller's compile to report.
+fn scope_generation_blocks(mut template: String) -> String {
+    let env = Environment::new();
+    while let Some(err) = env.template_from_str(&template).err() {
+        let (tag, keyword) = match err.detail() {
+            Some("unknown statement generation") => ("generation", "with"),
+            Some("unknown statement endgeneration") => ("endgeneration", "endwith"),
+            _ => break,
+        };
+        match err.range() {
+            Some(span) if template.get(span.clone()) == Some(tag) => {
+                template.replace_range(span, keyword);
+            }
+            _ => break,
+        }
+    }
+    template
+}
+
 /// `template` with every special token's spelling replaced by its mark
 /// (`MARK_OPEN`, index into `specials`, `MARK_CLOSE`), leftmost-longest as
 /// the tokenizer matches them. Only the template's literal text carries
@@ -1051,6 +1136,34 @@ fn shared_mark_end(prompt: &str, other: &str) -> usize {
         }
     }
     end
+}
+
+/// The messages and tools of `chat` as the marked template takes them, their
+/// text escaped ([`escape_marks`]).
+fn marked_values(chat: &ChatRender<'_>) -> (Vec<Value>, Value) {
+    let convert = |value: &serde_json::Value| {
+        if has_mark(value) {
+            Value::from_serialize(escape_marks(value))
+        } else {
+            Value::from_serialize(value)
+        }
+    };
+    let tools = chat.tools.map(|tools| tools.iter().map(convert).collect::<Vec<_>>());
+    (chat.messages.iter().map(convert).collect(), tools.map_or(().into(), Value::from))
+}
+
+/// Whether [`escape_marks`] would change `value`. Almost no request does, and
+/// the check saves it a copy of the conversation.
+fn has_mark(value: &serde_json::Value) -> bool {
+    use serde_json::Value as Json;
+    match value {
+        Json::String(s) => s.contains(MARK_OPEN),
+        Json::Array(items) => items.iter().any(has_mark),
+        Json::Object(map) => {
+            map.iter().any(|(k, v)| k.contains(MARK_OPEN) || has_mark(v))
+        }
+        _ => false,
+    }
 }
 
 /// `value` with every `MARK_OPEN` in its strings, keys included, escaped as

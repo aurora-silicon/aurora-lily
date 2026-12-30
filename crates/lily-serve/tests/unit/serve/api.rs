@@ -698,6 +698,7 @@ fn qwen4_medium_effort_keeps_medium_budget_across_cli_request_and_kwargs() {
         thinking: true,
         reasoning_effort: default_effort.map(str::to_string),
         thinking_controls: ThinkingDefaults { budgets, ..ThinkingDefaults::default() },
+        tool_loop_max_repeats: 0,
     };
     let images = ImagePolicy::unavailable("none");
 
@@ -846,6 +847,7 @@ fn empty_stop_strings_are_dropped_on_chat_and_completions() {
         thinking: false,
         reasoning_effort: None,
         thinking_controls: ThinkingDefaults::default(),
+        tool_loop_max_repeats: 0,
     };
     let images = ImagePolicy::unavailable("none");
 
@@ -901,6 +903,7 @@ fn ignore_eos_defaults_to_false_and_propagates_on_chat_and_completions() {
         thinking: false,
         reasoning_effort: None,
         thinking_controls: ThinkingDefaults::default(),
+        tool_loop_max_repeats: 0,
     };
     let images = ImagePolicy::unavailable("none");
 

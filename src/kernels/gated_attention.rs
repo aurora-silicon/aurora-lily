@@ -33,7 +33,9 @@ pub const ATTN_SPLIT_MAX_CHUNKS: usize = 128;
 pub fn kv_row_bytes(format: KvFormat, kv_width: usize) -> usize {
     match format {
         KvFormat::Q8 => KvFormat::Q8.row_bytes(kv_width),
-        KvFormat::Bf16 | KvFormat::Q4 | KvFormat::Nvfp4 => kv_width * DType::F16.size(),
+        KvFormat::Bf16 | KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
+            kv_width * DType::F16.size()
+        }
     }
 }
 
@@ -50,7 +52,7 @@ pub fn kv_cache_layout(format: KvFormat, kv_width: usize) -> Result<(DType, usiz
             );
             Ok((DType::I8, kv_row_bytes(KvFormat::Q8, kv_width)))
         }
-        KvFormat::Q4 | KvFormat::Nvfp4 => {
+        KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
             anyhow::bail!("Inkling 2 runs q8 or bf16 K/V caches, not {}", format.name())
         }
     }
@@ -122,7 +124,7 @@ fn kv_kernel(name: &'static str, format: KvFormat) -> Result<&'static str> {
             }
             other => anyhow::bail!("{other} has no q8 K/V cache variant"),
         }),
-        KvFormat::Q4 | KvFormat::Nvfp4 => {
+        KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
             anyhow::bail!("{name} has no {} K/V cache variant", format.name())
         }
     }

@@ -13,7 +13,7 @@ use anyhow::{Result, bail, ensure};
 
 use crate::kernels::attention::{Kv, KvCache, KvFormat};
 use crate::kernels::gdn::{GDN_HEAD_DIM, GdnGate};
-use crate::kernels::qsa::INDEXER_D;
+use crate::kernels::qsa::{INDEXER_D, raw_key_mask};
 use crate::kernels::{f32_bytes, u32_bytes};
 use crate::metal::{ComputePass, Grid, MetalContext, MslVersion};
 use crate::spec::tree::VerifyTree;
@@ -528,11 +528,13 @@ pub fn attn_tree_prep(
         (1..=TREE_MAX_NODES).contains(&m) && pos0 + m <= max_seq,
         "attn_tree_prep range pos0={pos0} m={m} exceeds max_seq={max_seq}"
     );
+    let ring_mask = raw_key_mask(idx_keys, m)?;
     let kernel = match format {
         KvFormat::Bf16 => "qwen4_attn_tree_prep_bf16",
         KvFormat::Q8 => "qwen4_attn_tree_prep_q8",
         KvFormat::Q4 => "qwen4_attn_tree_prep_q4",
         KvFormat::Nvfp4 => "qwen4_attn_tree_prep_nvfp4",
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     };
     let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     let delta_i32 = crate::kernels::Rope::delta_i32(rope_delta)?;
@@ -568,6 +570,7 @@ pub fn attn_tree_prep(
             &u32_bytes(nq),
             &u32_bytes(nkv),
             &u32_bytes(n_idx),
+            &ring_mask.to_ne_bytes(),
         ],
         Grid::Threadgroups {
             groups: (nq + 2 * nkv + n_idx + 1, m, 1),
@@ -618,6 +621,7 @@ pub fn sdpa_tree_gated(
         KvFormat::Q8 => "qwen4_sdpa_tree_split_q8",
         KvFormat::Q4 => "qwen4_sdpa_tree_split_q4",
         KvFormat::Nvfp4 => "qwen4_sdpa_tree_split_nvfp4",
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     };
     let split_pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -720,6 +724,8 @@ pub fn qsa_tree_attention_gated(
             extra_blk_keys.numel() >= m * max_extra * INDEXER_D,
             "extra_blk_keys too small for m={m} max_extra={max_extra}"
         );
+        // The path rows lie past `pos0` and the open block before it.
+        let ring_mask = raw_key_mask(idx_keys, m.max(ratio))?;
         let eb_pipe =
             ctx.pipeline("qwen4_qsa_tree_extra_blk_keys", SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(
@@ -740,6 +746,7 @@ pub fn qsa_tree_attention_gated(
                 &f32_bytes(theta),
                 &f32_bytes(eps),
                 &delta_i32.to_ne_bytes(),
+                &ring_mask.to_ne_bytes(),
             ],
             Grid::Threadgroups {
                 groups: (max_extra, m, 1),
@@ -813,6 +820,7 @@ pub fn qsa_tree_attention_gated(
         KvFormat::Q8 => "qwen4_qsa_tree_attn_split_q8",
         KvFormat::Q4 => "qwen4_qsa_tree_attn_split_q4",
         KvFormat::Nvfp4 => "qwen4_qsa_tree_attn_split_nvfp4",
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     };
     let attn_pipe = ctx.pipeline(attn_kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -884,11 +892,13 @@ pub fn kv_idx_compact_tree(
         d <= 256 && d.is_multiple_of(32),
         "kv_idx_compact_tree requires head_dim <= 256 multiple of 32, got {d}"
     );
+    let ring_mask = raw_key_mask(idx_keys, keep_len)?;
     let kernel = match format {
         KvFormat::Bf16 => "qwen4_kv_idx_compact_tree_bf16",
         KvFormat::Q8 => "qwen4_kv_idx_compact_tree_q8",
         KvFormat::Q4 => "qwen4_kv_idx_compact_tree_q4",
         KvFormat::Nvfp4 => "qwen4_kv_idx_compact_tree_nvfp4",
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     };
     let pipe = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -908,6 +918,7 @@ pub fn kv_idx_compact_tree(
             &u32_bytes(nkv),
             &u32_bytes(pos0),
             &u32_bytes(keep_len),
+            &ring_mask.to_ne_bytes(),
         ],
         Grid::Threadgroups { groups: (nkv + 1, 1, 1), threadgroup: (256, 1, 1) },
     )
@@ -949,6 +960,8 @@ pub fn aux_compact_tree(
 pub fn supports_kv_format(format: KvFormat) -> Result<()> {
     match format {
         KvFormat::Bf16 | KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4 => Ok(()),
+        // Drafts then verify as a linear chain, which nvfp4h supports.
+        KvFormat::Nvfp4H => bail!("tree verify has no nvfp4h kernels"),
     }
 }
 

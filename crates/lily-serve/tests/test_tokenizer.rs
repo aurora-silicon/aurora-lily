@@ -575,6 +575,7 @@ fn defaults() -> Defaults {
         thinking: true,
         reasoning_effort: None,
         thinking_controls: Default::default(),
+        tool_loop_max_repeats: 0,
     }
 }
 

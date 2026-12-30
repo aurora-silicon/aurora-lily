@@ -66,6 +66,20 @@ fn resident_visits_share_only_the_next_wait_in_this_pass() {
     assert_eq!(route_delays(&schedule[..1], |_| true), [0]);
 }
 
+/// The visit that closes a deferred group keeps the event, or the service
+/// thread would wait for a `routed` value that no pass signals.
+#[test]
+fn only_visits_without_deferred_ones_are_answered_in_the_pass() {
+    let schedule = [(0, 0, 0), (1, 1, 0), (2, 2, 0), (3, 2, 1), (4, 1, 1), (5, 3, 0)];
+    let alone = |fixed: fn(usize) -> bool| -> Vec<bool> {
+        let delays = route_delays(&schedule, fixed);
+        (0..delays.len()).map(|visit| waits_alone(&delays, visit)).collect()
+    };
+    assert_eq!(alone(|ip| ip == 1), [true, false, false, true, false, false]);
+    assert_eq!(alone(|_| true), [false; 6]);
+    assert_eq!(alone(|_| false), [true; 6]);
+}
+
 #[test]
 fn tiered_expert_placement_respects_bytes_visits_and_minimum_residency() {
     use crate::experts::expert_store::GgufBucketSpec;

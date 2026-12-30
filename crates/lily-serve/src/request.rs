@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use super::api::{self, Kind, Prepared};
 use super::batch::BatchStats;
 use super::dashboard::{self, Board};
+use super::disk::DiskStore;
 use super::pin::InFlight;
 use super::session::{
     CachedImage, DecodeCheckpoints, Evictions, Session, SessionStore,
@@ -820,6 +821,12 @@ impl<M: LanguageModel> Engine<M> {
                     Ok(Some(_)) => {
                         durable = Some((b, write_started.elapsed().as_secs_f64()))
                     }
+                    // The budget logs what it refuses, but not every time.
+                    Ok(None)
+                        if self
+                            .sessions
+                            .disk()
+                            .is_some_and(DiskStore::over_daily_writes) => {}
                     Ok(None) => eprintln!(
                         "session cache: the disk tier did not keep the durable prefix at {b}"
                     ),
@@ -1048,7 +1055,8 @@ impl<M: LanguageModel> Engine<M> {
                     && self.thinking_tokens.as_ref().is_none_or(|t| t.tool_calls()),
             },
         )
-        .with_tool_grammar(tokenizer.tool_grammar());
+        .with_tool_grammar(tokenizer.tool_grammar())
+        .with_tool_loop_guard(p.tool_loop.clone());
         // A model that opens its reasoning itself may find it opened by the
         // prompt (Gemma after a tool response).
         let parser = match tokenizer.tool_grammar().think_open() {
@@ -1314,6 +1322,17 @@ pub(super) enum Ending<'e> {
     FailedUnder(&'e anyhow::Error, Option<&'e str>),
 }
 
+/// The API's name for how a decode with `calls` tool calls ended. One that
+/// the tool-loop guard ended (`looped`) is over even after other calls.
+fn finish_reason(finish: FinishReason, calls: usize, looped: bool) -> &'static str {
+    match finish {
+        _ if looped => "stop",
+        FinishReason::Length => "length",
+        _ if calls > 0 => "tool_calls",
+        _ => "stop",
+    }
+}
+
 /// Ends a response with an error: an error body when nothing was sent yet,
 /// an error event and the end of the stream when an event stream started.
 fn error_end(sink: &mut Sink, stream: bool, status: u16, message: &str) {
@@ -1495,11 +1514,18 @@ impl<M: LanguageModel> Engine<M> {
         // they are generated text the state was fed, so they count as
         // completion tokens (and, inside the block, as reasoning tokens).
         let completion_tokens = decoded.tokens.len();
-        let finish_reason = match decoded.finish {
-            FinishReason::Length => "length",
-            _ if parser.tool_calls_emitted() > 0 => "tool_calls",
-            _ => "stop",
-        };
+        if let Some((name, repeats)) = parser.tool_loop() {
+            eprintln!(
+                "warning: {}: tool loop: the model made the same {name:?} call {repeats} times in a row; \
+                 the last one was withheld and the turn ended (--tool-loop-max-repeats)",
+                out.id
+            );
+        }
+        let finish_reason = finish_reason(
+            decoded.finish,
+            parser.tool_calls_emitted(),
+            parser.tool_loop().is_some(),
+        );
         // The numbers the line below prints, as JSON: attached to the
         // response below and kept for `GET /v1/timings`. Recorded before the
         // cancellation checks so the log and the ring buffer never disagree.

@@ -722,6 +722,20 @@ impl Service {
         cancelled.push((from, to));
     }
 
+    /// Whether the request after `last_seq`, of `count` ids, may go through
+    /// the [`DirectLane`]: its ids fit there and the lane is not resting.
+    fn lane_open(&self, last_seq: u64, count: usize) -> bool {
+        count <= LANE_IDS && last_seq >= self.lane_rests_to.load(Ordering::Relaxed)
+    }
+
+    /// Rests the lane if its answer to request `seq` took longer than
+    /// [`LANE_SLOW`].
+    fn lane_answered(&self, seq: u64, took: std::time::Duration) {
+        if took > LANE_SLOW {
+            self.lane_rests_to.store(seq + LANE_REST, Ordering::Relaxed);
+        }
+    }
+
     /// Whether `seq` was cancelled. Requests are served in rising order, so
     /// ranges entirely below `seq` are pruned here.
     fn is_cancelled(&self, seq: u64) -> bool {
@@ -966,6 +980,15 @@ pub struct SplitRequest<'a> {
     pub late_slots: &'a Tensor,
 }
 
+/// A request a pass has posted but not yet waited for
+/// ([`ExpertCacheLink::encode_request`]).
+#[must_use = "the pass must wait before it reads the experts"]
+pub(crate) struct EncodedRequest {
+    seq: u64,
+    /// Answered in the [`DirectLane`] rather than through `ready`.
+    direct: bool,
+}
+
 impl ExpertCacheLink {
     /// The passes encoded from now on are decode or verify passes whose
     /// first row is at `pos` (`None`: prefill): their requests carry it, so
@@ -1015,10 +1038,8 @@ impl ExpertCacheLink {
         count: usize,
         ahead: Option<(usize, &Tensor, usize)>,
     ) -> Result<Option<u64>> {
-        let resting =
-            self.next_seq.get() < self.service.lane_rests_to.load(Ordering::Relaxed);
-        let Some(lane) = self.lane.as_ref().filter(|_| count <= LANE_IDS && !resting)
-        else {
+        let open = self.service.lane_open(self.next_seq.get(), count);
+        let Some(lane) = self.lane.as_ref().filter(|_| open) else {
             return Ok(None);
         };
         let ahead = ahead.filter(|&(_, _, ac)| count + ac <= LANE_IDS);
@@ -1043,6 +1064,47 @@ impl ExpertCacheLink {
     ) -> Result<()> {
         let lane = self.lane.as_ref().context("the expert cache has no direct lane")?;
         lane.encode_wait(pass, seq)
+    }
+
+    /// Encodes the request for the `count` experts of `layer` in `ids`, which
+    /// an earlier level wrote. A short pass goes on in the same command buffer
+    /// ([`Self::encode_direct_request`]); any other, and one the lane does not
+    /// take, ends it with a signal of `routed`. Independent work can follow
+    /// before [`Self::encode_request_wait`].
+    pub(crate) fn encode_request(
+        &self,
+        pass: &ComputePass<'_>,
+        layer: usize,
+        ids: &Tensor,
+        count: usize,
+    ) -> Result<EncodedRequest> {
+        if pass.is_short()
+            && let Some(seq) =
+                self.encode_direct_request(pass, layer, ids, count, None)?
+        {
+            return Ok(EncodedRequest { seq, direct: true });
+        }
+        let seq = self.enqueue(layer, ids, count);
+        pass.on_abandon(self.canceller(seq));
+        pass.signal_event(&self.routed, seq)?;
+        Ok(EncodedRequest { seq, direct: false })
+    }
+
+    /// Holds everything encoded after this point until `request` is answered.
+    pub(crate) fn encode_request_wait(
+        &self,
+        pass: &ComputePass<'_>,
+        request: EncodedRequest,
+    ) -> Result<()> {
+        let EncodedRequest { seq, direct } = request;
+        if direct {
+            self.encode_direct_wait(pass, seq)?;
+            pass.memory_barrier()?;
+        } else {
+            pass.wait_event(&self.ready, seq)?;
+        }
+        pass.set_milestone(&self.ready, seq);
+        Ok(())
     }
 
     /// Delays the signal by `later` visits in this pass. The caller must
@@ -4018,9 +4080,7 @@ fn serve_gguf(
         }
         if let Some(lane) = direct {
             lane.signal(request.seq);
-            if seen_at.elapsed() > LANE_SLOW {
-                service.lane_rests_to.store(request.seq + LANE_REST, Ordering::Relaxed);
-            }
+            service.lane_answered(request.seq, seen_at.elapsed());
         }
         if request.seq == request.signal_seq {
             ready.signal(request.seq);

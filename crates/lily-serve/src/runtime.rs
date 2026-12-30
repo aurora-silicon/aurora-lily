@@ -805,6 +805,7 @@ pub mod testing {
                     strict_thinking: false,
                     grace: lily::thinking::DEFAULT_GRACE,
                 },
+                tool_loop_max_repeats: 0,
             },
             idle_unload_secs: 1800,
             pin_hold_secs: 60,

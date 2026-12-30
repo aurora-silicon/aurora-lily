@@ -272,7 +272,10 @@ context) and `Qwen4-35B-A3B` (40 layers, 256 experts, top-8):
   `--cached-states int8`, ~3.76× smaller than FP32) plus a short convolution
   window. 12 Qwen Sparse Attention layers (24Q / 2KV, head dim 256) run dense
   up to 2 051 tokens, then use a deterministic 4:1 block-key indexer to select
-  the top 512 blocks (2 048 tokens) plus the uncompressed tail.
+  the top 512 blocks (2 048 tokens) plus the uncompressed tail. The raw
+  indexer keys behind a block key are read only until the block is complete,
+  so each layer keeps the latest ones in a ring of two prefill chunks (at
+  least 1 024 rows), and a checkpoint carries the last four.
 - **MoE + hyper-connections:** 512 routed experts (top 10) plus a gated shared
   expert per layer, connected across a 4-stream residual (`4 × 2560 = 10 240`)
   via low-rank Q8 stream mixers (`down`/`up`) and per-layer `inject` gates.
@@ -313,7 +316,7 @@ Kernels live in `src/kernels/*.rs` (Rust dispatch) and
   and two-bucket indirect sorted NAX MoE (`moe_sorted_nax.comp`) for wide
   `m = 17..=64` verification.
 - **Attention, GDN, and hyper-connections:** `attention` (dense, split-K,
-  non-NAX row-own SWA, `q8`/`q4`/`nvfp4`/`bf16` KV), `qsa` (sparse indexer +
+  non-NAX row-own SWA, `q8`/`q4`/`nvfp4`/`nvfp4h`/`bf16` KV), `qsa` (sparse indexer +
   gathered attention), `gdn` (token-serial `gdn_prefill_regscan`, chunked WY
   prefill, fused decode/verify + batched rollback replay), `hc` (4-stream
   read/inject), `ple` (n-gram gather).
@@ -430,14 +433,14 @@ Vulkan heap size, live Vulkan memory budget (`VK_EXT_memory_budget`), any
 from the page cache (`VK_EXT_external_memory_host`); paged n-gram tables and
 streamed experts live outside the GPU allocation counter.
 
-### K/V cache formats (`KvFormat::{Bf16, Q8, Q4, Nvfp4}`)
+### K/V cache formats (`KvFormat::{Bf16, Q8, Q4, Nvfp4, Nvfp4H}`)
 
 `--kv-cache` / `LILY_KV_CACHE` selects the attention K/V cache representation
 ("The 8-bit K/V cache" is the default on Qwen and non-matrix-unit Inkling 2):
 
 - **`q8`** (default on Qwen and non-matrix-unit Inkling 2): signed 8-bit
-  values with one f16 scale per 32 values (`q8_0`, 18 304 B/token on
-  Qwen3.8-Flash-Next, 40% smaller than `bf16`; teacher-forced KL ~2e-3 to
+  values with one f16 scale per 32 values (`q8_0`, 14 976 B/token on
+  Qwen3.8-Flash-Next, 45% smaller than `bf16`; teacher-forced KL ~2e-3 to
   4e-3 vs `bf16` at equal decode/prefill speed). Indexer and block keys stay
   BF16.
 - **`q4`**: affine 4-bit unsigned codes with f16 scale + min per 32 values
@@ -446,7 +449,15 @@ streamed experts live outside the GPU allocation counter.
   full-attention models (`qwen36`, wired checkpoints).
 - **`nvfp4`**: block-16 packed E2M1 codes with one E4M3 scale byte per 16
   values (~1.9× smaller than `q8`, matching Qwen4's native QAT KV format).
-- **`bf16`**: full model precision (F16 on Inkling 2; 30 784 B/token on
+- **`nvfp4h`** (Qwen4 only): `nvfp4` rows hardened against outliers. The mean
+  of the keys (tokens 16 to 271, taken before RoPE) is subtracted before
+  quantization and its product with the query is added back to the score. Each
+  row is stored through a 256-point Walsh-Hadamard transform. The first 16 and
+  the newest 256 tokens are also kept in bf16 and read from there. The
+  additions take 280 640 B per cache whatever the context (7.0 MiB a session
+  on Qwen3.8-Flash-Next with its MTP layer). Drafts are verified as a line, not as a tree, and
+  a multi-pass `--loop-sidecar` is refused (`src/kernels/kv_nvfp4h.rs`).
+- **`bf16`**: full model precision (F16 on Inkling 2; 27 456 B/token on
   Qwen3.8-Flash-Next).
 
 Each KV format and checkpoint identity (hash of config + tensor table) uses an
@@ -486,6 +497,9 @@ recurrent-state checkpoints:
   `ExpertCache`) to `--disk-cache-dir` (default
   `$XDG_CACHE_HOME/lily/sessions`, `0700` dirs / `0600` files), bounded by
   `--disk-cache-bytes` (default `100G`) and `--disk-cache-ttl` (default `3d`).
+  `--disk-cache-daily-writes` (default `0`, no limit) bounds what the tier
+  writes in any 24 hours (`write_budget.rs`): writes are counted per hour in
+  `write-ledger.json` at the root of the directory, before they start.
   Below 8 GB of free space on the volume the least recently used entries make
   room for a real spill or durable prefix entry, which is refused only when
   that gives too little back; speculative write-ahead refuses without deleting
@@ -514,6 +528,12 @@ model alongside worker threads handling HTTP/1.1 (`crates/lily-serve/src/http.rs
   `/dev/shm/lily-<uid>/instance.lock` for accounts without a home) and exits
   with status `75` (`EX_TEMPFAIL`) if another instance of the same account is
   running. The kernel releases the lock automatically on any exit.
+- **Chat prompt encoding (`src/tokenizer.rs`):** an HTTP thread renders and
+  encodes the whole conversation before the request is queued. Text between
+  two special tokens of the template is encoded on its own, and
+  `src/tokenizer/segment_cache.rs` remembers its ids, so a follow-up encodes
+  only the turns that are new or changed. The cache is keyed by the full text
+  and bounded at 8 192 entries and 16 MiB per loaded tokenizer.
 - **Weight residency priority (`crates/lily-serve/src/pin.rs`):** `--pin-weights
   auto|always|off` and `--pin-hold` (default `1m`) use
   `VK_EXT_pageable_device_local_memory` on Linux to raise weight-buffer device

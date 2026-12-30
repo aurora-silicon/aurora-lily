@@ -463,8 +463,17 @@ pub fn grouped_conv_bf16(
     )
 }
 
+/// Widest row [`conv_add_rmsnorm_bf16`] takes: 256 threads caching eight BF16
+/// quads each. Callers run the separate conv, add and norm above it.
+pub const CONV_ADD_RMSNORM_MAX_H: usize = 8192;
+
 /// Fused side-1 grouped dynamic causal convolution + residual add (`x += conv`)
-/// + RMSNorm (`w_bias = 0`) into `out_norm`, for `h <= 4096`.
+/// + RMSNorm (`w_bias = 0`) into `out_norm`, for `h <= CONV_ADD_RMSNORM_MAX_H`.
+///
+/// Rows wider than 4096 (Glimmer's 6656) take the `_wide` build of the same
+/// shader, so narrower drafters keep their SPIR-V and register use.
+/// The residual rounds as in the separate kernels; the normalized result may
+/// differ from them by one BF16 ULP, because the squares sum in another order.
 #[allow(clippy::too_many_arguments)]
 pub fn conv_add_rmsnorm_bf16(
     ctx: &MetalContext,
@@ -489,7 +498,7 @@ pub fn conv_add_rmsnorm_bf16(
     ensure!(
         rows > 0
             && h > 0
-            && h <= 4096
+            && h <= CONV_ADD_RMSNORM_MAX_H
             && group_size > 0
             && h.is_multiple_of(group_size),
         "invalid conv_add_rmsnorm dims rows={rows} h={h} group_size={group_size}"
@@ -504,17 +513,18 @@ pub fn conv_add_rmsnorm_bf16(
     );
     ensure!(delta.numel() >= rows * 2 * taps * num_groups);
     ensure!(base.numel() >= 2 * taps * h);
-    let kernel = if h.is_multiple_of(4)
+    let aligned4 = h.is_multiple_of(4)
         && group_size.is_multiple_of(4)
         && y_in.binding().1.is_multiple_of(4)
         && base.binding().1.is_multiple_of(4)
         && x_res.binding().1.is_multiple_of(4)
         && norm_w.binding().1.is_multiple_of(4)
-        && out_norm.binding().1.is_multiple_of(4)
-    {
-        "dflash2_conv_add_rmsnorm_vec4_bf16"
-    } else {
-        "dflash2_conv_add_rmsnorm_bf16"
+        && out_norm.binding().1.is_multiple_of(4);
+    let kernel = match (aligned4, h > 4096) {
+        (true, false) => "dflash2_conv_add_rmsnorm_vec4_bf16",
+        (true, true) => "dflash2_conv_add_rmsnorm_vec4_wide_bf16",
+        (false, false) => "dflash2_conv_add_rmsnorm_bf16",
+        (false, true) => "dflash2_conv_add_rmsnorm_wide_bf16",
     };
     let p = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_with(

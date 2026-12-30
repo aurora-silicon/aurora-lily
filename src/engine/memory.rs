@@ -431,7 +431,7 @@ impl super::LoadOptions {
 /// explicit `--cache-bytes` below it refuses to start with bf16.
 pub const BUDGET_FLOOR_BF16_BYTES: usize = 8 << 30;
 /// The same floor with q8 K/V caches: about the context the bf16 floor
-/// holds (q8 takes 18 304 bytes a token against 30 784), in 3 GiB less
+/// holds (q8 takes 14 976 bytes a token against 27 456), in 3 GiB less
 /// memory. `--cache-bytes` overrides it either way.
 pub(crate) const BUDGET_FLOOR_Q8_BYTES: usize = 5 << 30;
 /// The same floor with q4 K/V caches: 1.7x smaller K/V than q8.
@@ -444,7 +444,7 @@ pub fn budget_floor(format: KvFormat) -> usize {
         KvFormat::Bf16 => BUDGET_FLOOR_BF16_BYTES,
         KvFormat::Q8 => BUDGET_FLOOR_Q8_BYTES,
         KvFormat::Q4 => BUDGET_FLOOR_Q4_BYTES,
-        KvFormat::Nvfp4 => BUDGET_FLOOR_NVFP4_BYTES,
+        KvFormat::Nvfp4 | KvFormat::Nvfp4H => BUDGET_FLOOR_NVFP4_BYTES,
     }
 }
 

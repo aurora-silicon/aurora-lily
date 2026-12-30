@@ -2867,6 +2867,10 @@ impl Qwen4ExpGraphExec {
                             kv_dequant_nvfp4(ctx, pass, k_cache, ks, len)?;
                             kv_dequant_nvfp4(ctx, pass, v_cache, vs, len)?;
                         }
+                        KvFormat::Nvfp4H => {
+                            kv_dequant_nvfp4h(ctx, pass, k_cache, ks, len)?;
+                            kv_dequant_nvfp4h(ctx, pass, v_cache, vs, len)?;
+                        }
                         KvFormat::Bf16 => unreachable!("bf16 has no kv_staging"),
                     }
                     pass.level_barrier(&[ks, vs])?;
@@ -3032,6 +3036,21 @@ impl Qwen4ExpGraphExec {
                                 q,
                                 k_cache,
                                 v_cache,
+                                out,
+                                pos,
+                                self.attn_scale,
+                                &ps.attn_rows_split,
+                            )?;
+                            return Ok(true);
+                        }
+                        (KvFormat::Nvfp4H, g) => {
+                            crate::kernels::attention::sdpa_rows_split_nvfp4h(
+                                ctx,
+                                pass,
+                                q,
+                                k_cache,
+                                v_cache,
+                                g,
                                 out,
                                 pos,
                                 self.attn_scale,
@@ -3231,7 +3250,7 @@ impl Qwen4ExpGraphExec {
                         )?,
                         None if matches!(
                             k_cache.kv().format()?,
-                            KvFormat::Nvfp4 | KvFormat::Q4
+                            KvFormat::Nvfp4 | KvFormat::Nvfp4H | KvFormat::Q4
                         ) || (!ctx.matrix_units()
                             && k_cache.scales.is_some()
                             && !ctx.shader_int8()) =>

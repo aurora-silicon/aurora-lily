@@ -406,6 +406,7 @@ fn rng_counter_is_monotonic_across_calls() {
         head_dim: 128,
         ring_slots: 4096,
         window: 2048,
+        identity: [0; 32],
         rng_counter: std::cell::Cell::new(0),
     };
     let a = state.next_rng_step(3);
@@ -707,6 +708,7 @@ fn full_attention_capacity_tracks_restore_and_regrowth() -> Result<()> {
         head_dim: 128,
         ring_slots: 8,
         window: 4,
+        identity: [0; 32],
         rng_counter: std::cell::Cell::new(0),
     };
     for (i, t) in s.k_rings.iter().chain(&s.v_rings).enumerate() {
@@ -878,6 +880,7 @@ fn materialize_runs_chunked_matches_unchunked_across_boundaries() -> Result<()> 
         output_multiplier: 1.0,
         final_logit_softcapping: 0.0,
         softcap_mode: SoftcapMode::BeforeCorrection,
+        identity: [0; 32],
     };
 
     let rng = std::cell::Cell::new(0x9e37_79b9_7f4a_7c15u64);
@@ -984,83 +987,225 @@ fn materialize_runs_chunked_matches_unchunked_across_boundaries() -> Result<()> 
     Ok(())
 }
 
+impl DFlash2Config {
+    /// A small drafter with a sliding layer of window 8 and a full one.
+    pub(crate) fn disk_test() -> Self {
+        let window = 8;
+        Self {
+            hidden_size: 32,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 2,
+            head_dim: 16,
+            intermediate_size: 32,
+            vocab_size: 256,
+            valid_vocab_size: 256,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10_000.0,
+            sliding_window: window,
+            ring_slots: ring_slots_for_window(window).expect("small window"),
+            is_causal: false,
+            layer_is_causal: vec![false, false],
+            layer_sliding_window: vec![Some(window), None],
+            is_v2: false,
+            block_size: 8,
+            target_layer_ids: vec![0],
+            mask_token_id: 1,
+            conv_kernel_size: 0,
+            conv_group_size: 0,
+            selector_rank: 0,
+            selector_top_k: 16,
+            output_multiplier: 1.0,
+            final_logit_softcapping: 0.0,
+            softcap_mode: SoftcapMode::BeforeCorrection,
+            identity: [7; 32],
+        }
+    }
+}
+
+impl DFlash2State {
+    /// Rings of 256 full slots in which every row differs.
+    pub(crate) fn disk_test(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Self> {
+        let state = Self::new_with_full_slots(ctx, cfg, 256)?;
+        for (t, ring) in state.k_rings.iter().chain(&state.v_rings).enumerate() {
+            let stride = ring.byte_len() / ring.shape()[0];
+            let rows: Vec<u8> = (0..ring.byte_len())
+                .map(|i| (i / stride * 31 + i * 7 + t) as u8)
+                .collect();
+            ring.write_bytes(&rows)?;
+        }
+        Ok(state)
+    }
+
+    /// The rows a session at `pos` drafts from, by position: rings of another
+    /// size keep the same row elsewhere.
+    pub(crate) fn context_rows(&self, pos: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for (l, ring) in self.rings().into_iter().enumerate() {
+            for t in [&self.k_rings[l], &self.v_rings[l]] {
+                let stride = t.byte_len() / ring.slots;
+                out.extend((pos - pos.min(ring.window)..pos).map(|at| {
+                    t.raw_bytes()[at % ring.slots * stride..][..stride].to_vec()
+                }));
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn layout_bytes(layout: &[Segment]) -> Vec<u8> {
+    let mut out = Vec::new();
+    // SAFETY: the tests keep the rings alive and idle over the call.
+    unsafe { crate::engine::write_layout(layout, &mut out, None) }.expect("a Vec");
+    out
+}
+
 /// A session read back from disk has to draft from the same context rows as
 /// the one that was written, before and after the ring wraps.
-#[cfg(target_os = "linux")]
 #[test]
 fn dflash2_context_rows_survive_the_disk() -> Result<()> {
     let ctx = MetalContext::new()?;
-    let window = 8;
-    let cfg = DFlash2Config {
-        hidden_size: 32,
-        num_hidden_layers: 2,
-        num_attention_heads: 2,
-        num_key_value_heads: 2,
-        head_dim: 16,
-        intermediate_size: 32,
-        vocab_size: 256,
-        valid_vocab_size: 256,
-        rms_norm_eps: 1e-6,
-        rope_theta: 10_000.0,
-        sliding_window: window,
-        ring_slots: ring_slots_for_window(window)?,
-        is_causal: false,
-        layer_is_causal: vec![false, false],
-        layer_sliding_window: vec![Some(window), None],
-        is_v2: false,
-        block_size: 8,
-        target_layer_ids: vec![0],
-        mask_token_id: 1,
-        conv_kernel_size: 0,
-        conv_group_size: 0,
-        selector_rank: 0,
-        selector_top_k: 16,
-        output_multiplier: 1.0,
-        final_logit_softcapping: 0.0,
-        softcap_mode: SoftcapMode::BeforeCorrection,
-    };
-    let bytes_of = |layout: &[Segment]| -> Result<Vec<u8>> {
-        let mut out = Vec::new();
-        // SAFETY: the rings outlive the call and the GPU is idle on them.
-        unsafe { crate::engine::write_layout(layout, &mut out, None) }?;
-        Ok(out)
-    };
-    for pos in [3, cfg.ring_slots - 1, cfg.ring_slots + 5] {
-        let new_state = || DFlash2State::new_with_full_slots(&ctx, &cfg, 256);
-        let saved = new_state()?;
-        for (t, ring) in saved.k_rings.iter().chain(&saved.v_rings).enumerate() {
-            let rows: Vec<u8> =
-                (0..ring.byte_len()).map(|i| (i * 7 + t) as u8).collect();
-            ring.write_bytes(&rows)?;
-        }
-        let written = bytes_of(&saved.layout(pos))?;
-        assert_eq!(written, bytes_of(&saved.snapshot(&ctx)?.layout(pos))?);
+    let cfg = DFlash2Config::disk_test();
+    let slots = cfg.ring_slots;
+    for pos in [3, slots - 1, slots + 5] {
+        let saved = DFlash2State::disk_test(&ctx, &cfg)?;
+        let written = layout_bytes(&saved.layout(pos));
+        assert_eq!(written, layout_bytes(&saved.snapshot(&ctx)?.layout(pos)));
 
         let mut file = &written[..];
-        let snapshot = DFlash2Snapshot::read(&ctx, &cfg, pos, &mut file)?;
+        let snapshot = DFlash2Snapshot::read(&ctx, &cfg, slots, pos, &mut file)?;
         assert!(file.is_empty(), "{} bytes left at {pos}", file.len());
         // A file cut short, in the last ring or before the first.
         for len in [written.len() - 1, 0] {
-            let cut = DFlash2Snapshot::read(&ctx, &cfg, pos, &mut &written[..len]);
+            let mut cut = &written[..len];
+            let cut = DFlash2Snapshot::read(&ctx, &cfg, slots, pos, &mut cut);
             assert!(cut.is_err(), "{len} of {} bytes read at {pos}", written.len());
         }
-        let mut resumed = new_state()?;
+        let mut resumed = DFlash2State::new_with_full_slots(&ctx, &cfg, 256)?;
         resumed.restore(&ctx, &snapshot)?;
-        for (l, live) in [pos.min(window), pos].into_iter().enumerate() {
-            for (a, b) in [
-                (&saved.k_rings[l], &resumed.k_rings[l]),
-                (&saved.v_rings[l], &resumed.v_rings[l]),
-            ] {
-                let row = |t: &Tensor, at: usize| {
-                    let slots = t.shape()[0];
-                    let stride = t.byte_len() / slots;
-                    t.raw_bytes()[at % slots * stride..][..stride].to_vec()
-                };
-                for at in pos - live..pos {
-                    assert_eq!(row(a, at), row(b, at), "layer {l}, row {at} of {pos}");
-                }
-            }
+        assert_eq!(saved.context_rows(pos), resumed.context_rows(pos), "at {pos}");
+    }
+    Ok(())
+}
+
+/// Glimmer and Qwen4 give the drafter more slots than its config asks for, so
+/// that a prefill chunk fits past the window. A session from disk keeps them,
+/// also when a load with other slots wrote it.
+#[test]
+fn dflash2_section_restores_rows_into_rings_of_any_size() -> Result<()> {
+    let ctx = MetalContext::new()?;
+    let cfg = DFlash2Config::disk_test();
+    let wide = cfg.ring_slots + 24;
+    for pos in [0, 3, cfg.ring_slots - 1, cfg.ring_slots + 5] {
+        for flag in [false, true] {
+            let saved = DFlash2State::disk_test(&ctx, &cfg)?;
+            let written = layout_bytes(&saved.section(pos, flag));
+            let snapshot = saved.snapshot(&ctx)?;
+            assert_eq!(written, layout_bytes(&snapshot.section(pos, flag)));
+
+            let mut file = &written[..];
+            let (snapshot, read_flag) =
+                DFlash2Snapshot::read_section(&ctx, &cfg, wide, pos, &mut file)?
+                    .expect("a good section");
+            assert!(file.is_empty());
+            assert_eq!(read_flag, flag);
+            let mut resumed = DFlash2State::new_with_slots(&ctx, &cfg, wide, 256)?;
+            resumed.restore(&ctx, &snapshot)?;
+            assert_eq!(resumed.layer_ring_slots[0], wide);
+            assert_eq!(saved.context_rows(pos), resumed.context_rows(pos), "at {pos}");
+            // The same rows written from rings that wrap elsewhere.
+            assert_eq!(written, layout_bytes(&resumed.section(pos, flag)));
         }
+    }
+    Ok(())
+}
+
+/// A drafter section at `pos` with every row different, made without a GPU.
+fn section_of(cfg: &DFlash2Config, pos: usize, flag: bool) -> Vec<u8> {
+    let rings = DFlash2Snapshot::rings_at(cfg, cfg.ring_slots, pos).expect("rings");
+    let shape = [cfg.num_key_value_heads, cfg.head_dim];
+    let stride = shape[0] * shape[1] * 2;
+    let rows: usize = rings.iter().map(|ring| 2 * pos.min(ring.window)).sum();
+    let rows: Vec<u8> =
+        (0..rows * stride).map(|i| (i / stride * 31 + i * 7) as u8).collect();
+    let header = section_header(&cfg.identity, shape, &rings, pos, flag);
+    let mut out = section_head(header, rows.chunks_exact(stride));
+    out.extend(rows);
+    out
+}
+
+fn read_rows(
+    cfg: &DFlash2Config,
+    pos: usize,
+    mut section: &[u8],
+) -> Result<(Vec<u8>, bool)> {
+    DFlash2Snapshot::section_rows(cfg, cfg.ring_slots, pos, &mut section)
+}
+
+#[test]
+fn a_damaged_dflash2_section_is_refused() -> Result<()> {
+    let cfg = DFlash2Config::disk_test();
+    let pos = cfg.ring_slots + 5;
+    let good = section_of(&cfg, pos, true);
+    let (rows, flag) = read_rows(&cfg, pos, &good)?;
+    assert!(flag && good.ends_with(&rows));
+    // 8 rows of the sliding layer and all of the full one, keys and values.
+    assert_eq!(rows.len(), 2 * (8 + pos) * 64);
+
+    // None at all, cut in the magic, the header, the rows, before the last byte.
+    for len in [0, 5, 60, good.len() / 2, good.len() - 1] {
+        assert!(read_rows(&cfg, pos, &good[..len]).is_err(), "{len} bytes");
+    }
+    let mut long = good.clone();
+    long.push(0);
+    assert!(read_rows(&cfg, pos, &long).is_err(), "bytes past the end");
+    for at in 0..good.len() {
+        let mut bad = good.clone();
+        bad[at] ^= 1;
+        assert!(read_rows(&cfg, pos, &bad).is_err(), "a flipped bit in byte {at}");
+    }
+    let mut swapped = good.clone();
+    let (head, last) = swapped.split_at_mut(good.len() - 64);
+    let before = head.len() - 64;
+    head[before..].swap_with_slice(last);
+    assert_ne!(swapped, good);
+    assert!(read_rows(&cfg, pos, &swapped).is_err(), "rows out of order");
+    Ok(())
+}
+
+#[test]
+fn a_dflash2_section_of_another_drafter_is_refused() {
+    let cfg = DFlash2Config::disk_test();
+    let pos = 20;
+    let section = section_of(&cfg, pos, false);
+    assert!(read_rows(&cfg, pos, &section).is_ok());
+    let other = |change: &dyn Fn(&mut DFlash2Config)| {
+        let mut cfg = cfg.clone();
+        change(&mut cfg);
+        cfg
+    };
+    for (what, cfg) in [
+        ("weights", other(&|c| c.identity = [8; 32])),
+        // As many bytes a row, and in all.
+        ("heads", other(&|c| (c.num_key_value_heads, c.head_dim) = (4, 8))),
+        ("head size", other(&|c| c.head_dim = 32)),
+        ("window", other(&|c| c.sliding_window = 7)),
+        ("layers", other(&|c| c.layer_sliding_window = vec![Some(8); 3])),
+    ] {
+        assert!(read_rows(&cfg, pos, &section).is_err(), "took other {what}");
+    }
+    assert!(read_rows(&cfg, pos + 1, &section).is_err(), "took another position");
+}
+
+/// A load without a drafter resumes a session that one with a drafter wrote,
+/// but still notices a file that is not what it seems.
+#[test]
+fn a_load_without_a_drafter_passes_over_its_section() -> Result<()> {
+    let section = section_of(&DFlash2Config::disk_test(), 3, true);
+    skip_section(&mut &section[..], "test")?;
+    skip_section(&mut &[][..], "test")?;
+    for bytes in [&section[1..], &section[..4], &[0][..]] {
+        assert!(skip_section(&mut &bytes[..], "test").is_err());
     }
     Ok(())
 }

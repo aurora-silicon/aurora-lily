@@ -33,6 +33,7 @@ use super::data_uri::{
     parse_image_data_uri, parse_video_data_uri,
 };
 use super::timings::Speculation;
+use super::tool_loop::ToolLoopGuard;
 use super::tools::{ToolSchema, template_tool_calls};
 use lily::embeddinggemma2::media::{
     DEFAULT_IMAGE_MAX_SOFT_TOKENS, MAX_SOFT_TOKENS, MAX_VIDEO_FPS, MAX_VIDEO_FRAMES,
@@ -1127,6 +1128,8 @@ pub struct Defaults {
     /// Template `reasoning_effort` (`low`, `medium`, `xhigh`) when thinking is on.
     pub reasoning_effort: Option<String>,
     pub thinking_controls: ThinkingDefaults,
+    /// Identical tool calls in a row that end a chat turn (0: off).
+    pub tool_loop_max_repeats: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1155,6 +1158,9 @@ pub struct Prepared {
     /// Tools the model may call (`None` when none were offered or
     /// `tool_choice` is `none`).
     pub tools: Option<Vec<ToolSchema>>,
+    /// Counts repeated tool calls, those of the history included; `None`
+    /// when the server has the guard off.
+    pub tool_loop: Option<ToolLoopGuard>,
     pub cache_key: Option<String>,
     /// The `max_tokens` the request asked for when it had to be clamped to
     /// the room the prompt leaves in the context (for the log).
@@ -1667,6 +1673,7 @@ pub fn prepare_chat(
         thinking_open: enable_thinking || nano,
         thinking,
         tools,
+        tool_loop: ToolLoopGuard::new(defaults.tool_loop_max_repeats, &messages),
         cache_key: request.prompt_cache_key,
         clamped_from: budget.clamped_from,
         images: prepared_images,
@@ -1732,6 +1739,7 @@ pub fn prepare_completion(
         thinking_open: false,
         thinking,
         tools: None,
+        tool_loop: None,
         cache_key: request.prompt_cache_key,
         clamped_from: budget.clamped_from,
         images: Vec::new(),

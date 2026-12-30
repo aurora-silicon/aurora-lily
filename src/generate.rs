@@ -29,7 +29,7 @@ use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
 use crate::kernels::sample::{SamplingParams, samples};
 use crate::spec::control::{
     DraftPolicy, MAX_COPY, NARROW_COPY, PlannedProposals, ProposalSource,
-    SpecController, VerifiedPrefix, adaptive_depth_env, context_copy_env,
+    SpecController, TextCodec, VerifiedPrefix, adaptive_depth_env, context_copy_env,
     trace_spec_env, verified_prefix,
 };
 
@@ -284,8 +284,8 @@ pub fn speculate<M: LanguageModel>(
 ) -> Result<Speculated> {
     model.reset_draft_rng(state);
     speculate_checkpointed(
-        ctx, model, state, scratch, params, drafts, max_tokens, tokens, None, is_stop,
-        None, None, None, on_token,
+        ctx, model, state, scratch, params, drafts, max_tokens, tokens, None, None,
+        is_stop, None, None, None, on_token,
     )
 }
 
@@ -316,6 +316,7 @@ pub fn speculate_with_prompt<M: LanguageModel>(
         max_tokens,
         tokens,
         Some(prompt_tokens),
+        None,
         is_stop,
         None,
         None,
@@ -454,6 +455,7 @@ fn speculate_checkpointed<M: LanguageModel>(
     max_tokens: usize,
     tokens: &mut Vec<u32>,
     prompt_tokens: Option<&[u32]>,
+    codec: Option<&dyn TextCodec>,
     is_stop: &dyn Fn(u32) -> bool,
     mut checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
     thinking: Option<&ThinkingHook<'_>>,
@@ -716,6 +718,9 @@ fn speculate_checkpointed<M: LanguageModel>(
             None => {
                 let rest = base + tokens.len() - 1;
                 controller.ingest(&sampled[..=kept]);
+                if let Some(codec) = codec {
+                    controller.index_tool_text(codec);
+                }
                 let clamped = used_copy && verified < proposals.len();
                 let checkpoint = checkpoints.as_mut().is_some_and(|c| c.due(rest));
                 // With only the final pending input left, finish rollback
@@ -1115,6 +1120,7 @@ impl Generator {
                 options.max_tokens,
                 tokens,
                 prompt_tokens,
+                Some(&self.tokenizer),
                 &is_stop,
                 checkpoints,
                 hook.as_ref(),

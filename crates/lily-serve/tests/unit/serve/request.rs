@@ -682,7 +682,7 @@ fn the_store_summary_names_the_disk_tier_only_when_there_is_one() {
 }
 
 fn sink() -> (Sink, std::sync::mpsc::Receiver<crate::Out>) {
-    let (tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::sync_channel(64);
     let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     (Sink { tx, cancelled, started: false, lineage: None }, rx)
 }
@@ -894,4 +894,14 @@ fn answer_line_logs_canonical_retok_and_tool_call_drift_only_when_classified() {
         "",
     );
     assert!(tool.contains(", tool-call reformat)"));
+}
+
+#[test]
+fn a_tool_loop_finishes_with_stop_even_after_other_calls() {
+    let reason = super::finish_reason;
+    assert_eq!(reason(FinishReason::Callback, 1, true), "stop");
+    assert_eq!(reason(FinishReason::Length, 0, true), "stop");
+    assert_eq!(reason(FinishReason::StopToken, 1, false), "tool_calls");
+    assert_eq!(reason(FinishReason::Length, 1, false), "length");
+    assert_eq!(reason(FinishReason::StopToken, 0, false), "stop");
 }

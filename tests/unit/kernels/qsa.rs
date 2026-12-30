@@ -351,6 +351,93 @@ fn prep_q_and_block_keys_match_cpu() {
     assert!(got_blocks[complete * d..].iter().all(|&v| v == 0.0));
 }
 
+#[test]
+fn raw_key_ring_holds_two_chunks_in_a_power_of_two() {
+    let rows = [1usize, 256, 512, 1024, 4096, 8192].map(raw_key_ring_rows);
+    assert_eq!(rows, [1024, 1024, 1024, 2048, 8192, 16384]);
+}
+
+#[test]
+fn raw_key_spans_split_where_the_ring_ends() {
+    let spans = |first, n| raw_key_spans(first, n, 1024).collect::<Vec<_>>();
+    assert_eq!(spans(5, 0), []);
+    assert_eq!(spans(5, 7), [(5, 0, 7)]);
+    assert_eq!(spans(1020, 4), [(1020, 0, 4)]);
+    assert_eq!(spans(2046, 5), [(1022, 0, 2), (0, 2, 3)]);
+    assert_eq!(spans(4096, 1024), [(0, 0, 1024)]);
+}
+
+/// Chunks that wrap a 32-row ring several times give the block keys of a store
+/// that keeps all rows, byte for byte, with scalar and with 3-axis positions.
+#[test]
+fn ring_block_keys_match_a_full_store_byte_for_byte() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(53);
+    let (nh, d, rot, ratio, tokens) = (4usize, INDEXER_D, 64usize, 4usize, 256usize);
+    let (theta, eps) = (1.0e7f32, 1e-6f32);
+    let wk = random(&mut rng, d, -0.5, 0.5);
+    let t_wk = Tensor::from_f32_as_bf16(&ctx, &wk, &[d]).expect("wk");
+    let rows: Vec<[u32; 3]> =
+        (0..tokens).map(|_| [0; 3].map(|_: u32| rng.gen_range(0..300))).collect();
+    let positions = position_rows(&ctx, &rows);
+    for mrope in [false, true] {
+        let rope = || match mrope {
+            false => Rope::Delta(-3),
+            true => Rope::Rows { positions: &positions, base: 0 },
+        };
+        let stores = [32usize, tokens].map(|rows| {
+            let keys = Tensor::zeros(&ctx, &[rows, d], DType::BF16).expect("keys");
+            let blocks = Tensor::zeros(&ctx, &[tokens / ratio, d], DType::BF16);
+            (keys, blocks.expect("blocks"))
+        });
+        let mut pos = 4usize;
+        for m in [1usize, 16, 15, 2, 16, 7, 16, 16, 1, 1, 1, 13, 16, 16, 16, 16] {
+            let qk = random(&mut rng, m * (nh + 1) * d, -2.0, 2.0);
+            let t_qk = Tensor::from_f32_as_bf16(&ctx, &qk, &[m, (nh + 1) * d]);
+            let t_qk = t_qk.expect("qk");
+            let (first, end) = (pos / ratio, (pos + m) / ratio);
+            let pass = ctx.begin().expect("pass");
+            for (keys, _) in &stores {
+                qsa_scatter_keys(&ctx, &pass, &t_qk, keys, nh, pos).expect("scatter");
+            }
+            pass.level_barrier(&[]).expect("barrier");
+            for (keys, blocks) in &stores {
+                qsa_block_keys(
+                    &ctx,
+                    &pass,
+                    keys,
+                    &t_wk,
+                    blocks,
+                    ratio,
+                    first,
+                    end - first,
+                    rot,
+                    theta,
+                    eps,
+                    rope(),
+                )
+                .expect("blocks");
+            }
+            pass.commit_wait().expect("commit");
+            pos += m;
+        }
+        assert!(pos > 5 * 32, "the ring wraps");
+        let [ring, full] = stores.map(|(_, blocks)| blocks.raw_bytes().to_vec());
+        assert!(ring.iter().any(|&b| b != 0));
+        assert!(ring == full, "mrope {mrope}");
+    }
+}
+
+/// A pass that could overwrite the open block it completes is refused.
+#[test]
+fn raw_key_ring_refuses_a_chunk_past_half_its_rows() {
+    let ctx = MetalContext::new().expect("metal context");
+    let keys = |rows| Tensor::zeros(&ctx, &[rows, INDEXER_D], DType::BF16).unwrap();
+    assert_eq!(raw_key_mask(&keys(32), 16).unwrap(), 31);
+    assert!(raw_key_mask(&keys(32), 17).is_err());
+    assert!(raw_key_mask(&keys(48), 4).is_err());
+}
+
 fn cpu_scores(q: &[f32], blocks: &[f32], nh: usize, d: usize, nb: usize) -> Vec<f32> {
     (0..nb)
         .map(|b| {
@@ -2634,10 +2721,18 @@ fn qsa_stage_bf16_policy_gates_m5u_q8_and_preserves_q4_nvfp4() {
     assert!(qsa_stage_bf16_for(false, KvFormat::Q4, None));
     assert!(qsa_stage_bf16_for(true, KvFormat::Nvfp4, None));
     assert!(qsa_stage_bf16_for(false, KvFormat::Nvfp4, None));
+    assert!(qsa_stage_bf16_for(true, KvFormat::Nvfp4H, None));
+    assert!(qsa_stage_bf16_for(false, KvFormat::Nvfp4H, None));
 
     // Explicit `LILY_QSA_STAGE_BF16=1` and `=0` override every format/GPU.
     for is_m5u in [false, true] {
-        for fmt in [KvFormat::Bf16, KvFormat::Q8, KvFormat::Q4, KvFormat::Nvfp4] {
+        for fmt in [
+            KvFormat::Bf16,
+            KvFormat::Q8,
+            KvFormat::Q4,
+            KvFormat::Nvfp4,
+            KvFormat::Nvfp4H,
+        ] {
             assert!(qsa_stage_bf16_for(is_m5u, fmt, Some(true)));
             assert!(!qsa_stage_bf16_for(is_m5u, fmt, Some(false)));
         }

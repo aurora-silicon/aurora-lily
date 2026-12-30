@@ -142,6 +142,7 @@ fn requests_match_the_servers_prompts() {
         thinking: true,
         reasoning_effort: None,
         thinking_controls: Default::default(),
+        tool_loop_max_repeats: 0,
     };
     let messages = value["messages"].as_array().unwrap();
     let assistant_at: Vec<usize> = messages
