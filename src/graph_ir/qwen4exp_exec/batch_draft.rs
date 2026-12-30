@@ -92,10 +92,15 @@ impl Qwen4BatchDraftScratch {
         let narrow = (df.config.vocab_size == QWEN38_VOCAB)
             .then_some((DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM));
         let use_strided_narrow = exec.lm_head.gguf().is_some();
-        let df_batch = DFlash2BatchScratch::new(
+        let df_batch = DFlash2BatchScratch::new_with_max_pred(
             ctx,
             &df.config,
             max_batch,
+            max_batch_pred_rows(
+                exec.single_pass_batch_draft(),
+                max_batch,
+                exec.max_drafts().min(df.config.max_drafts()),
+            ),
             narrow,
             use_strided_narrow,
         )?;
@@ -217,6 +222,24 @@ pub(crate) fn gguf_batch_draft_plan(
     }
     let per_req_cap = effective_spare.div_ceil(active_count);
     (effective_spare, per_req_cap)
+}
+
+/// The most `lm_head` rows one [`Qwen4ExpGraphExec::draft_initial_batch`] pass
+/// asks for. Under [`gguf_batch_draft_plan`] (`single_pass`), `a` active
+/// requests share at most `16 - a` spare rows and rounding the share up adds
+/// at most `a - 1`, so the pass stays below `GEMV_MAX_ROWS_CMAT`. Otherwise
+/// every request may draft `max_drafts`.
+pub(crate) fn max_batch_pred_rows(
+    single_pass: bool,
+    max_batch: usize,
+    max_drafts: usize,
+) -> usize {
+    let all = max_batch.saturating_mul(max_drafts).max(1);
+    if single_pass {
+        all.min(crate::kernels::qwen_gguf::GEMV_MAX_ROWS_CMAT)
+    } else {
+        all
+    }
 }
 
 #[inline]
@@ -465,6 +488,11 @@ impl Qwen4ExpGraphExec {
         }
     }
 
+    /// Whether batched drafting is bounded by [`gguf_batch_draft_plan`].
+    fn single_pass_batch_draft(&self) -> bool {
+        self.cfg.gguf_down_cols.is_some() && self.wide_verify
+    }
+
     fn has_gdn_layers(&self) -> bool {
         self.layers.iter().any(|l| matches!(l.mixer, MixerW::Gdn(_)))
     }
@@ -535,7 +563,7 @@ impl Qwen4ExpGraphExec {
         };
         let base = if self.cfg.num_experts >= 512 {
             VerifyCost::LARGE_MOE
-        } else if self.cfg.gguf_down_cols.is_some() && self.wide_verify {
+        } else if self.single_pass_batch_draft() {
             GGUF_BATCH_VERIFY_COST
         } else {
             VerifyCost::DEFAULT
@@ -613,7 +641,7 @@ impl Qwen4ExpGraphExec {
             }
             None => (total_rows.saturating_sub(requests.len()), requests.len()),
         };
-        let total_spare = if self.cfg.gguf_down_cols.is_some() && self.wide_verify {
+        let total_spare = if self.single_pass_batch_draft() {
             if raw_spare == 0 {
                 return Ok(None);
             }
@@ -871,7 +899,8 @@ impl Qwen4ExpGraphExec {
             );
         }
         let m = total_len;
-        ensure!(m > 0 && m <= bs.prefill.m, "invalid DFlash2 batch rows {m}");
+        let prefill = bs.batch_prefill()?;
+        ensure!(m > 0 && m <= prefill.m, "invalid DFlash2 batch rows {m}");
         ensure!(
             m <= dsc.aux_verify.shape()[0] && m <= dsc.mat_cap,
             "DFlash2 batch rows {m} exceed aux_verify/mat_cap"
@@ -914,7 +943,7 @@ impl Qwen4ExpGraphExec {
             }
         }
 
-        let ps = bs.prefill.rows(m)?;
+        let ps = prefill.rows(m)?;
         let cfg = &self.cfg;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let k_taps = df.config.target_layer_ids.len();

@@ -42,8 +42,6 @@ const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct Request {
     pub method: String,
-    /// Whether the request line said HTTP/1.1 (rather than 1.0).
-    pub http11: bool,
     pub path: String,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
@@ -250,7 +248,6 @@ pub fn read_head_within(
     let target = parts.next().context("missing request target")?.to_string();
     let version = parts.next().context("missing HTTP version")?;
     ensure!(version.starts_with("HTTP/1."), "unsupported protocol {version}");
-    let http11 = version != "HTTP/1.0";
     let mut headers = Vec::new();
     loop {
         read_line(&mut line, "reading headers")?;
@@ -261,7 +258,7 @@ pub fn read_head_within(
         let (name, value) = trimmed.split_once(':').context("malformed header line")?;
         headers.push((name.trim().to_string(), value.trim().to_string()));
     }
-    let request = Request { method, http11, path: target, headers, body: Vec::new() };
+    let request = Request { method, path: target, headers, body: Vec::new() };
     if request
         .header("Transfer-Encoding")
         .is_some_and(|v| !v.eq_ignore_ascii_case("identity"))
@@ -308,9 +305,13 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
+/// How every response begins, whatever its status: what a probe can write
+/// before the status is known ([`Conn::departed`]).
+const STATUS_LINE_START: &str = "HTTP/1.1 ";
+
 fn head(status: u16, content_type: &str, extra: &[(&str, &str)]) -> String {
     let mut head = format!(
-        "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n",
+        "{STATUS_LINE_START}{status} {}\r\nContent-Type: {content_type}\r\nConnection: close\r\n",
         reason(status)
     );
     for (k, v) in extra {
@@ -459,6 +460,8 @@ const PROBE_STEP: Duration = Duration::from_millis(5);
 enum Phase {
     /// Nothing yet: the request is queued or the engine is working on it.
     Waiting,
+    /// A probe's [`STATUS_LINE_START`]: the head goes on from there.
+    Probed,
     /// The head of an event stream: further writes are chunks of events.
     Events,
     /// The head of any other chunked body, whose bytes follow at once.
@@ -473,8 +476,6 @@ struct Conn {
     /// line or a chunk.
     phase: Mutex<Phase>,
     cancelled: Arc<AtomicBool>,
-    /// Whether an interim `1xx` response may be sent (HTTP/1.1 only).
-    interim: bool,
 }
 
 impl Conn {
@@ -484,23 +485,27 @@ impl Conn {
 
     /// The peer's read side reached EOF: either it closed the connection, or
     /// it only shut down its sending side and still waits for the response
-    /// (an HTTP/1.1 client may half-close after its request). Only a write
-    /// tells the two apart: a closed peer answers it with a reset. The probe
-    /// is something the client must accept anyway: an interim `102
-    /// Processing` before the head (RFC 9110 §15.2: a client parses 1xx
-    /// responses it did not expect), an SSE comment chunk in an event
-    /// stream. Inside any other body nothing can be written, and the
-    /// response's own writes decide.
+    /// (a client may half-close after its request). Only a write tells the
+    /// two apart: a closed peer answers it with a reset. The probe is part
+    /// of the response the client waits for: the first bytes of its status
+    /// line before the head, an SSE comment chunk in an event stream. An
+    /// interim `1xx` response would be allowed before the head too, but
+    /// clients do not all skip one: Python's `http.client` skips only `100`
+    /// and returns a `102` as the answer. Inside any other body nothing can
+    /// be written, and the response's own writes decide.
     fn departed(&self) -> bool {
         {
-            let phase = self.phase();
+            let mut phase = self.phase();
             let probe: &[u8] = match *phase {
-                Phase::Waiting if self.interim => b"HTTP/1.1 102 Processing\r\n\r\n",
+                Phase::Waiting => STATUS_LINE_START.as_bytes(),
                 Phase::Events => b"3\r\n:\n\n\r\n",
-                Phase::Waiting | Phase::Body | Phase::Done => return false,
+                Phase::Probed | Phase::Body | Phase::Done => return false,
             };
             if (&self.stream).write_all(probe).is_err() {
                 return true;
+            }
+            if *phase == Phase::Waiting {
+                *phase = Phase::Probed;
             }
         }
         let deadline = Instant::now() + PROBE_WINDOW;
@@ -529,6 +534,13 @@ impl Conn {
         result
     }
 
+    /// [`Self::write`] for the response's head, without what a probe wrote
+    /// of it already.
+    fn write_head(&self, phase: &mut Phase, head: &str) -> std::io::Result<()> {
+        let sent = if *phase == Phase::Probed { STATUS_LINE_START.len() } else { 0 };
+        self.write(phase, &head.as_bytes()[sent..])
+    }
+
     fn close(&self, phase: &mut Phase) {
         *phase = Phase::Done;
         (&self.stream).flush().ok();
@@ -551,29 +563,23 @@ pub struct Watched {
 }
 
 impl Watched {
-    /// Starts watching `stream`. `http11` says whether the request was
-    /// HTTP/1.1, which allows the interim probe. A write of the response
-    /// that the client does not take within [`WRITE_STALL_TIMEOUT`] fails,
-    /// which flags the client as gone like any failed write.
-    pub fn new(stream: TcpStream, http11: bool, cancelled: Arc<AtomicBool>) -> Self {
-        Self::with_stall(stream, http11, cancelled, WRITE_STALL_TIMEOUT)
+    /// Starts watching `stream`. A write of the response that the client
+    /// does not take within [`WRITE_STALL_TIMEOUT`] fails, which flags the
+    /// client as gone like any failed write.
+    pub fn new(stream: TcpStream, cancelled: Arc<AtomicBool>) -> Self {
+        Self::with_stall(stream, cancelled, WRITE_STALL_TIMEOUT)
     }
 
     /// [`Self::new`] with `stall` as its [`WRITE_STALL_TIMEOUT`].
     fn with_stall(
         stream: TcpStream,
-        http11: bool,
         cancelled: Arc<AtomicBool>,
         stall: Duration,
     ) -> Self {
         stream.set_write_timeout(Some(stall)).ok();
         let reader = stream.try_clone();
-        let conn = Arc::new(Conn {
-            stream,
-            phase: Mutex::new(Phase::Waiting),
-            cancelled,
-            interim: http11,
-        });
+        let conn =
+            Arc::new(Conn { stream, phase: Mutex::new(Phase::Waiting), cancelled });
         if let Ok(mut reader) = reader {
             let conn = conn.clone();
             std::thread::Builder::new()
@@ -610,7 +616,7 @@ impl Watched {
         let head = head(status, content_type, &[("Content-Length", &length)]);
         let result = self
             .conn
-            .write(&mut phase, head.as_bytes())
+            .write_head(&mut phase, &head)
             .and_then(|_| self.conn.write(&mut phase, body))
             .context("writing response");
         self.conn.close(&mut phase);
@@ -652,7 +658,7 @@ impl ChunkedResponse {
         };
         {
             let mut phase = conn.phase();
-            conn.write(&mut phase, head(status, content_type, extra).as_bytes())
+            conn.write_head(&mut phase, &head(status, content_type, extra))
                 .context("writing response head")?;
             *phase = if events { Phase::Events } else { Phase::Body };
         }

@@ -1649,4 +1649,91 @@ mod gpu_tests {
         }
         Ok(())
     }
+
+    /// A scratch capped at the rows its caller asks for drafts the same tokens,
+    /// refuses more rows before it touches the GPU, and is smaller by exactly
+    /// the rows left out.
+    #[test]
+    fn capped_batch_scratch_drafts_the_same_and_refuses_more_rows() -> Result<()> {
+        let vocab = 4096usize;
+        let narrow = Some((2048usize, 4032usize));
+        let fx =
+            SyntheticFixture::new_configured(true, true, vocab, false, GgmlType::Bf16)?;
+        let sessions = [(7usize, 12u32), (45, 33), (280, 55), (570, 88)];
+        let states: Vec<DFlash2State> = sessions
+            .iter()
+            .map(|&(pos, _)| fx.make_populated_state(pos, 0))
+            .collect::<Result<_>>()?;
+        let dists: Vec<DraftDists> = (0..4)
+            .map(|_| DraftDists::new(&fx.ctx, fx.cfg.max_drafts()))
+            .collect::<Result<_>>()?;
+        let full = DFlash2BatchScratch::new(&fx.ctx, &fx.cfg, 4, narrow, true)?;
+        let capped = DFlash2BatchScratch::new_with_max_pred(
+            &fx.ctx, &fx.cfg, 4, 16, narrow, true,
+        )?;
+        let run = |sc: &DFlash2BatchScratch, drafts: usize, wide_head: bool| {
+            let reqs: Vec<DFlash2BatchRequest<'_>> = states
+                .iter()
+                .zip(&sessions)
+                .zip(&dists)
+                .map(|((state, &(pos, first)), dists)| {
+                    state.reset_rng();
+                    DFlash2BatchRequest {
+                        state,
+                        pos,
+                        rope_delta: 0,
+                        first,
+                        drafts,
+                        params: SamplingParams::greedy(),
+                        wide_head,
+                        dists,
+                    }
+                })
+                .collect();
+            run_dflash2_draft_batch(
+                &fx.weights,
+                &fx.ctx,
+                &fx.lm_head,
+                sc,
+                &sc.dequant,
+                &reqs,
+                |pass, ids, x| embed_rows(&fx.ctx, pass, &fx.embed_tokens, ids, x),
+            )
+        };
+        for wide_head in [false, true] {
+            for drafts in [3, 4] {
+                assert_eq!(
+                    run(&capped, drafts, wide_head)?,
+                    run(&full, drafts, wide_head)?,
+                    "{drafts} drafts each, wide_head={wide_head}"
+                );
+            }
+            assert!(run(&capped, 5, wide_head).is_err(), "20 rows in a scratch of 16");
+        }
+
+        // 28 rows against 16, of 4096 F32 logits, in both buffers.
+        let logits = |sc: &DFlash2BatchScratch| {
+            sc.batch_pred_logits.byte_len()
+                + sc.batch_pred_logits_narrow.as_ref().map_or(0, Tensor::byte_len)
+        };
+        assert_eq!(logits(&full) - logits(&capped), 393_216);
+        Ok(())
+    }
+
+    /// An affine narrow head gathers its two ranges in `inner.pred_logits`, so
+    /// that head, and only that one, must still get the buffer.
+    #[test]
+    fn only_an_affine_narrow_head_gets_compact_logits() -> Result<()> {
+        let fx = SyntheticFixture::new(true, true)?;
+        let numel = |narrow, strided| -> Result<usize> {
+            let sc = DFlash2BatchScratch::new(&fx.ctx, &fx.cfg, 4, narrow, strided)?;
+            assert_eq!(sc.inner.narrow_range, narrow);
+            Ok(sc.inner.pred_logits.numel())
+        };
+        let narrow = Some((128usize, 240usize));
+        assert_eq!(numel(narrow, false)?, 7 * 256);
+        assert_eq!(numel(narrow, true)?, 1);
+        assert_eq!(numel(None, false)?, 1);
+        Ok(())
+    }
 }

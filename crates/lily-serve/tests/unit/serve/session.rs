@@ -1,7 +1,7 @@
 use super::{
     CachedImage, agreement, boundary_position, common_prefix_len,
-    decode_checkpoints_within, images_within, last_user_turn, resume_position,
-    shared_prefix,
+    decode_checkpoints_within, images_within, last_user_turn, next_write,
+    resume_position, shared_prefix,
 };
 
 /// No images: the lineages are text.
@@ -20,6 +20,25 @@ fn image_prompt(before: usize, len: usize, after: &[u32]) -> Vec<u32> {
         .chain(std::iter::repeat_n(99, len))
         .chain(after.iter().copied())
         .collect()
+}
+
+#[test]
+fn a_write_ahead_counts_the_sessions_in_flight_as_taken() {
+    let sessions = [(3, true), (3, true)];
+    // Budget 20, 6 of it resident: room for a new session of 3.
+    assert_eq!(next_write(20, 6, 3, sessions), None);
+    // Running requests hold 12 more: the first eviction would write.
+    assert_eq!(next_write(20, 6 + 12, 3, sessions), Some(0));
+    // Already on disk, its eviction is a drop that makes the room ...
+    assert_eq!(next_write(20, 6 + 12, 3, [(3, false), (3, true)]), None);
+    // ... unless the new session is larger than that.
+    assert_eq!(next_write(20, 6 + 12, 6, [(3, false), (3, true)]), Some(1));
+    // Over budget, as rows grow past their estimate.
+    assert_eq!(next_write(20, 25, 3, sessions), Some(0));
+    // The first drop only pays part of what is over: 22 of 20 are taken.
+    assert_eq!(next_write(20, 25, 3, [(3, false), (3, true)]), Some(1));
+    // A drop that pays it all and makes the room is enough.
+    assert_eq!(next_write(20, 25, 3, [(8, false), (3, true)]), None);
 }
 
 #[test]
@@ -1015,6 +1034,27 @@ mod store {
         serve(&mut h, &prompt(1, 100));
         serve(&mut h, &prompt(2, 100));
         assert_eq!(settle(&mut h), 0);
+    }
+
+    #[test]
+    fn sessions_in_flight_take_from_the_room_of_a_write_ahead() {
+        let mut f = fixture("inflight", 2_000_000, Some(300_000));
+        serve(&mut f, &prompt(1, 300));
+        serve(&mut f, &prompt(2, 300));
+        assert_eq!(settle(&mut f), 0, "1 400 000 free");
+        // Running requests hold all but 200 000 of it: the next new session
+        // evicts A, which is written while they run.
+        f.store.set_in_flight_bytes(1_200_000);
+        assert_eq!(settle(&mut f), 1);
+        assert!(matches!(copy_of(&f, 1), Some(DiskCopy::Written(_))));
+        let acquired = f
+            .store
+            .acquire(&f.ctx, &Model, &prompt(3, 300), &[], None)
+            .expect("acquire");
+        assert_eq!(
+            (acquired.evictions.spilled, acquired.evictions.written_ahead),
+            (0, 1)
+        );
     }
 
     #[test]

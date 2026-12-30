@@ -962,7 +962,6 @@ fn the_settings_views_computed_defaults_never_fail_the_start() {
 fn api_request(method: &str, headers: &[(&str, &str)]) -> http::Request {
     http::Request {
         method: method.to_owned(),
-        http11: true,
         path: "/v1/chat/completions".to_owned(),
         headers: headers
             .iter()

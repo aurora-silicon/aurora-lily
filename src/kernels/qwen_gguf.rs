@@ -4186,6 +4186,47 @@ fn sgemm_name(ty: GgmlType, small: bool) -> Option<&'static str> {
     })
 }
 
+/// Whether the cooperative-matrix GEMMs take their 16x32 tile for every pass of
+/// at most 16 rows (`LILY_QG_SGEMM_SMALL_M16=0` restores the choice by
+/// workgroup count alone, for A/B testing).
+fn sgemm_small_m16_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::kernels::linear::env_flag_default_on("LILY_QG_SGEMM_SMALL_M16")
+    })
+}
+
+/// Whether an `m x n x k` GEMM takes the 16x32 tile instead of the 64x128 one:
+/// when the wide tile would launch fewer than 16 workgroups, or, with `m16`,
+/// when the rows fit one small tile. Up to 16 rows the small tile reads the
+/// weights once, like the wide one.
+fn sgemm_small_tile(m: usize, n: usize, k: usize, m16: bool) -> bool {
+    k >= 256 && ((m16 && m <= 16) || n.div_ceil(128) * m.div_ceil(64) < 16)
+}
+
+/// The [`sgemm_part`] kernel for `ty` and whether it computes the 16x32 tile.
+/// `f16_m8` and `bf16_m8` say which cooperative-matrix kernels the GPU can
+/// take, the first preferred. Only those get `m16`: their wide tile multiplies
+/// all 64 rows however few exist, while the FP16-FMA one skips absent rows.
+fn sgemm_select(
+    ty: GgmlType,
+    m: usize,
+    n: usize,
+    k: usize,
+    f16_m8: bool,
+    bf16_m8: bool,
+    m16: bool,
+) -> Option<(&'static str, bool)> {
+    let small = sgemm_small_tile(m, n, k, m16);
+    let f16 = if f16_m8 { sgemm_m8_f16_name(ty, small) } else { None };
+    let m8 = f16.or_else(|| if bf16_m8 { sgemm_m8_name(ty, small) } else { None });
+    if let Some(name) = m8 {
+        return Some((name, small));
+    }
+    let small = sgemm_small_tile(m, n, k, false);
+    sgemm_name(ty, small).map(|name| (name, small))
+}
+
 /// Whether [`sgemm_part`] supports weight type `ty`.
 pub fn sgemm_supports_type(ty: GgmlType) -> bool {
     sgemm_name(ty, false).is_some()
@@ -4225,45 +4266,39 @@ pub fn sgemm_part(
         "qg_sgemm output of {}",
         y.numel()
     );
-    let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
-    let can_m8_base = !ctx.matrix_units()
+    let can_m8 = !ctx.matrix_units()
         && ctx.max_workgroup_invocations() >= 256
-        && x.binding().1.is_multiple_of(4);
+        && x.binding().1.is_multiple_of(4)
+        && ctx.matrix8_f16();
     static PREFER_M8_F16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let prefer_m8_f16 = *PREFER_M8_F16.get_or_init(|| {
         std::env::var("LILY_QG_M8_F16")
             .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
             .unwrap_or(false)
     });
-    let name =
-        if can_m8_base && ctx.matrix8_f16() && (prefer_m8_f16 || !ctx.matrix8_bf16()) {
-            sgemm_m8_f16_name(w.ty, small)
-                .or_else(|| {
-                    if ctx.matrix8_bf16() { sgemm_m8_name(w.ty, small) } else { None }
-                })
-                .or_else(|| sgemm_name(w.ty, small))
-        } else if can_m8_base && ctx.matrix8_bf16() && ctx.matrix8_f16() {
-            if !small && m > 32 && crate::kernels::glm53::m8_pingpong_enabled() {
-                match w.ty {
-                    GgmlType::Q4K
-                        if ctx.shader_int8()
-                            && ctx.max_workgroup_shared_memory()
-                                >= Q4K_M8_PAD_BYTES =>
-                    {
-                        Some("qg_sgemm_q4_k_m8_pad_t64")
-                    }
-                    GgmlType::Q4K => Some("qg_sgemm_q4_k_m8_t64"),
-                    GgmlType::Q8_0 => Some("qg_sgemm_q8_0_m8_t64"),
-                    _ => sgemm_m8_name(w.ty, small),
-                }
-            } else {
-                sgemm_m8_name(w.ty, small)
+    let bf16_m8 = can_m8 && ctx.matrix8_bf16();
+    let f16_m8 = can_m8 && (prefer_m8_f16 || !bf16_m8);
+    let (mut name, small) =
+        sgemm_select(w.ty, m, n, k, f16_m8, bf16_m8, sgemm_small_m16_enabled())
+            .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
+    if bf16_m8
+        && !f16_m8
+        && !small
+        && m > 32
+        && crate::kernels::glm53::m8_pingpong_enabled()
+    {
+        name = match w.ty {
+            GgmlType::Q4K
+                if ctx.shader_int8()
+                    && ctx.max_workgroup_shared_memory() >= Q4K_M8_PAD_BYTES =>
+            {
+                "qg_sgemm_q4_k_m8_pad_t64"
             }
-            .or_else(|| sgemm_name(w.ty, small))
-        } else {
-            sgemm_name(w.ty, small)
-        }
-        .ok_or_else(|| anyhow::anyhow!("no qg_sgemm kernel for {:?}", w.ty))?;
+            GgmlType::Q4K => "qg_sgemm_q4_k_m8_t64",
+            GgmlType::Q8_0 => "qg_sgemm_q8_0_m8_t64",
+            _ => name,
+        };
+    }
     sgemm_part_dispatch(
         ctx, pass, name, small, x, w, y, m, ldx, ldy, y_col_off, out_bf16,
     )
@@ -4288,7 +4323,7 @@ fn sgemm_part_m8_f16(
         other => anyhow::bail!("qg_sgemm output is {other:?}"),
     };
     let (n, k) = (w.rows, w.cols);
-    let small = n.div_ceil(128) * m.div_ceil(64) < 16 && k >= 256;
+    let small = sgemm_small_tile(m, n, k, sgemm_small_m16_enabled());
     let name = sgemm_m8_f16_name(w.ty, small)
         .ok_or_else(|| anyhow::anyhow!("no qg_sgemm_f16_m8 kernel for {:?}", w.ty))?;
     sgemm_part_dispatch(

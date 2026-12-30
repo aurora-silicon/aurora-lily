@@ -493,8 +493,8 @@ recurrent-state checkpoints:
   boundary analysis so follow-up turns whose client re-tokenized a prior reply
   or tool call cut back only to the nearest matching 64-token boundary.
 - **Disk tier (`crates/lily-serve/src/disk.rs`):** evicted sessions spill asynchronously
-  (write-ahead between requests on full-memory loads; synchronously under
-  `ExpertCache`) to `--disk-cache-dir` (default
+  (write-ahead between requests and between batched decode stretches on
+  full-memory loads; synchronously under `ExpertCache`) to `--disk-cache-dir` (default
   `$XDG_CACHE_HOME/lily/sessions`, `0700` dirs / `0600` files), bounded by
   `--disk-cache-bytes` (default `100G`) and `--disk-cache-ttl` (default `3d`).
   `--disk-cache-daily-writes` (default `0`, no limit) bounds what the tier
@@ -586,6 +586,11 @@ memory limits or `ExpertCache`):
   output heads, with grouped attention (`grouped_gemma_attention`,
   batched GLM 5.3 DSA, and batched Qwen4 Q8 attention) sharing barriers across
   rows.
+- **Admission order:** requests start in arrival order while they fit the
+  cache budget beside the running ones. One that does not fit is held, and
+  up to four later requests that do fit may start ahead of it; then nothing
+  else starts until it does. Held requests count towards `--queue`, leave
+  with their client, and wait for the next engine after a GPU fault.
 - **Prefill interleaving:** long prefills run one chunk at a time and yield to
   ongoing decode batches between chunks so interactive token latency stays low.
 - **Adaptive shared-step vs speculative-turn scheduling:** when both shared

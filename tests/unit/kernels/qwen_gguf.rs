@@ -2361,6 +2361,140 @@ fn sgemm_part_iq4_xs_scales_beyond_fp16_match_cpu() {
     }
 }
 
+/// Which tile `sgemm_part` takes, for each type, GPU class, `m` and `N`.
+#[test]
+fn sgemm_select_takes_the_small_m8_tile_up_to_16_rows() {
+    // Type, its kernel suffix, and whether it has `_m8` / `_f16_m8` kernels.
+    let types = [
+        (GgmlType::Q4K, "q4_k", true, true),
+        (GgmlType::Q5K, "q5_k", true, true),
+        (GgmlType::Q6K, "q6_k", true, true),
+        (GgmlType::Q8_0, "q8_0", true, true),
+        (GgmlType::Iq4Nl, "iq4_nl", true, true),
+        (GgmlType::Bf16, "bf16", true, false),
+        (GgmlType::F16, "f16", false, false),
+        (GgmlType::F32, "f32", false, false),
+        (GgmlType::Iq4Xs, "iq4_xs", false, false),
+    ];
+    // `m`, then the `N` of the sweep that take the 16x32 tile: by workgroup
+    // count alone, and with the 16-row rule.
+    let all: &[usize] = &[512, 2048, 4096, 6656];
+    let rows: [(usize, &[usize], &[usize]); 7] = [
+        (1, &[512], all),
+        (8, &[512], all),
+        (9, &[512], all),
+        (16, &[512], all),
+        (17, &[512], &[512]),
+        (32, &[512], &[512]),
+        (64, &[512], &[512]),
+    ];
+    let k = 2048;
+    for (ty, suffix, has_bf16, has_f16) in types {
+        for (m, by_count, by_rows) in rows {
+            for &n in all {
+                // GPU class: takes `_f16_m8`, takes `_m8`.
+                for (f16_m8, bf16_m8) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    let tail = if f16_m8 && has_f16 {
+                        "_f16_m8"
+                    } else if bf16_m8 && has_bf16 {
+                        "_m8"
+                    } else {
+                        ""
+                    };
+                    for m16 in [false, true] {
+                        let small = if m16 && !tail.is_empty() {
+                            by_rows.contains(&n)
+                        } else {
+                            by_count.contains(&n)
+                        };
+                        let tile = if small { "small_" } else { "" };
+                        let (name, got) =
+                            sgemm_select(ty, m, n, k, f16_m8, bf16_m8, m16).unwrap();
+                        assert_eq!(
+                            (name, got),
+                            (format!("qg_sgemm_{tile}{suffix}{tail}").as_str(), small),
+                            "{ty:?} {m}x{n}x{k} f16={f16_m8} bf16={bf16_m8} m16={m16}"
+                        );
+                        assert!(
+                            crate::metal::kernel_spirv(name).is_some(),
+                            "kernel {name} is not built"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    // Below K = 256 the K-split has too little to share: always the wide tile.
+    for (k, small) in [(32, false), (128, false), (224, false), (256, true)] {
+        assert_eq!(
+            sgemm_select(GgmlType::Q8_0, 16, 2048, k, false, true, true).unwrap().1,
+            small,
+            "K = {k}"
+        );
+    }
+    assert!(sgemm_select(GgmlType::Q2K, 16, 2048, k, true, true, true).is_none());
+}
+
+/// Up to 16 rows of a wide projection (`N >= 2048`) against the CPU, with a
+/// partial last tile, a column offset and, where blocks allow, K % 64 == 32.
+#[test]
+fn sgemm_part_up_to_16_rows_of_wide_projections_match_cpu() {
+    let ctx = ctx();
+    let mut rng = StdRng::seed_from_u64(7141);
+    let (n, off) = (2053usize, 3usize);
+    let ldy = n + 8;
+    let f16_m8 = ctx.matrix8_f16() && ctx.max_workgroup_invocations() >= 256;
+    for ty in [
+        GgmlType::Q4K,
+        GgmlType::Q5K,
+        GgmlType::Q6K,
+        GgmlType::Q8_0,
+        GgmlType::Bf16,
+        GgmlType::Iq4Nl,
+        GgmlType::Iq4Xs,
+    ] {
+        let k = if ty.block_values() == 256 { 512usize } else { 288 };
+        let raw = random_blocks(&mut rng, ty, n * k);
+        let w = QWeight::from_bytes(&ctx, &raw, ty, k, n).unwrap();
+        let dec = decode(ty, &raw);
+        for m in [1usize, 9, 16] {
+            let (x, tx) = bf16_input(&ctx, &mut rng, m * k);
+            let expect: Vec<f32> = x
+                .chunks_exact(k)
+                .flat_map(|xr| dec.chunks_exact(k).map(move |wr| dot(wr, xr)))
+                .collect();
+            let out_rms = (expect.iter().map(|a| f64::from(*a).powi(2)).sum::<f64>()
+                / expect.len() as f64)
+                .sqrt();
+            for use_f16 in [false, true] {
+                if use_f16 && !(f16_m8 && sgemm_m8_f16_name(ty, true).is_some()) {
+                    continue;
+                }
+                for dtype in [DType::BF16, DType::F32] {
+                    let y = Tensor::zeros(&ctx, &[m, ldy], dtype).unwrap();
+                    run(&ctx, |p| {
+                        let part = if use_f16 { sgemm_part_m8_f16 } else { sgemm_part };
+                        part(&ctx, p, &tx, &w, &y, m, k, ldy, off).unwrap();
+                    });
+                    let got = y.to_f32().unwrap();
+                    for (row, want) in got.chunks_exact(ldy).zip(expect.chunks_exact(n))
+                    {
+                        let (before, rest) = row.split_at(off);
+                        let (part, after) = rest.split_at(n);
+                        assert!(
+                            before.iter().chain(after).all(|&v| v == 0.0),
+                            "{ty:?} {dtype:?} m={m} wrote outside its columns"
+                        );
+                        assert_close(part, want, 0.03 * out_rms as f32 + 1e-3, 1.5e-2);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn sgemm_part_small_odd_k_tail_matches_cpu() {
     let ctx = ctx();

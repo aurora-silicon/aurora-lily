@@ -241,7 +241,9 @@ impl Qwen4ExpGraphExec {
         rows: &mut [BatchRow<'_, Qwen4ExpGraphState>],
     ) -> Result<()> {
         let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
-        if let (Some(w), Some(p)) = (ple_w, &batch_scratch.prefill.ple) {
+        if let Some(w) = ple_w
+            && let Some(p) = &batch_scratch.batch_prefill()?.ple
+        {
             let tokens: Vec<u32> = rows.iter().map(|r| r.token).collect();
             let hists = rows
                 .iter()
@@ -266,7 +268,9 @@ impl Qwen4ExpGraphExec {
         rows: &mut [(&mut Qwen4ExpGraphState, u32)],
     ) -> Result<()> {
         let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
-        if let (Some(w), Some(p)) = (ple_w, &batch_scratch.prefill.ple) {
+        if let Some(w) = ple_w
+            && let Some(p) = &batch_scratch.batch_prefill()?.ple
+        {
             let tokens: Vec<u32> = rows.iter().map(|&(_, tok)| tok).collect();
             let hists = rows
                 .iter()
@@ -4271,10 +4275,11 @@ impl Qwen4ExpGraphExec {
         };
         let m = layout.len();
         ensure!(m > 0, "empty batch layout");
+        let prefill = bs.batch_prefill()?;
         ensure!(
-            m <= bs.prefill.m,
+            m <= prefill.m,
             "batch of {m} rows exceeds batch scratch capacity {}",
-            bs.prefill.m
+            prefill.m
         );
         ensure!(
             ids.dtype() == DType::U32 && ids.shape() == [m],
@@ -4298,7 +4303,7 @@ impl Qwen4ExpGraphExec {
             );
         }
 
-        let ps = bs.prefill.rows(m)?;
+        let ps = prefill.rows(m)?;
         let cfg = &self.cfg;
         let (h, g) = (cfg.hidden_size, cfg.hc_count);
         let pass = begin_batched(ctx, m)?;

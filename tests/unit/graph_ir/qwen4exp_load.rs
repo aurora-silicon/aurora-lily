@@ -222,3 +222,69 @@ fn lendable(
     let growth = kv_growth_bytes(11, layer(CAPACITY_STEP), layer(soon)) as u64;
     peak(checkpoints).saturating_sub(margin + session + growth)
 }
+
+/// The tap buffer follows the prefill chunk below the drafter's window, still
+/// holds the widest verify a chunk allows, and never grows past the window.
+#[test]
+fn dflash2_taps_follow_the_prefill_chunk_up_to_the_window() {
+    assert_eq!(dflash2_tap_rows(2048, 256), 256);
+    assert_eq!(dflash2_tap_rows(2048, 512), 512);
+    assert_eq!(dflash2_tap_rows(2048, 4096), 2048);
+    assert_eq!(dflash2_tap_rows(2048, 8192), 2048);
+
+    // Five BF16 taps of 2048: 40 MiB for the window, 10 MiB for 512 rows.
+    let bytes = |chunk| dflash2_tap_rows(2048, chunk) * 5 * 2048 * 2;
+    assert_eq!(bytes(4096), 41_943_040);
+    assert_eq!(bytes(4096) - bytes(512), 31_457_280);
+
+    for chunk in [256, 512, 1024, 2048, 4096, 8192] {
+        let verify =
+            resolve_copy_verify_max_with(None, true, true, true, 15, chunk, 256, None);
+        assert!(verify < dflash2_tap_rows(2048, chunk), "chunk {chunk}");
+    }
+}
+
+/// What `fit_context` measured is what the engine then allocates: the weights,
+/// the whole batch scratch and the longest session stay within the limit, and
+/// the scratch holds nothing for batched rows. Set `LILY_DFLASH2` too to cover
+/// the drafter.
+#[test]
+#[ignore = "requires LILY_QWEN4_GGUF pointing to a Qwen4-35B-A3B GGUF"]
+fn fitted_load_stays_within_its_limit_with_the_scratch_the_engine_allocates() {
+    let path = std::path::PathBuf::from(
+        std::env::var("LILY_QWEN4_GGUF").expect("LILY_QWEN4_GGUF"),
+    );
+    crate::instance::acquire().expect("one model at a time");
+    let ctx = MetalContext::new().expect("GPU context");
+    let gguf = Gguf::open(&path).expect("checkpoint");
+    let spec = crate::graph_ir::engine::GraphModel::gguf_preset_spec(&gguf)
+        .expect("preset")
+        .expect("a Qwen4 GGUF");
+    let options = LoadOptions {
+        memory_limit: Some(10 << 30),
+        vision: crate::engine::VisionMode::Off,
+        dflash2: crate::dflash2::dflash2_dir_from_env(),
+        ..Default::default()
+    };
+    let exec =
+        Qwen4ExpGraphExec::load_gguf_for_options(&ctx, &gguf, &spec, MAX_SEQ, &options)
+            .expect("model");
+    let limit = exec.memory_limit.expect("a fitted load");
+    let session = exec.acquire_reserve.expect("a fitted session");
+    assert_eq!(exec.max_batch_rows(), 0);
+
+    let weights = ctx.current_allocated();
+    let single = exec.new_scratch(&ctx, exec.context_cap).expect("single scratch");
+    let single_bytes = ctx.current_allocated() - weights;
+    drop(single);
+    let batch = exec.new_batch_scratch(&ctx, exec.context_cap).expect("batch scratch");
+    let batch_bytes = ctx.current_allocated() - weights;
+    let total = (weights + batch_bytes + exec.ane_non_vulkan_bytes()) as u64 + session;
+    assert!(total <= limit, "{total} bytes exceed the {limit}-byte limit");
+
+    // Beside the single-session scratch: one row of logits and one sampler.
+    assert!(batch.batch_prefill().is_err());
+    assert!(batch.sampler_at(0).is_none());
+    let extra = batch_bytes - single_bytes;
+    assert!(extra < 4 << 20, "{extra} bytes beside the single-session scratch");
+}

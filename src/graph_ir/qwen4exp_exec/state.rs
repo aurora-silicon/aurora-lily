@@ -2151,7 +2151,11 @@ impl Qwen4ExpGraphScratch {
                     let narrow = (df.config.vocab_size == QWEN38_VOCAB)
                         .then_some((DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM));
                     let rows = (exec.verify_max_drafts + 1).max(exec.max_batch_rows());
-                    DFlash2Scratch::new(ctx, &df.config, rows, narrow)
+                    let tap_rows =
+                        dflash2_tap_rows(df.config.sliding_window, exec.prefill_chunk);
+                    DFlash2Scratch::new_with_prefill_cap(
+                        ctx, &df.config, tap_rows, rows, narrow,
+                    )
                 })
                 .transpose()?,
             #[cfg(target_os = "linux")]
@@ -2314,14 +2318,16 @@ pub(super) struct RowAttnScratch {
 /// sampler slots, and lazy multimodal encoder workspace) alongside
 /// Qwen4-specific prefill and per-row attention scratch. Pre-allocates the
 /// small-batch `PrefillScratch` so [`Qwen4ExpGraphExec::encode_batch_layout`]
-/// never allocates.
+/// never allocates. A load that cannot batch rows
+/// ([`Qwen4ExpGraphExec::max_batch_rows`] is 0) holds none of the batch-only
+/// buffers: its sessions run on `scratch` and the engine's own sampler.
 pub(crate) struct Qwen4ExpGraphBatchScratch {
     /// Only a batched DFlash2 target owns a drafter and pending verify blocks.
     pub(super) draft: Option<Box<Qwen4BatchDraftScratch>>,
     pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Qwen4ExpGraphScratch,
     pub(crate) sync: StepSync,
-    pub(super) prefill: PrefillScratch,
+    prefill: Option<PrefillScratch>,
     pub(super) row_attn: Vec<RowAttnScratch>,
 }
 
@@ -2337,7 +2343,11 @@ impl Qwen4ExpGraphBatchScratch {
         let vocab = cfg.vocab_size;
         let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
         let splits = sdpa_split64_scratch_splits(cfg.indexer.dense_limit());
-        let row_attn = (0..slots)
+        // `encode_batch_runs_dflash2` attends with `prefill` and its KV staging,
+        // the pass of a load without DFlash2 with `row_attn`. Neither touches
+        // the other's.
+        let has_dflash2 = exec.dflash2.is_some();
+        let row_attn = (0..if has_dflash2 { 0 } else { max_batch })
             .map(|_| {
                 Ok(RowAttnScratch {
                     qsa: QsaScratch::new(ctx, cfg, MAX_SEQ, 1)?,
@@ -2346,18 +2356,27 @@ impl Qwen4ExpGraphBatchScratch {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let prefill = PrefillScratch::new(
-            ctx,
-            cfg,
-            slots,
-            MAX_SEQ,
-            exec.ple_table(),
-            exec.mtp.is_some(),
-            exec.kv_format,
-            false,
-            None,
-            exec.loop_sidecar.as_deref(),
-        )?;
+        let mut prefill = (max_batch > 0)
+            .then(|| {
+                PrefillScratch::new(
+                    ctx,
+                    cfg,
+                    max_batch,
+                    MAX_SEQ,
+                    exec.ple_table(),
+                    exec.mtp.is_some(),
+                    exec.kv_format,
+                    false,
+                    None,
+                    exec.loop_sidecar.as_deref(),
+                )
+            })
+            .transpose()?;
+        if let Some(p) = &mut prefill
+            && !has_dflash2
+        {
+            p.kv_staging = None;
+        }
         // Qwen4Exp ping-pongs between `next_token[0]` and `next_token[1]` during
         // pipelined GPU decode, so allocate two U32 slots instead of one.
         let next_token = Tensor::zeros(ctx, &[2], DType::U32)?;
@@ -2376,7 +2395,7 @@ impl Qwen4ExpGraphBatchScratch {
             batch_draws,
             sampler,
         );
-        core.resize_session_slots(ctx, slots)?;
+        core.resize_session_slots(ctx, max_batch)?;
         Ok(Self {
             core,
             scratch: exec.new_scratch(ctx, capacity)?,
@@ -2385,6 +2404,11 @@ impl Qwen4ExpGraphBatchScratch {
             row_attn,
             draft: exec.new_batch_draft_scratch(ctx)?,
         })
+    }
+
+    /// The scratch of a batched decode step.
+    pub(super) fn batch_prefill(&self) -> Result<&PrefillScratch> {
+        self.prefill.as_ref().context("this Qwen4Exp load cannot batch decode rows")
     }
 
     pub(crate) fn buffers(&self) -> rows::Buffers<'_> {

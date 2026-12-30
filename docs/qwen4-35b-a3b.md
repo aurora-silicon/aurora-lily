@@ -236,6 +236,7 @@ Unset or unrecognized values keep the defaults.
 | `LILY_FUSED_PRODUCER_I8_G64` | Off | Use groups of 64 for those fused producers. Lily ignores this setting and omits it from the log if either of the preceding two switches is off. |
 | `LILY_FUSED_MIXER_HC_WIDE` | On | Extend mixer hyper-connection fusion from 8 to 16 rows. |
 | `LILY_QG_CM8` | On | Use the `Cm8F32` GEMVs for 4 to 8 rows in the target trunk of a speculative session on M1 to M4 ([below](#cm8f32-gemvs-in-speculative-sessions)). Only `0` turns it off, and it is not logged. |
+| `LILY_QG_SGEMM_SMALL_M16` | On | On GPUs with 8x8 cooperative matrices (M1 to M4), give dense GEMMs of at most 16 rows the 16x32 tile whatever the output width, instead of a 64x128 tile that is at least three quarters padding. `0` restores the choice by workgroup count. Not logged. |
 
 Fused producers default to groups of 32 to preserve greedy output. In the
 [original M5 Ultra comparison](https://github.com/aurora-silicon/aurora-lily/pull/325)

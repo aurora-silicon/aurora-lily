@@ -285,6 +285,12 @@ fn parse_prefill_chunk(raw: Option<&str>) -> Option<usize> {
         .filter(|c| c.is_power_of_two() && (256..=PREFILL_CHUNK * 2).contains(c))
 }
 
+/// Rows of DFlash2 taps one prefill chunk can pack: its own, and of those only
+/// the newest `window`, which is all the drafter's rings hold.
+fn dflash2_tap_rows(window: usize, prefill_chunk: usize) -> usize {
+    window.min(prefill_chunk)
+}
+
 fn configured_prefill_chunk() -> usize {
     parse_prefill_chunk(std::env::var("LILY_PREFILL_CHUNK").ok().as_deref())
         .unwrap_or(PREFILL_CHUNK)

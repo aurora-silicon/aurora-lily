@@ -1173,7 +1173,7 @@ impl<M: LanguageModel> SessionStore<M> {
     /// against the budget from now on: the store cannot evict them, so it
     /// makes room among the resident sessions instead. The batch scheduler
     /// sets it before every acquire and release to the sessions of the other
-    /// requests in flight; one request at a time leaves it at 0.
+    /// requests in flight, and before a write ahead to all of them; one request at a time leaves it at 0.
     pub fn set_in_flight_bytes(&mut self, bytes: usize) {
         self.in_flight_bytes = bytes;
     }
@@ -1848,10 +1848,12 @@ impl<M: LanguageModel> SessionStore<M> {
         }
     }
 
-    /// Between requests: collects a write ahead that finished and, unless
-    /// one is still running, starts the next one when the evictions a new
-    /// session would cause are not all drops. The room that counts is the
-    /// free budget plus the sessions, in eviction order, whose eviction
+    /// Between requests, and between the batch scheduler's stretches:
+    /// collects a write ahead that finished and, unless one is still
+    /// running, starts the next one when the evictions a new session would
+    /// cause are not all drops. The room that counts is the budget that
+    /// neither resident sessions nor those in flight
+    /// ([`Self::set_in_flight_bytes`]) take, plus the sessions, in eviction order, whose eviction
     /// writes nothing (written ahead, or too short to keep); it should hold
     /// a new session as large as the largest of the last few that were
     /// released (at least the floor). Short of that, the first session in
@@ -1889,19 +1891,18 @@ impl<M: LanguageModel> SessionStore<M> {
         let mut order: Vec<usize> = (0..self.entries.len()).collect();
         order.sort_by_key(|&i| self.entries[i].last_used);
         order.pop();
-        let mut room = self.budget_bytes.saturating_sub(self.used_bytes());
-        for i in order {
-            if room >= target {
-                return false;
-            }
-            if !Self::needs_write(&self.entries[i]) {
-                room += self.entries[i].bytes();
-                continue;
-            }
-            self.start_write(i);
-            return self.writing.is_some();
+        let next = next_write(
+            self.budget_bytes,
+            self.used_bytes().saturating_add(self.in_flight_bytes),
+            target,
+            order.iter().map(|&i| {
+                (self.entries[i].bytes(), Self::needs_write(&self.entries[i]))
+            }),
+        );
+        if let Some(next) = next {
+            self.start_write(order[next]);
         }
-        false
+        self.writing.is_some()
     }
 
     /// The room [`Self::write_ahead`] keeps free of writes.
@@ -2282,6 +2283,29 @@ impl<M: LanguageModel> SessionStore<M> {
         }
         std::mem::take(&mut self.evictions)
     }
+}
+
+/// Which of `sessions`, in eviction order as their bytes and whether
+/// evicting them writes, a write ahead writes next: the first that writes
+/// before `target` bytes are free of writes. `taken` is what resident
+/// sessions and those in flight hold of `budget`.
+fn next_write(
+    budget: usize,
+    mut taken: usize,
+    target: usize,
+    sessions: impl IntoIterator<Item = (usize, bool)>,
+) -> Option<usize> {
+    for (i, (bytes, writes)) in sessions.into_iter().enumerate() {
+        // None while over budget: what is over has to go first.
+        if budget.checked_sub(taken).is_some_and(|room| room >= target) {
+            return None;
+        }
+        if writes {
+            return Some(i);
+        }
+        taken = taken.saturating_sub(bytes);
+    }
+    None
 }
 
 pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {

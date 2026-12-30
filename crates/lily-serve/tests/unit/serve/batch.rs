@@ -1,7 +1,19 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::time::Instant;
+
+use lily::kernels::sample::SamplingParams;
+use lily::thinking::ThinkingSettings;
+
 use super::{
-    BatchMode, BatchSpecScheduler, BatchStats, Next, RowAhead, Schedule, ScheduleExt,
-    Slots, SoloStop, admits, park_next,
+    BatchMode, BatchSpecScheduler, BatchStats, Cmd, EngineQueue, Job, MAX_PASSED, Next,
+    RowAhead, Schedule, ScheduleExt, Sink, Slots, SoloStop, admits, park_next,
 };
+use crate::Out;
+use crate::api::{Kind, Prepared};
+use crate::dashboard::{Board, Config, Dashboard};
+use crate::refuse_queued;
 
 #[test]
 fn slots_hand_out_the_lowest_free_one_and_take_them_back() {
@@ -38,11 +50,11 @@ fn a_second_request_needs_a_free_row_and_room_beside_the_one_in_flight() {
 #[test]
 fn one_row_decodes_alone_and_is_preempted_only_for_a_job_that_could_start() {
     let schedule = Schedule::new(4, 4, None, 100);
-    let next_action = |rows, held| schedule.next(rows, held, false);
+    let next_action = |rows, barred| schedule.next(rows, barred, false);
     assert_eq!(next_action(0, false), Next::Done);
     assert_eq!(next_action(1, false), Next::Solo { preempt: true });
-    // A job held back for the budget cannot start until this row is done:
-    // stopping the row for it would only spin.
+    // A held job that bars newer ones cannot start until this row is done:
+    // stopping the row for an arrival would only spin.
     assert_eq!(next_action(1, true), Next::Solo { preempt: false });
     assert_eq!(next_action(2, false), Next::Step);
     assert_eq!(next_action(4, true), Next::Step);
@@ -578,4 +590,236 @@ fn join_preserves_drafts_isolates_per_request_state_with_zero_cross_leakage() {
     assert!(draft_a.as_ref().is_some_and(|d| d.matches(54, 504)));
     assert!(draft_b.is_none());
     assert!(draft_c.is_none());
+}
+
+/// The queue as the connection threads and the scheduler share it.
+struct Line {
+    queue: EngineQueue,
+    tx: SyncSender<Cmd>,
+    rx: Receiver<Cmd>,
+}
+
+/// The connection thread's end of a job.
+struct Client {
+    out: Receiver<Out>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Client {
+    fn leave(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// The status the job was answered with, if it was.
+    fn status(&self) -> Option<u16> {
+        match self.out.try_recv() {
+            Ok(Out::Start { status, .. }) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl Line {
+    fn new(limit: usize) -> Self {
+        let queue = EngineQueue::new(limit);
+        let (tx, rx) = mpsc::sync_channel(queue.capacity());
+        Self { queue, tx, rx }
+    }
+
+    /// Queues a job whose prompt has `size` tokens.
+    fn send(&self, size: usize) -> Client {
+        let (tx, out) = mpsc::sync_channel(crate::SINK_CAPACITY);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let prepared = Prepared {
+            kind: Kind::Completion,
+            prompt: vec![0; size],
+            max_tokens: 16,
+            sampling: SamplingParams::greedy(),
+            stop_strings: Vec::new(),
+            ignore_eos: false,
+            stream: false,
+            include_usage: false,
+            thinking_open: false,
+            thinking: ThinkingSettings::default(),
+            tools: None,
+            tool_loop: None,
+            cache_key: None,
+            clamped_from: None,
+            images: Vec::new(),
+            gemma4_media: Vec::new(),
+            images_decoded: 0,
+            prepare_secs: 0.0,
+            reply_suffix: 0,
+        };
+        let sink =
+            Sink { tx, cancelled: cancelled.clone(), started: false, lineage: None };
+        let job = Job { prepared, sink, queued_at: Instant::now() };
+        assert!(self.queue.admit(), "the queue is full");
+        assert!(self.tx.try_send(Cmd::Job(Box::new(job))).is_ok());
+        Client { out, cancelled }
+    }
+
+    /// The prompt size of the next job that starts with a free row and room
+    /// for `room` tokens.
+    fn next(&self, room: usize) -> Option<usize> {
+        self.queue
+            .next_job(&self.rx, false, true, &|job| job.prepared.prompt.len() <= room)
+            .map(|job| job.prepared.prompt.len())
+    }
+}
+
+#[test]
+fn a_job_that_does_not_fit_lets_the_ones_behind_it_start() {
+    let line = Line::new(8);
+    let _clients = [90, 5, 80, 6].map(|size| line.send(size));
+    assert_eq!(line.next(10), Some(5), "past the 90");
+    assert_eq!(line.next(10), Some(6), "past both large ones");
+    assert_eq!(line.next(10), None);
+    // Both were looked at: neither may stop a stretch again.
+    assert!(!line.queue.has_waiting());
+    let _late = line.send(7);
+    assert!(line.queue.has_waiting(), "an arrival does");
+    // Room for all: arrival order again.
+    assert_eq!([(); 4].map(|()| line.next(100)), [Some(90), Some(80), Some(7), None]);
+}
+
+#[test]
+fn a_large_job_is_passed_only_so_often() {
+    let line = Line::new(16);
+    let _large = [line.send(90), line.send(80)];
+    let _small: Vec<_> = (0..MAX_PASSED + 1).map(|_| line.send(5)).collect();
+    for _ in 0..MAX_PASSED {
+        assert_eq!(line.next(10), Some(5));
+    }
+    assert!(line.queue.held().barred());
+    assert_eq!(line.next(10), None, "the oldest job's turn, though a 5 would fit");
+    assert_eq!(line.next(85), None, "nor may the held 80 pass it");
+    assert_eq!(line.next(90), Some(90));
+    // The next oldest starts its own count.
+    assert_eq!(line.next(10), Some(5));
+}
+
+#[test]
+fn a_client_that_left_no_longer_holds_up_the_queue() {
+    let line = Line::new(8);
+    let large = line.send(90);
+    let _small: Vec<_> = (0..MAX_PASSED + 1).map(|_| line.send(5)).collect();
+    for _ in 0..MAX_PASSED {
+        assert_eq!(line.next(10), Some(5));
+    }
+    assert_eq!(line.next(10), None, "the held 90 bars the last 5");
+    large.leave();
+    assert_eq!(line.next(10), Some(5));
+    // One that leaves while still in the channel never starts either.
+    line.send(5).leave();
+    assert_eq!(line.next(10), None);
+    assert!(!line.queue.has_waiting());
+}
+
+#[test]
+fn a_client_that_leaves_during_the_sweep_takes_its_count_along() {
+    let line = Line::new(16);
+    let _large = [line.send(90), line.send(80)];
+    let _small: Vec<_> = (0..MAX_PASSED).map(|_| line.send(5)).collect();
+    for _ in 0..MAX_PASSED {
+        assert_eq!(line.next(10), Some(5));
+    }
+    let mut held = line.queue.held();
+    assert!(held.barred());
+    // The client of the 90 leaves right after the sweep first looked at it.
+    let mut looked = false;
+    let mut leaving = |job: &Job| {
+        job.prepared.prompt.len() == 90 && std::mem::replace(&mut looked, true)
+    };
+    assert_eq!(held.drop_cancelled(&mut leaving), 0, "still there when asked");
+    assert!(held.barred(), "so its count stays");
+    assert_eq!(held.drop_cancelled(&mut leaving), 1);
+    assert_eq!(held.len(), 1);
+    assert!(!held.barred(), "nothing has passed the 80 yet");
+}
+
+#[test]
+fn held_jobs_keep_their_place_in_the_queue_limit() {
+    let line = Line::new(2);
+    let first = line.send(90);
+    let _second = line.send(80);
+    assert_eq!(line.next(10), None);
+    assert!(line.queue.full(), "two jobs wait, held or not");
+    first.leave();
+    assert_eq!(line.next(10), None);
+    assert!(!line.queue.full(), "the place of a client that left is free");
+    // Every row taken: new jobs stay in the channel.
+    let _third = line.send(5);
+    assert!(line.queue.next_job(&line.rx, false, false, &|_| true).is_none());
+    assert!(line.queue.has_waiting());
+}
+
+#[test]
+fn a_stop_refuses_held_and_queued_jobs_even_when_they_would_fit() {
+    let line = Line::new(8);
+    let held = line.send(90);
+    assert_eq!(line.next(10), None);
+    let queued = line.send(5);
+    assert!(line.queue.next_job(&line.rx, true, true, &|_| true).is_none());
+    assert_eq!((held.status(), queued.status()), (Some(503), Some(503)));
+    assert!(!line.queue.full() && !line.queue.has_waiting());
+}
+
+#[test]
+fn held_jobs_survive_their_batch_and_are_refused_with_the_queue() {
+    let line = Line::new(8);
+    let clients = [90, 80, 5].map(|size| line.send(size));
+    let first = line
+        .queue
+        .next_job(&line.rx, false, true, &|_| true)
+        .expect("the oldest fits an empty batch");
+    assert_eq!(line.next(10), Some(5));
+    // A GPU fault before the 90 started: it is the oldest again, before the
+    // held 80, for the engine that is loaded next.
+    line.queue.put_back(first);
+    assert_eq!(line.next(100), Some(90));
+    assert_eq!(refuse_queued(&line.rx, &line.queue, 500, "failed"), 1);
+    assert_eq!(clients[1].status(), Some(500));
+    assert!(!line.queue.has_waiting());
+}
+
+#[test]
+fn a_job_the_gpu_fault_came_before_is_answered_with_503_and_counted() {
+    let line = Line::new(8);
+    let client = line.send(5);
+    let job = line
+        .queue
+        .next_job(&line.rx, false, true, &|_| true)
+        .expect("it fits an empty batch");
+    let board = Arc::new(Board::default());
+    let error = anyhow::anyhow!("GPU fault while batching: timeout");
+    job.fail_unstarted(&board, "timeout", &error);
+    let Ok(Out::Start { status, content_type }) = client.out.try_recv() else {
+        panic!("dropped without an answer, which the relay turns into a 500");
+    };
+    assert_eq!((status, content_type), (503, "application/json"));
+    let Ok(Out::Body(body)) = client.out.try_recv() else {
+        panic!("no error body");
+    };
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        "{\"error\":{\"message\":\"the GPU command queue failed (timeout); the engine is \
+         reloading, retry shortly\",\"type\":\"server_error\"}}"
+    );
+    assert!(matches!(client.out.try_recv(), Ok(Out::End)));
+
+    let dashboard = Dashboard::new(
+        board,
+        Config {
+            model: "fake",
+            runtime: crate::runtime::testing::runtime(),
+            max_batch: 4,
+            queue: 8,
+            max_sessions: 16,
+            cache_bytes: None,
+            settings: Vec::new(),
+        },
+    );
+    let rows = dashboard.requests(10).requests;
+    assert_eq!(rows.iter().map(|row| row.failed).collect::<Vec<_>>(), [true]);
 }

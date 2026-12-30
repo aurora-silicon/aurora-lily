@@ -307,7 +307,9 @@ for cache invalidation, numerical differences and manual overrides.
 The server admits up to four active requests, capped by `--max-batch`
 and the cache budget. `--max-batch 1` serves one at a time. Prefills run
 one at a time and can yield to ongoing decodes between chunks. Extra
-requests wait in the queue (`--queue`), with HTTP 503 when it fills.
+requests wait in the queue (`--queue`), with HTTP 503 when it fills. A
+request too large for the free cache budget lets up to four later ones that
+fit start first.
 
 Qwen4 can decode up to four requests in one GPU pass, and on Linux Vulkan
 with DFlash2 supports wide batched verification up to 64 total packed rows

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use super::{
     BODY_CHUNK, BodyTooLarge, ChunkedResponse, Deadlines, MAX_HEADER_BYTES, OverBudget,
-    PROBE_WINDOW, Request, Watched, head, read_head_within, read_request, reason,
-    respond_raw_within, respond_unread, timed_out,
+    PROBE_WINDOW, Request, STATUS_LINE_START, Watched, head, read_head_within,
+    read_request, reason, respond_raw_within, respond_unread, timed_out,
 };
 
 /// The server's and the client's end of one loopback connection, the
@@ -26,7 +26,7 @@ fn pair() -> (TcpStream, TcpStream) {
 
 fn watch(server: TcpStream) -> (Watched, Arc<AtomicBool>) {
     let cancelled = Arc::new(AtomicBool::new(false));
-    (Watched::new(server, true, cancelled.clone()), cancelled)
+    (Watched::new(server, cancelled.clone()), cancelled)
 }
 
 /// Whether `flag` is raised within `within`.
@@ -85,37 +85,50 @@ fn a_client_that_resets_is_flagged() {
     assert!(raised(&cancelled, PROBE_WINDOW * 4), "a reset must be flagged");
 }
 
+/// The bytes a half-closed client gets before the response exists. Reading
+/// them waits for the probe itself, not for a time.
+fn probe_of(mut client: &TcpStream) -> String {
+    client.set_read_timeout(Some(Duration::from_secs(60))).expect("timeout");
+    let mut probe = [0u8; STATUS_LINE_START.len()];
+    client.read_exact(&mut probe).expect("the probe");
+    String::from_utf8(probe.to_vec()).expect("utf-8")
+}
+
 #[test]
 fn a_half_closed_client_is_not_flagged_and_gets_its_response() {
     let (server, client) = pair();
     let (watched, cancelled) = watch(server);
     // The client is done sending but still reads.
     client.shutdown(Shutdown::Write).expect("half-close");
+    let probe = probe_of(&client);
     assert!(
         !raised(&cancelled, PROBE_WINDOW * 3),
         "a half-closed client that still reads is not gone"
     );
     watched.respond(200, "application/json", b"{\"ok\":true}").expect("respond");
-    let text = read_all(client);
-    // The probe was an interim response, which an HTTP/1.1 client skips.
-    assert!(
-        text.starts_with("HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\n"),
-        "{text}"
-    );
-    assert!(text.ends_with("{\"ok\":true}"), "{text}");
+    // The probe began the one response there is: no interim one before it,
+    // which Python's `http.client` would take for the answer.
+    let text = probe + &read_all(client);
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: "), "{text}");
+    assert_eq!(text.matches("HTTP/").count(), 1, "{text}");
+    assert!(text.ends_with("\r\n\r\n{\"ok\":true}"), "{text}");
     assert!(!cancelled.load(Ordering::Relaxed));
 }
 
 #[test]
-fn an_http10_client_is_never_probed_before_the_head() {
+fn a_stream_that_starts_after_a_probe_has_one_whole_head() {
     let (server, client) = pair();
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let watched = Watched::new(server, false, cancelled.clone());
+    let (watched, _cancelled) = watch(server);
     client.shutdown(Shutdown::Write).expect("half-close");
-    assert!(!raised(&cancelled, PROBE_WINDOW * 2));
-    watched.respond(200, "text/plain", b"hi").expect("respond");
-    let text = read_all(client);
-    assert!(text.starts_with("HTTP/1.1 200 OK\r\n"), "{text}");
+    let probe = probe_of(&client);
+    let mut response =
+        ChunkedResponse::start(watched, 200, "text/event-stream").expect("head");
+    response.write_chunk(b"data: 1\n\n").expect("chunk");
+    response.finish().expect("finish");
+    let text = probe + &read_all(client);
+    assert!(text.starts_with("HTTP/1.1 200 OK\r\nContent-Type: "), "{text}");
+    assert_eq!(text.matches("HTTP/").count(), 1, "{text}");
+    assert!(text.ends_with("\r\n\r\n9\r\ndata: 1\n\n\r\n0\r\n\r\n"), "{text}");
 }
 
 #[test]
@@ -175,8 +188,7 @@ fn dropping_a_watched_connection_closes_it() {
 fn every_status_lily_answers_has_its_reason_phrase() {
     // The OpenAI routes' (the API key's 401, a deadline's 408 and a wrong
     // content type's 415 among them) and the dashboard's (the settings
-    // writes' 409, 413 and 504 among them); the interim probe writes its
-    // own head.
+    // writes' 409, 413 and 504 among them).
     let statuses =
         [200, 400, 401, 403, 404, 405, 408, 409, 411, 413, 415, 500, 503, 504];
     for status in statuses {
@@ -534,12 +546,8 @@ fn read_all_bytes(mut client: TcpStream) -> Vec<u8> {
 fn a_relayed_response_gives_up_on_a_client_that_takes_nothing() {
     let (server, client) = pair();
     let cancelled = Arc::new(AtomicBool::new(false));
-    let watched = Watched::with_stall(
-        server,
-        true,
-        cancelled.clone(),
-        Duration::from_millis(200),
-    );
+    let watched =
+        Watched::with_stall(server, cancelled.clone(), Duration::from_millis(200));
     let (written, took) =
         read_within(client.try_clone().expect("clone"), Duration::from_secs(10), {
             move |_keep_open| {

@@ -627,3 +627,37 @@ fn gguf_batch_draft_plan_and_verify_cost_keep_c4_in_single_cmat_pass() {
         "high-confidence c=4 batch should use full 12 spare rows (got {alloc:?})"
     );
 }
+
+/// The batched drafter sizes its two `[rows, 248320]` F32 logit buffers by
+/// this bound, so no mix of requests may ever ask for more.
+#[test]
+fn batch_pred_rows_cover_every_gguf_plan_and_keep_the_full_batch_elsewhere() {
+    // Rows of a 16-token drafter (15 drafts) and an 8-token one (7 drafts).
+    assert_eq!(max_batch_pred_rows(true, 4, 15), 16);
+    assert_eq!(max_batch_pred_rows(true, 4, 7), 16);
+    assert_eq!(max_batch_pred_rows(true, 2, 7), 14);
+    assert_eq!(max_batch_pred_rows(false, 4, 15), 60);
+    assert_eq!(max_batch_pred_rows(false, 4, 7), 28);
+    // Drafting turned off still allocates a valid scratch.
+    assert_eq!(max_batch_pred_rows(true, 4, 0), 1);
+    assert_eq!(max_batch_pred_rows(false, 4, 0), 1);
+
+    for max_batch in 2..=8 {
+        for max_drafts in 1..=15 {
+            let bound = max_batch_pred_rows(true, max_batch, max_drafts);
+            for active in 1..=max_batch {
+                for committed in active..=64 {
+                    for spare in 0..=64 {
+                        let (_, cap) = gguf_batch_draft_plan(spare, committed, active);
+                        let rows = active * cap.min(max_drafts);
+                        assert!(
+                            rows <= bound,
+                            "{active} of {max_batch} requests, {committed} rows taken, \
+                             {spare} spare, {max_drafts} drafts: {rows} > {bound}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

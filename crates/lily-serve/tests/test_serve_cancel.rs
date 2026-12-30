@@ -79,14 +79,9 @@ fn read_response(mut stream: TcpStream) -> std::io::Result<(u16, Value)> {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
     let text = String::from_utf8_lossy(&raw).into_owned();
-    // Interim responses (a half-closed client's probe) come first.
-    let mut rest = text.as_str();
-    while rest.starts_with("HTTP/1.1 1") {
-        rest = &rest[rest.find("\r\n\r\n").expect("interim end") + 4..];
-    }
-    let status: u16 = rest[9..12].parse().expect("status");
-    let split = rest.find("\r\n\r\n").expect("head end");
-    let (head, body) = (&rest[..split], &rest[split + 4..]);
+    let status: u16 = text[9..12].parse().expect("status");
+    let split = text.find("\r\n\r\n").expect("head end");
+    let (head, body) = (&text[..split], &text[split + 4..]);
     let body = if head.contains("Transfer-Encoding: chunked") {
         let mut out = String::new();
         let mut b = body;

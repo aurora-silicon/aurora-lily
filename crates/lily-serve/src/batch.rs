@@ -9,9 +9,11 @@
 //! can instead opt into rotating bounded turns of the single-session loop,
 //! including between prefill chunks. It never probes a shared GPU step.
 //!
-//! The scheduler, per iteration: admit one waiting job when a row is free
-//! (its prefill is exclusive on the GPU, one chunk at a time, with a few
-//! decode steps of the running rows between chunks); with one row and no
+//! The scheduler, per iteration: when a row is free, admit the oldest
+//! waiting job that fits the cache budget ([`Held`] says when a later one
+//! may pass one that does not; its prefill is exclusive on the GPU, one
+//! chunk at a time, with a few decode steps of the running rows between
+//! chunks); with one row and no
 //! job waiting, run that row in the production single-session loop
 //! ([`Generator::resume`], speculation and parking included), stopped at its
 //! next token when a job arrives; with two or more rows, take one turn or
@@ -42,6 +44,8 @@
 pub(crate) mod verify;
 
 use std::cell::Cell;
+use std::collections::VecDeque;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
 use std::time::Instant;
 
@@ -53,7 +57,7 @@ use super::request::{
 };
 use super::session::Session;
 use super::timings::BatchTimings;
-use super::{Cmd, Engine, EngineQueue, Job, Sink};
+use super::{Cmd, Engine, EngineQueue, Job, Sink, refuse_queued};
 use lily::engine::prefill::PrefillBudgetScheduler;
 use lily::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, RowsInFlight,
@@ -75,6 +79,15 @@ pub(super) const DECODE_STEPS_PER_PREFILL_CHUNK: usize =
 /// Decode tokens the admission budgets a new session for beyond its prompt
 /// (one capacity step of the caches; they grow on demand past it).
 const ADMIT_GROWTH_TOKENS: usize = 8192;
+
+/// Jobs that may start ahead of the longest held one ([`Held`]) before the
+/// scheduler starts nothing else until that one fits: one full batch.
+const MAX_PASSED: usize = lily::engine::scheduling::DEFAULT_MAX_BATCH;
+
+/// Batched steps in a stretch while a session is being written ahead, so the
+/// next write starts soon after this one ends and not only once a row
+/// finishes.
+const WRITE_AHEAD_STEPS: usize = 64;
 
 // --- bookkeeping (host only, unit-tested) -----------------------------------
 
@@ -124,19 +137,139 @@ pub(super) fn admits(
     rows == 0 || (rows < max_rows && in_flight.saturating_add(estimate) <= budget)
 }
 
+/// Jobs that came out of the channel and did not fit beside the running
+/// rows, oldest first. A later job that fits may start ahead of them, but
+/// only [`MAX_PASSED`] times past the same oldest one: then nothing starts
+/// until it does, so small requests cannot keep a large one waiting forever.
+#[derive(Default)]
+pub(super) struct Held {
+    jobs: VecDeque<Job>,
+    /// Jobs that started ahead of the oldest one.
+    passed: usize,
+}
+
+impl Held {
+    pub(super) fn len(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// Takes the oldest job, whether it fits or not.
+    pub(super) fn pop(&mut self) -> Option<Job> {
+        self.passed = 0;
+        self.jobs.pop_front()
+    }
+
+    /// Whether only the oldest job may start.
+    fn barred(&self) -> bool {
+        !self.jobs.is_empty() && self.passed >= MAX_PASSED
+    }
+
+    /// Takes the oldest job that `fits` and may start now.
+    fn take(&mut self, fits: &dyn Fn(&Job) -> bool) -> Option<Job> {
+        let eligible = if self.barred() { 1 } else { self.jobs.len() };
+        match self.jobs.iter().take(eligible).position(fits)? {
+            0 => self.pop(),
+            later => {
+                self.passed += 1;
+                self.jobs.remove(later)
+            }
+        }
+    }
+
+    /// Drops the jobs whose client left (`cancelled`); returns how many.
+    /// Each job is asked only once: a client can leave at any moment, and
+    /// the count of the oldest job has to go exactly when that job does.
+    fn drop_cancelled(&mut self, mut cancelled: impl FnMut(&Job) -> bool) -> usize {
+        let before = self.jobs.len();
+        let mut oldest = true;
+        let mut oldest_left = false;
+        self.jobs.retain(|job| {
+            let left = cancelled(job);
+            oldest_left |= left && oldest;
+            oldest = false;
+            !left
+        });
+        if oldest_left {
+            self.passed = 0;
+        }
+        before - self.jobs.len()
+    }
+}
+
+impl EngineQueue {
+    /// The next job to start beside the running rows: the oldest that `fits`
+    /// among those held and those in the channel, as [`Held`] allows. Jobs
+    /// that do not fit are held, jobs whose client left are dropped, and
+    /// after a stop request (`stopping`) every job is refused. Without a
+    /// `free_row` the channel is left alone. Control messages before a job
+    /// are consumed as `engine_loop` would.
+    fn next_job(
+        &self,
+        rx: &Receiver<Cmd>,
+        stopping: bool,
+        free_row: bool,
+        fits: &dyn Fn(&Job) -> bool,
+    ) -> Option<Job> {
+        if stopping {
+            refuse_queued(rx, self, 503, "the server is shutting down");
+            return None;
+        }
+        let mut held = self.held();
+        for _ in 0..held.drop_cancelled(|job| job.sink.cancelled()) {
+            self.left();
+        }
+        if !free_row {
+            return None;
+        }
+        if let Some(job) = held.take(fits) {
+            self.left();
+            return Some(job);
+        }
+        while !held.barred() {
+            match rx.try_recv() {
+                Ok(Cmd::Job(job)) if job.sink.cancelled() => self.left(),
+                Ok(Cmd::Job(job)) if fits(&job) => {
+                    self.left();
+                    if held.len() > 0 {
+                        held.passed += 1;
+                    }
+                    return Some(*job);
+                }
+                Ok(Cmd::Job(job)) => held.jobs.push_back(*job),
+                // The GPU is busy: nothing to wake.
+                Ok(Cmd::Arrival) => self.arrival_taken(),
+                Ok(Cmd::Wake) => {}
+                // The engine loop computes its wait from the new values
+                // once the batch is done.
+                Ok(Cmd::Settings) => self.settings_taken(),
+                Err(_) => break,
+            }
+        }
+        None
+    }
+
+    /// Puts back a job that was taken and could not start, as the oldest.
+    fn put_back(&self, job: Job) {
+        self.waiting.fetch_add(1, Ordering::AcqRel);
+        let mut held = self.held();
+        held.jobs.push_front(job);
+        held.passed = 0;
+    }
+}
+
 pub(super) use lily::engine::scheduling::Schedule;
 
 trait ScheduleExt {
     /// Even a single running row gets a bounded turn while a new session
     /// prefills. No admission or unbounded solo decode can interrupt that job.
-    fn next(self, rows: usize, held: bool, prefilling: bool) -> Next;
+    fn next(self, rows: usize, barred: bool, prefilling: bool) -> Next;
 }
 
 impl ScheduleExt for Schedule {
-    fn next(self, rows: usize, held: bool, prefilling: bool) -> Next {
+    fn next(self, rows: usize, barred: bool, prefilling: bool) -> Next {
         match rows {
             0 => Next::Done,
-            1 if !prefilling => Next::Solo { preempt: !held },
+            1 if !prefilling => Next::Solo { preempt: !barred },
             _ if self.rr_reserve.is_some() => Next::Turn,
             _ => Next::Step,
         }
@@ -149,8 +282,8 @@ pub(super) enum Next {
     /// Nothing is running: the batch period is over.
     Done,
     /// One row: the single-session loop, stopped at the next token when a
-    /// job arrives if `preempt` (not while a job is held back for the
-    /// budget, which could not start anyway).
+    /// job arrives if `preempt` (not while a held job bars newer ones from
+    /// starting).
     Solo { preempt: bool },
     /// A bounded turn of the single-session loop, then rotate the row.
     Turn,
@@ -581,6 +714,8 @@ impl<M: LanguageModel> Interleaved<'_, '_, M> {
         );
         self.stats.interleaved_steps += steps;
         self.stats.interleaved_secs += elapsed_secs;
+        // A long prefill outlasts many answers, whose releases evict.
+        engine.write_ahead_beside(self.rows, own_bytes);
     }
 }
 
@@ -939,7 +1074,9 @@ impl<M: LanguageModel> Engine<M> {
     /// Serves `first` and every job that arrives while anything is active,
     /// up to `max_batch` decoding together (see the module docs). Returns the
     /// GPU fault the context recorded, if any; every request still active
-    /// then got a 503, and the engine must be replaced.
+    /// then got a 503, as did `first` if the fault came before it started,
+    /// and the engine must be replaced. Held jobs stay in `queue` for the
+    /// next engine.
     pub(super) fn serve_batched(
         &mut self,
         first: Job,
@@ -950,7 +1087,12 @@ impl<M: LanguageModel> Engine<M> {
         let generator = self.generator.clone();
         let mut rows: Vec<Row<'_, M>> = Vec::with_capacity(self.schedule.max_active);
         let mut slots = Slots::new(self.schedule.max_active);
-        let mut held = Some(first);
+        if self.shutdown.requested() {
+            // The stop came while the engine was reloaded for this job.
+            first.reject(503, "the server is shutting down");
+            return None;
+        }
+        let mut next = Some(first);
         let mut seq = 0u64;
         let neural_active = self.neural_batch_verify_active();
         let mut batch_spec = BatchSpecScheduler::new(
@@ -962,53 +1104,59 @@ impl<M: LanguageModel> Engine<M> {
         let mut prefill_scheduler = std::mem::take(&mut self.prefill_scheduler);
         prefill_scheduler.clear_debt();
         while self.ctx.fault().is_none() {
-            if held.is_none() && rows.len() < self.schedule.max_active {
-                held = self.next_job(rx, queue);
-            }
-            if let Some(job) = held.take() {
-                if self.fits(&job, &rows) {
-                    if !rows.is_empty() && prefill_scheduler.owes_decode() {
-                        // Repay decode debt left by the previous admission's
-                        // tail before starting another prefill, preventing
-                        // back-to-back arrivals from chaining stalls while
-                        // bounding newcomer wait to one decode burst.
-                        let target_steps = prefill_scheduler.decode_steps_for_debt();
-                        let rows_before = rows.len();
-                        let between = Instant::now();
-                        let steps = self.run_interleaved_decode(
-                            &generator,
-                            &mut rows,
-                            &mut slots,
-                            0,
-                            target_steps,
-                        );
-                        let clean_sample = rows.len() == rows_before;
-                        prefill_scheduler.repay_decode_with_sample(
-                            steps,
-                            between.elapsed().as_secs_f64() * 1e3,
-                            clean_sample,
-                        );
-                        prefill_scheduler.clear_debt();
-                        if self.ctx.fault().is_some() {
-                            held = Some(job);
-                            break;
-                        }
-                    }
-                    seq += 1;
-                    self.start_row(
-                        job,
-                        seq,
+            let job = next.take().or_else(|| {
+                queue.next_job(
+                    rx,
+                    self.shutdown.requested(),
+                    rows.len() < self.schedule.max_active,
+                    &|job| self.fits(job, &rows),
+                )
+            });
+            if let Some(job) = job {
+                if !rows.is_empty() && prefill_scheduler.owes_decode() {
+                    // Repay decode debt left by the previous admission's
+                    // tail before starting another prefill, preventing
+                    // back-to-back arrivals from chaining stalls while
+                    // bounding newcomer wait to one decode burst.
+                    let target_steps = prefill_scheduler.decode_steps_for_debt();
+                    let rows_before = rows.len();
+                    let between = Instant::now();
+                    let steps = self.run_interleaved_decode(
                         &generator,
                         &mut rows,
                         &mut slots,
-                        &mut prefill_scheduler,
+                        0,
+                        target_steps,
                     );
-                    continue;
+                    let clean_sample = rows.len() == rows_before;
+                    prefill_scheduler.repay_decode_with_sample(
+                        steps,
+                        between.elapsed().as_secs_f64() * 1e3,
+                        clean_sample,
+                    );
+                    prefill_scheduler.clear_debt();
+                    if self.ctx.fault().is_some() {
+                        queue.put_back(job);
+                        break;
+                    }
                 }
-                held = Some(job);
+                seq += 1;
+                self.start_row(
+                    job,
+                    seq,
+                    &generator,
+                    &mut rows,
+                    &mut slots,
+                    &mut prefill_scheduler,
+                );
+                continue;
             }
             prefill_scheduler.clear_debt();
-            match self.schedule.next(rows.len(), held.is_some(), false) {
+            // Nothing starts now, so what the next evictions need on disk
+            // can be written while the rows decode.
+            self.write_ahead_beside(&rows, 0);
+            let barred = queue.held().barred();
+            match self.schedule.next(rows.len(), barred, false) {
                 Next::Done => break,
                 Next::Solo { preempt } => {
                     self.run_solo(
@@ -1031,12 +1179,11 @@ impl<M: LanguageModel> Engine<M> {
                     );
                 }
                 Next::Step => {
-                    // A stretch of steps until a row finishes or a waiting
-                    // job could be admitted. A job held back for the budget
-                    // cannot start before a row finishes (the sessions in
-                    // flight only grow), and with every row taken none can.
-                    let can_admit =
-                        held.is_none() && rows.len() < self.schedule.max_active;
+                    // A stretch of steps until a row finishes or a new job
+                    // could be admitted. A held job cannot start before a
+                    // row finishes (the sessions in flight only grow), and
+                    // with every row taken none can.
+                    let can_admit = !barred && rows.len() < self.schedule.max_active;
                     let admission = || can_admit && queue.has_waiting();
                     let width = rows.len();
                     let shortest = rows
@@ -1057,14 +1204,14 @@ impl<M: LanguageModel> Engine<M> {
                         BatchMode::ProbePlain | BatchMode::Plain => {
                             let before: usize =
                                 rows.iter().map(|r| r.generated.len()).sum();
+                            let steps = if self.sessions.writing() {
+                                batch_spec.plain_steps().min(WRITE_AHEAD_STEPS)
+                            } else {
+                                batch_spec.plain_steps()
+                            };
                             let t0 = Instant::now();
                             self.step_rows(
-                                &generator,
-                                &mut rows,
-                                &mut slots,
-                                0,
-                                batch_spec.plain_steps(),
-                                &admission,
+                                &generator, &mut rows, &mut slots, 0, steps, &admission,
                             );
                             // A departing row takes its token count with it
                             // and adds answer time to the measurement.
@@ -1103,44 +1250,14 @@ impl<M: LanguageModel> Engine<M> {
             for row in rows.drain(..) {
                 self.fail_row(row, &mut slots, Some(fault), &error);
             }
-            if let Some(job) = held.take() {
-                let mut sink = job.sink;
-                request::answer_failure(
-                    &mut sink,
-                    job.prepared.stream,
-                    Some(fault),
-                    &error,
-                );
+            // The fault was there before the first iteration.
+            if let Some(job) = next.take() {
+                job.fail_unstarted(&self.board, fault, &error);
             }
         }
-        debug_assert!(rows.is_empty() && held.is_none() && slots.in_use() == 0);
+        debug_assert!(rows.is_empty() && next.is_none() && slots.in_use() == 0);
         self.sessions.set_in_flight_bytes(0);
         fault
-    }
-
-    /// The next job in the engine's channel, consuming the control messages
-    /// before it as `engine_loop` would; `None` when there is none. A job
-    /// that arrives after a stop request is refused.
-    fn next_job(&self, rx: &Receiver<Cmd>, queue: &EngineQueue) -> Option<Job> {
-        loop {
-            match rx.try_recv() {
-                Ok(Cmd::Job(job)) => {
-                    queue.left();
-                    if self.shutdown.requested() {
-                        job.reject(503, "the server is shutting down");
-                        continue;
-                    }
-                    return Some(*job);
-                }
-                // The GPU is busy: nothing to wake.
-                Ok(Cmd::Arrival) => queue.arrival_taken(),
-                Ok(Cmd::Wake) => {}
-                // The engine loop computes its wait from the new values
-                // once the batch is done.
-                Ok(Cmd::Settings) => queue.settings_taken(),
-                Err(_) => return None,
-            }
-        }
     }
 
     /// Whether `job` may be admitted beside `rows` (see [`admits`]). Rotating
@@ -1173,6 +1290,14 @@ impl<M: LanguageModel> Engine<M> {
     /// took so far ([`Admitted::bytes`]), or their reserve if larger.
     fn in_flight(rows: &[Row<'_, M>]) -> usize {
         rows.iter().map(|r| r.req.bytes().max(r.reserve)).sum()
+    }
+
+    /// [`Engine::write_ahead`] while `rows` hold their sessions, and
+    /// `extra_in_flight` bytes are a session being admitted. The writer
+    /// thread reads one resident session, which no row has checked out.
+    fn write_ahead_beside(&mut self, rows: &[Row<'_, M>], extra_in_flight: usize) {
+        self.sessions.set_in_flight_bytes(Self::in_flight(rows) + extra_in_flight);
+        self.write_ahead();
     }
 
     /// Measure one turn of every request. Use the same queue rotation as

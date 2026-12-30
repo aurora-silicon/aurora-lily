@@ -69,7 +69,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError,
 };
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
@@ -866,6 +866,23 @@ impl Job {
         sink.send(error_json("server_error", message));
         sink.end();
     }
+
+    /// Answers a request the engine took and could not start because the GPU
+    /// had faulted: the 503 and the failed row a started one gets.
+    fn fail_unstarted(
+        mut self,
+        board: &dashboard::Board,
+        fault: &str,
+        error: &anyhow::Error,
+    ) {
+        board.record(dashboard::failed_row(now_ms(), self.sink.lineage));
+        request::answer_failure(
+            &mut self.sink,
+            self.prepared.stream,
+            Some(fault),
+            error,
+        );
+    }
 }
 
 /// What the HTTP threads (and the stop handler) send the engine thread.
@@ -888,8 +905,13 @@ enum Cmd {
 /// waiting in it, which the channel's capacity no longer does because it
 /// also carries control messages: its capacity is the limit plus one
 /// arrival, one stop wake and one settings nudge, and this counts the jobs.
+/// The batch scheduler takes jobs out of the channel that it cannot start
+/// yet ([`batch::Held`]). They wait here, still counted, so that whoever
+/// refuses the queue or reloads the engine finds them. Only the engine
+/// thread takes that lock.
 struct EngineQueue {
     limit: usize,
+    held: Mutex<batch::Held>,
     waiting: AtomicUsize,
     arrival_pending: AtomicBool,
     settings_pending: AtomicBool,
@@ -899,6 +921,7 @@ impl EngineQueue {
     fn new(limit: usize) -> Self {
         Self {
             limit: limit.max(1),
+            held: Mutex::default(),
             waiting: AtomicUsize::new(0),
             arrival_pending: AtomicBool::new(false),
             settings_pending: AtomicBool::new(false),
@@ -931,7 +954,7 @@ impl EngineQueue {
 
     /// Reserves a place for one job; false when the queue is full. A
     /// reservation is given back by [`Self::left`] once the job is received,
-    /// or when sending it failed.
+    /// or when sending it failed. A job the scheduler holds keeps its place.
     fn admit(&self) -> bool {
         if self.waiting.fetch_add(1, Ordering::AcqRel) < self.limit {
             true
@@ -959,7 +982,11 @@ impl EngineQueue {
     /// Whether a job is waiting in the channel (the batch scheduler's cue to
     /// stop a request decoding alone at its next token and admit the job).
     fn has_waiting(&self) -> bool {
-        self.waiting.load(Ordering::Acquire) > 0
+        self.waiting.load(Ordering::Acquire) > self.held().len()
+    }
+
+    fn held(&self) -> MutexGuard<'_, batch::Held> {
+        self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -969,13 +996,8 @@ impl EngineQueue {
 /// the response has started: a failed write, a reset or a confirmed EOF
 /// flags cancellation for the engine, which stops at the next prefill chunk
 /// or decoded token.
-fn relay(
-    stream: TcpStream,
-    http11: bool,
-    rx: Receiver<Out>,
-    cancelled: Arc<AtomicBool>,
-) {
-    let watched = http::Watched::new(stream, http11, cancelled.clone());
+fn relay(stream: TcpStream, rx: Receiver<Out>, cancelled: Arc<AtomicBool>) {
+    let watched = http::Watched::new(stream, cancelled.clone());
     let (status, content_type) = match rx.recv() {
         Ok(Out::Start { status, content_type }) => (status, content_type),
         // The engine ended the request without a response: the client is
@@ -1617,9 +1639,10 @@ impl<M: LanguageModel> Engine<M> {
         next_id
     }
 
-    /// Between requests: lets the session cache write the next evictions
-    /// ahead (see [`SessionStore::write_ahead`]), and publishes the cache
-    /// when a write started or finished. Returns whether a write is in
+    /// Between requests, and between batched stretches: lets the session
+    /// cache write the next evictions ahead (see
+    /// [`SessionStore::write_ahead`]), and publishes the cache when a write
+    /// started or finished. Returns whether a write is in
     /// flight, which the engine loop then polls for (every 50 ms: unchanged
     /// polls publish nothing).
     fn write_ahead(&mut self) -> bool {
@@ -3155,9 +3178,14 @@ fn engine_loop<M: LanguageModel>(
         // the next one started while the engine is still idle. While the
         // pin is held, the wait also keeps the GPU's residency warm.
         let now = Instant::now();
-        let cmd = match engine.as_ref() {
-            None => recv_keeping_warm(&rx, None, &mut keep_alive, |_| None, || Ok(())),
-            Some(loaded) => {
+        // Jobs held back when a GPU fault ended their batch go first.
+        let held = queue.held().pop();
+        let cmd = match (held, engine.as_ref()) {
+            (Some(job), _) => Ok(Cmd::Job(Box::new(job))),
+            (None, None) => {
+                recv_keeping_warm(&rx, None, &mut keep_alive, |_| None, || Ok(()))
+            }
+            (None, Some(loaded)) => {
                 let writing = loaded.sessions.writing().then_some(WRITE_AHEAD_POLL);
                 let deadline = earliest_deadline(
                     now,
@@ -3315,8 +3343,8 @@ fn nudge_engine(queue: &EngineQueue, jobs: &SyncSender<Cmd>) {
     }
 }
 
-/// Answers every job still in the channel with `status` and skips the
-/// control messages between them; returns how many were refused.
+/// Answers every job still held or in the channel with `status` and skips
+/// the control messages between them; returns how many were refused.
 fn refuse_queued(
     rx: &Receiver<Cmd>,
     queue: &EngineQueue,
@@ -3324,6 +3352,11 @@ fn refuse_queued(
     message: &str,
 ) -> usize {
     let mut refused = 0usize;
+    while let Some(job) = queue.held().pop() {
+        queue.left();
+        job.reject(status, message);
+        refused += 1;
+    }
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
             Cmd::Job(job) => {
@@ -4004,7 +4037,7 @@ fn handle(front: &Front, stream: TcpStream) {
                 return;
             }
             match front.jobs.try_send(Cmd::Job(Box::new(job))) {
-                Ok(()) => relay(stream, request.http11, rx, cancelled),
+                Ok(()) => relay(stream, rx, cancelled),
                 Err(TrySendError::Full(_)) => {
                     queue.left();
                     refuse(
