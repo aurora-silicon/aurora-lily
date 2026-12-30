@@ -44,6 +44,23 @@ fn load(limit: u64, max_seq: usize) -> (MetalContext, Qwen4ExpGraphExec) {
     (ctx, exec)
 }
 
+/// Takes all but 16 MiB of what is free beside the blocks lent, so that KV
+/// caches need one of them back.
+fn fill_beside_blocks(ctx: &MetalContext, lender: &ExpertLender) -> Vec<Tensor> {
+    const STEP: usize = 16 << 20;
+    let before = lender.lent_bytes();
+    assert!(before > 0, "nothing lent");
+    let mut fill = Vec::new();
+    while lender.lent_bytes() == before {
+        lender.make_room(ctx, STEP as u64).expect("make room");
+        fill.push(Tensor::uninit(ctx, &[STEP], DType::I8).expect("fill"));
+    }
+    fill.pop();
+    lender.lend(ctx, 0).expect("lend");
+    assert_eq!(lender.lent_bytes(), before);
+    fill
+}
+
 /// One prompt and a few decoded tokens on each side of a growth step, once with
 /// blocks lent and taken back for the growth, once without any.
 #[test]
@@ -71,22 +88,7 @@ fn a_session_with_lent_layers_grows_and_computes_the_same_bits() {
         assert_eq!(state.capacity, CAPACITY_STEP);
         let before = lender.lent_bytes();
         assert_eq!(before > 0, lend);
-        // Something else takes all but 16 MiB beside the blocks, so that growing
-        // needs one.
-        let filler = lend.then(|| {
-            let take = |bytes: usize| {
-                lender.make_room(&ctx, bytes as u64).expect("make room");
-                Tensor::uninit(&ctx, &[bytes], DType::I8).expect("fill")
-            };
-            let mut fill = Vec::new();
-            while lender.lent_bytes() == before {
-                fill.push(take(16 << 20));
-            }
-            fill.pop();
-            lender.lend(&ctx, 0).expect("lend");
-            assert_eq!(lender.lent_bytes(), before);
-            fill
-        });
+        let filler = lend.then(|| fill_beside_blocks(&ctx, &lender));
         let before = lender.lent_bytes();
         let mut out = vec![first];
         for token in 11..17 {
@@ -123,8 +125,9 @@ fn room_for_a_wide_burst_covers_its_scratch() {
 }
 
 /// Two sessions with a checkpoint each and the scratch of a wide copy burst, of
-/// which the load planned one session and one checkpoint. While a layer has a
-/// block, what is allocated stays within the limit.
+/// which the load planned one session and one checkpoint. With the memory beside
+/// the blocks taken, they need one back. While a layer has a block, what is
+/// allocated stays within the limit.
 #[test]
 #[ignore = "requires LILY_QWEN4_GGUF pointing to a 2-bit Qwen4-35B-A3B GGUF"]
 fn sessions_checkpoints_and_scratch_take_blocks_back_within_the_limit() {
@@ -137,7 +140,7 @@ fn sessions_checkpoints_and_scratch_take_blocks_back_within_the_limit() {
         let (used, lent) = (ctx.current_allocated() as u64, lender.lent_bytes());
         assert!(lent == 0 || used <= LIMIT, "{what}: {used} with {lent} lent");
     };
-    let mut kept = Vec::new();
+    let (mut kept, mut filler, mut lent) = (Vec::new(), Vec::new(), 0);
     for session in 0..2 {
         let mut state = exec.new_state(&ctx, 16).expect("state");
         within("a session");
@@ -145,7 +148,9 @@ fn sessions_checkpoints_and_scratch_take_blocks_back_within_the_limit() {
             .expect("prefill");
         within("a prefill");
         if session == 0 {
-            assert!(lender.lent_bytes() > 0, "nothing lent");
+            filler = fill_beside_blocks(&ctx, &lender);
+            lent = lender.lent_bytes();
+            within("the filler");
         }
         let checkpoint = state.snapshot(&ctx).expect("checkpoint");
         within("a checkpoint");
@@ -159,6 +164,8 @@ fn sessions_checkpoints_and_scratch_take_blocks_back_within_the_limit() {
         assert!(logits.expect("decode").iter().all(|x| x.is_finite()));
         kept.push((state, checkpoint));
     }
+    assert!(lender.lent_bytes() < lent, "no block was taken back");
+    drop(filler);
 }
 
 /// The KV caches grow step by step to the longest context of the load. What is

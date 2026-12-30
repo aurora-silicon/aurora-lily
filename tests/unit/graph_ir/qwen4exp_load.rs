@@ -170,6 +170,13 @@ fn the_raw_key_ring_takes_nothing_from_what_is_lent() {
     }
 }
 
+#[test]
+fn caches_that_do_not_grow_need_no_room() {
+    assert_eq!(kv_growth_bytes(0, 10, 30), 0);
+    assert_eq!(kv_growth_bytes(11, 30, 30), 0);
+    assert_eq!(kv_growth_bytes(11, 10, 30), 11 * 20 + 10);
+}
+
 /// The planned context alone decides whether a block fits. A smaller session
 /// (the ring) can keep a longer prefill chunk above the 32768 tokens the fit
 /// asks for; the chunk's scratch then takes the room of a block.

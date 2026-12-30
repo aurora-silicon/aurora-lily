@@ -376,7 +376,7 @@ fn kv_layer_bytes(
 /// allocates before it frees: they grow one at a time, so what they gain and
 /// one layer as it is now. Both without the raw-key ring, which stays.
 fn kv_growth_bytes(layers: usize, now: usize, then: usize) -> usize {
-    if then <= now { 0 } else { layers * (then - now) + now }
+    if layers == 0 || then <= now { 0 } else { layers * (then - now) + now }
 }
 
 /// Which rows' logits a forward step computes.
