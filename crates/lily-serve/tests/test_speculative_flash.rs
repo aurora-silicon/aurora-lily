@@ -49,6 +49,7 @@ fn run(
         ignore_eos: false,
         drafts,
         thinking: None,
+        constraint: None,
     };
     let g = generator.generate(
         ctx,
@@ -178,6 +179,7 @@ fn persisted_session_continues_like_the_original() -> Result<()> {
         ignore_eos: false,
         drafts: 2,
         thinking: None,
+        constraint: None,
     };
     let expected = generator.generate(
         &ctx,
@@ -307,6 +309,7 @@ fn a_checkpoint_inside_an_entry_longer_than_the_restoring_state_restores_exactly
         ignore_eos: false,
         drafts: 2,
         thinking: None,
+        constraint: None,
     };
     let mut decode = |state: &mut _| {
         generator.generate(
@@ -360,6 +363,7 @@ fn plain_decoding_grows_the_caches_across_a_capacity_step() -> Result<()> {
         ignore_eos: false,
         drafts: 0,
         thinking: None,
+        constraint: None,
     };
     let g = generator.generate(
         &ctx,
@@ -413,6 +417,7 @@ fn decode_checkpoints_change_no_token() -> Result<()> {
             ignore_eos: false,
             drafts,
             thinking: None,
+            constraint: None,
         };
         let mut run = |every: usize| -> Result<_> {
             let mut state = model.new_state(&ctx, capacity)?;
@@ -531,6 +536,7 @@ fn controlled_run_stopping(
         ignore_eos: false,
         drafts,
         thinking,
+        constraint: None,
     };
     let g = generator.generate_checkpointed(
         ctx,

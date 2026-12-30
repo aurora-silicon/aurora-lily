@@ -1,6 +1,8 @@
 //! GPU token sampling: penalties, temperature, top-k / top-p / min-p, and the
 //! draw itself, so pipelined decode never moves logits to the host.
 
+use std::cell::Cell;
+
 use anyhow::{Result, ensure};
 
 use crate::kernels::elementwise::{ARGMAX_GROUPS, argmax_f32, argmax_groups_for};
@@ -29,6 +31,10 @@ pub struct SamplingParams {
     pub frequency_penalty: f32,
     pub repetition_penalty: f32,
     pub seed: u64,
+    /// The draw may only return ids of the mask its [`SamplerScratch`] holds
+    /// ([`SamplerScratch::set_mask`]). Set per draw by [`crate::constraint::arm`],
+    /// never by a request.
+    pub masked: bool,
 }
 
 impl SamplingParams {
@@ -42,6 +48,7 @@ impl SamplingParams {
             frequency_penalty: 0.0,
             repetition_penalty: 1.0,
             seed: 0,
+            masked: false,
         }
     }
 
@@ -154,6 +161,10 @@ pub struct SamplerScratch {
     /// U32 `[LOCAL_GROUPS_MAX * LOCAL_K_MAX]`: the slices' top-k ids of the
     /// two-phase selection.
     local_ids: Tensor,
+    /// U32 `[ceil(V / 32)]`: one bit per id a masked draw may return.
+    mask: Tensor,
+    /// Bits set in `mask`; 0 until the first [`Self::set_mask`].
+    allowed: Cell<usize>,
 }
 
 impl SamplerScratch {
@@ -168,7 +179,27 @@ impl SamplerScratch {
                 &[LOCAL_GROUPS_MAX * LOCAL_K_MAX],
                 DType::U32,
             )?,
+            mask: Tensor::zeros(ctx, &[vocab.div_ceil(32)], DType::U32)?,
+            allowed: Cell::new(0),
         })
+    }
+
+    /// Sets the ids the next masked draw may return: bit `i % 32` of
+    /// `words[i / 32]` allows id `i`. Ids past the end of `words` are
+    /// blocked, bits past the vocabulary are dropped. The GPU must be idle
+    /// on this scratch.
+    ///
+    /// A mask that allows nothing is an error, and leaves the scratch
+    /// refusing masked draws: with every logit at `-inf` the top-k selection
+    /// finds no candidate, takes the id `0xFFFFFFFF` of an empty slot and
+    /// reads the logits 16 GB past their buffer.
+    pub fn set_mask(&self, words: &[u32]) -> Result<()> {
+        self.allowed.set(0);
+        let (bits, allowed) = clip_mask(words, self.vocab());
+        ensure!(allowed > 0, "the token mask allows no token of the vocabulary");
+        self.mask.write_bytes(bytemuck::cast_slice(&bits))?;
+        self.allowed.set(allowed);
+        Ok(())
     }
 
     /// Greedy rows have no histogram updates or draft distribution reads.
@@ -331,14 +362,30 @@ pub fn draft_params(params: &SamplingParams) -> SamplingParams {
         presence_penalty: 0.0,
         frequency_penalty: 0.0,
         repetition_penalty: 1.0,
+        // The mask is the trunk's next draw's, not a proposal's.
+        masked: false,
         ..*params
     }
 }
 
 /// The sampler runs when the draw is not an exact argmax: sampling, or
-/// greedy with penalties (a top-1 draw over the penalised logits).
+/// greedy with penalties or a mask (a top-1 draw over the adjusted logits).
 pub fn samples(params: &SamplingParams) -> bool {
-    !params.is_greedy() || params.uses_penalties()
+    !params.is_greedy() || params.uses_penalties() || params.masked
+}
+
+/// `words` cut or zero-extended to a mask over `vocab` ids, with the number
+/// of ids it allows.
+fn clip_mask(words: &[u32], vocab: usize) -> (Vec<u32>, usize) {
+    let mut bits = words[..words.len().min(vocab.div_ceil(32))].to_vec();
+    bits.resize(vocab.div_ceil(32), 0);
+    if !vocab.is_multiple_of(32)
+        && let Some(last) = bits.last_mut()
+    {
+        *last &= (1 << (vocab % 32)) - 1;
+    }
+    let allowed = bits.iter().map(|w| w.count_ones() as usize).sum();
+    (bits, allowed)
 }
 
 /// What a draw needs beyond the plain kernel.
@@ -366,18 +413,28 @@ fn encode_draw(
     ensure!(scratch.vocab() == v, "sampler scratch sized for a different vocabulary");
     ensure!(out.numel() == 1 && out.dtype() == DType::U32, "out must be U32 [1]");
     params.validate()?;
-    let (temperature, top_k) = params.effective();
+    let (temperature, mut top_k) = params.effective();
+    if params.masked {
+        // No more candidates than allowed ids, and never none (`set_mask`).
+        let allowed = scratch.allowed.get();
+        ensure!(allowed > 0, "masked draw without a token mask");
+        top_k = top_k.min(allowed);
+    }
     let penalties = u32_bytes(usize::from(params.uses_penalties()));
     let pg = prep_groups(ctx);
-    let prepare = ctx.pipeline("sample_prepare_f32", SOURCE, MslVersion::V3_1)?;
+    let prepare =
+        if params.masked { "sample_prepare_masked_f32" } else { "sample_prepare_f32" };
+    let prepare = ctx.pipeline(prepare, SOURCE, MslVersion::V3_1)?;
+    let bindings = [
+        logits.binding(),
+        scratch.adjusted.binding(),
+        scratch.counts.binding(),
+        scratch.maxima.binding(),
+        scratch.mask.binding(),
+    ];
     pass.dispatch_at(
         &prepare,
-        &[
-            logits.binding(),
-            scratch.adjusted.binding(),
-            scratch.counts.binding(),
-            scratch.maxima.binding(),
-        ],
+        &bindings[..if params.masked { 5 } else { 4 }],
         &[
             &f32_bytes(temperature),
             &f32_bytes(params.presence_penalty),
@@ -392,8 +449,13 @@ fn encode_draw(
     pass.level_barrier(&[&scratch.adjusted, &scratch.maxima])?;
     // Two phases for small k (the server's top-k 20): threadgroups each
     // select their slice's top-k, and the draw selects over the union.
+    // Never under a mask: a slice can hold no allowed id, and a selection
+    // over `-inf` alone reads out of bounds (`SamplerScratch::set_mask`).
     let groups = local_groups(ctx);
-    let two_phase = top_k <= LOCAL_K_MAX && v > 4 * groups * top_k && two_phase_on();
+    let two_phase = !params.masked
+        && top_k <= LOCAL_K_MAX
+        && v > 4 * groups * top_k
+        && two_phase_on();
     let (select_v, mapped) = if two_phase {
         let local = ctx.pipeline("sample_local_topk_f32", SOURCE, MslVersion::V3_1)?;
         pass.dispatch_at(

@@ -703,8 +703,15 @@ fn qwen4_medium_effort_keeps_medium_budget_across_cli_request_and_kwargs() {
 
     let prep = |body: serde_json::Value, default_effort: Option<&str>| {
         let req: ChatRequest = serde_json::from_value(body).unwrap();
-        let p = prepare_chat(req, &tok, &make_defaults(default_effort), 4096, &images)
-            .unwrap();
+        let p = prepare_chat(
+            req,
+            &tok,
+            &make_defaults(default_effort),
+            4096,
+            &images,
+            &Grammars::new(&[]),
+        )
+        .unwrap();
         let text = tok.decode(&p.prompt, false).unwrap();
         (p.thinking.budget, text)
     };
@@ -861,7 +868,9 @@ fn empty_stop_strings_are_dropped_on_chat_and_completions() {
             "messages": [{"role": "user", "content": "a"}], "stop": stop,
         }))
         .unwrap();
-        let chat = prepare_chat(chat, &tok, &defaults, 4096, &images).unwrap();
+        let chat =
+            prepare_chat(chat, &tok, &defaults, 4096, &images, &Grammars::new(&[]))
+                .unwrap();
         assert_eq!(chat.stop_strings, expected, "chat {stop}");
         let completion: CompletionRequest =
             serde_json::from_value(serde_json::json!({"prompt": "a", "stop": stop}))
@@ -909,7 +918,16 @@ fn ignore_eos_defaults_to_false_and_propagates_on_chat_and_completions() {
     )
     .unwrap();
     assert!(
-        !prepare_chat(chat_default, &tok, &defaults, 4096, &images).unwrap().ignore_eos
+        !prepare_chat(
+            chat_default,
+            &tok,
+            &defaults,
+            4096,
+            &images,
+            &Grammars::new(&[])
+        )
+        .unwrap()
+        .ignore_eos
     );
 
     let chat_true: ChatRequest = serde_json::from_value(serde_json::json!({
@@ -918,7 +936,9 @@ fn ignore_eos_defaults_to_false_and_propagates_on_chat_and_completions() {
     }))
     .unwrap();
     assert!(
-        prepare_chat(chat_true, &tok, &defaults, 4096, &images).unwrap().ignore_eos
+        prepare_chat(chat_true, &tok, &defaults, 4096, &images, &Grammars::new(&[]))
+            .unwrap()
+            .ignore_eos
     );
 
     let cmpl_default: CompletionRequest =

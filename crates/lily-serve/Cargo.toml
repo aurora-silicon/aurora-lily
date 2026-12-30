@@ -26,6 +26,11 @@ bytemuck = { version = "1.25.0", features = ["extern_crate_alloc"] }
 clap = { version = "4.5.7", features = ["derive"] }
 half = { version = "2.7.1", features = ["bytemuck"] }
 libc = "0.2.189"
+# Grammar masks for `response_format` (`structured`). Default features off:
+# they add `referencing` (remote `$ref`, which a server must not fetch) and
+# the lark and rayon front ends, 13 more crates. `toktrie_hf_tokenizers` would
+# read the vocabulary for it, but links a second copy of `tokenizers`.
+llguidance = { version = "1.11.0", default-features = false, features = ["ahash"] }
 png = { version = "0.18.1", default-features = false }
 rayon = "1.12.0"
 # The dashboard's 7-day history (`recorder`). `bundled` compiles

@@ -1,6 +1,7 @@
 use super::*;
 
 use crate::api::{Defaults, ImagePolicy, prepare_chat};
+use crate::structured::Grammars;
 
 const START: u32 = 1;
 const END: u32 = 2;
@@ -161,6 +162,7 @@ fn requests_match_the_servers_prompts() {
             &defaults,
             1 << 20,
             &ImagePolicy::unavailable("text only"),
+            &Grammars::new(&[]),
         )
         .expect("prepare");
         let mut expected = t.tokens[..p1].to_vec();

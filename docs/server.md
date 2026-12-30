@@ -45,6 +45,22 @@ other OpenAI-compatible servers:
   `EmbeddingGemma 2`) to skip loading vision weights and reject image inputs
   with a clear error. Passing `--no-vision` together with an explicit
   `--vision auto` or `--mmproj` is refused at startup.
+- **Structured output.** `response_format` on chat completions takes `text`,
+  `json_object` and `json_schema` (`json_schema.schema` is the schema and is
+  always enforced; `strict` is not read). The answer is then held to the
+  grammar token by token, after the reasoning block when thinking is on: it
+  is one JSON value and ends where the value ends, so `stop` strings and a
+  short `max_tokens` can still cut it off (`finish_reason` `length`: the JSON
+  is incomplete). Such a request decodes one token at a time, without
+  speculation, and while it runs in a batch the other rows do not speculate
+  either; requests without a format are not affected. The first one builds
+  the vocabulary's token tree (about a second and 100 MB). A 400 is the
+  answer to a schema that does not compile or uses a keyword that cannot be
+  enforced, a remote `$ref`, `tools` or `ignore_eos` in the same request, a
+  model whose reasoning does not end in `</think>` (Gemma 4, Inkling 2,
+  Glimmer, Mistral 5), and `multipleOf` values whose common multiple exceeds
+  10 000 units of their last decimal place, which would take seconds to
+  compile. `0.01`, `0.5` and `1000` are fine, `100003` is not.
 - **Request limits.** A body may take 32 MiB plus 4 MiB for every image of
   the largest size the context holds (288 MiB at the default 131 072 tokens
   and 2 048-token image cap; 32 MiB without a vision tower); bodies held at

@@ -174,6 +174,13 @@ impl ScratchApi for GraphScratchCore {
     fn begin_request(&self) {
         self.sampler.reset_counts();
     }
+
+    fn sampler(&self, slot: CountsSlot) -> Option<&SamplerScratch> {
+        match slot {
+            CountsSlot::Engine => Some(&self.sampler),
+            CountsSlot::Batch(i) => self.session_samplers.get(i),
+        }
+    }
 }
 
 impl BatchScratch for GraphScratchCore {

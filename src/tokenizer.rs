@@ -825,6 +825,43 @@ impl Tokenizer {
         self.inner.get_added_vocabulary().get_added_tokens_decoder().contains_key(&id)
     }
 
+    /// The bytes of every id of a byte-level vocabulary, indexed by id: what
+    /// the tokens of a text concatenate to, a character split between two
+    /// tokens included (which [`Self::decode`] of one id cannot give). Empty
+    /// for an added token (`<|im_end|>`, `</think>`, ...), which is markup
+    /// and not text, and for an id the vocabulary does not use. An error for
+    /// a vocabulary that does not spell bytes the GPT-2 way.
+    pub fn token_bytes(&self) -> Result<Vec<Vec<u8>>> {
+        // Printable Latin-1 stands for itself, every other byte for a
+        // character from U+0100 on, in order.
+        let mut next = 0x100;
+        let mut byte_of = std::collections::HashMap::new();
+        for byte in 0..=255u8 {
+            let own = matches!(byte, 33..=126 | 161..=172 | 174..=255);
+            let c = if own { u32::from(byte) } else { next };
+            next += u32::from(!own);
+            byte_of.insert(char::from_u32(c).context("byte alphabet")?, byte);
+        }
+        let vocab = self.inner.get_vocab(true);
+        let len = vocab.values().max().map_or(0, |&id| id as usize + 1);
+        let mut bytes = vec![Vec::new(); len];
+        for (piece, id) in vocab {
+            if self.is_added(id) {
+                continue;
+            }
+            bytes[id as usize] = piece
+                .chars()
+                .map(|c| byte_of.get(&c).copied())
+                .collect::<Option<_>>()
+                .with_context(|| {
+                    format!(
+                        "token {id} {piece:?} is not spelled in byte-level characters"
+                    )
+                })?;
+        }
+        Ok(bytes)
+    }
+
     fn load_template(
         dir: &Path,
         config: &serde_json::Value,

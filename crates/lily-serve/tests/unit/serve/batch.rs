@@ -164,6 +164,7 @@ fn going_on(pos: usize) -> RowAhead {
         checkpoint_due: false,
         ending: false,
         may_insert: false,
+        constrained: false,
     }
 }
 
@@ -193,9 +194,14 @@ fn any_row_that_needs_the_rest_position_keeps_the_next_step_unparked() {
     let ending = RowAhead { ending: true, ..going_on(100) };
     assert!(!park_next(&[ending, going_on(200)], true, false, false), "row ends");
     let inserting = RowAhead { may_insert: true, ..going_on(300) };
+    let constrained = RowAhead { constrained: true, ..going_on(300) };
     assert!(
         !park_next(&[going_on(100), inserting], true, false, false),
         "a thinking control may insert after or before this draw"
+    );
+    assert!(
+        !park_next(&[going_on(100), constrained], true, false, false),
+        "the next token mask waits for this draw"
     );
 }
 
