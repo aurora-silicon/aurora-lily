@@ -4147,10 +4147,10 @@ fn api_guard(
     // neither header by itself.
     let keyed = gate.api_key.is_some_and(|key| {
         bearer_matches(request.header("Authorization"), key)
-            || (path.starts_with("/v1/messages")
-                && request.header("x-api-key").is_some_and(|given| {
-                    bearer_matches(Some(&format!("Bearer {given}")), key)
-                }))
+            || (matches!(path, "/v1/messages" | "/v1/messages/count_tokens")
+                && request
+                    .header("x-api-key")
+                    .is_some_and(|given| token_matches(given.trim(), key)))
     });
     if gate.loopback_listener
         && !keyed
@@ -4176,6 +4176,14 @@ fn api_guard(
     Ok(())
 }
 
+/// Whether `given` equals `key`, compared in time that does not depend on
+/// where the two differ.
+fn token_matches(given: &str, key: &str) -> bool {
+    let (given, key) = (given.as_bytes(), key.as_bytes());
+    given.len() == key.len()
+        && given.iter().zip(key).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+}
+
 /// Whether `authorization` is `Bearer <key>`, compared in time that does
 /// not depend on where the two differ.
 fn bearer_matches(authorization: Option<&str>, key: &str) -> bool {
@@ -4185,9 +4193,7 @@ fn bearer_matches(authorization: Option<&str>, key: &str) -> bool {
     }) else {
         return false;
     };
-    let (given, key) = (given.as_bytes(), key.as_bytes());
-    given.len() == key.len()
-        && given.iter().zip(key).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    token_matches(given, key)
 }
 
 /// Refuses to serve a bind that is not loopback without an API key: the

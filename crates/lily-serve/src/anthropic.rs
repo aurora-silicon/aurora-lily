@@ -136,6 +136,9 @@ pub fn chat_request(body: &[u8]) -> Result<Value> {
 
     let mut system = String::new();
     for block in blocks(&request["system"])? {
+        if kind_of(&block) != "text" {
+            bail!("unsupported system content block {:?}", kind_of(&block));
+        }
         let text = block["text"].as_str().unwrap_or("");
         if !text.starts_with(ATTRIBUTION) {
             if !system.is_empty() {
@@ -310,7 +313,9 @@ fn message(chat: &Value) -> Value {
     let choice = &chat["choices"][0];
     let said = &choice["message"];
     let mut content = Vec::new();
-    if let Some(thinking) = said["reasoning_content"].as_str() {
+    if let Some(thinking) =
+        said["reasoning_content"].as_str().filter(|thinking| !thinking.is_empty())
+    {
         content.push(
             json!({"type": "thinking", "thinking": thinking, "signature": SIGNATURE}),
         );
@@ -320,11 +325,15 @@ fn message(chat: &Value) -> Value {
     }
     for call in said["tool_calls"].as_array().into_iter().flatten() {
         let arguments = call["function"]["arguments"].as_str().unwrap_or("{}");
+        let input = serde_json::from_str::<Value>(arguments)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({}));
         content.push(json!({
             "type": "tool_use",
             "id": call["id"],
             "name": call["function"]["name"],
-            "input": serde_json::from_str::<Value>(arguments).unwrap_or_else(|_| json!({})),
+            "input": input,
         }));
     }
     json!({
@@ -347,7 +356,7 @@ impl Reply {
             open: None,
             blocks: 0,
             stop_reason: "end_turn",
-            usage: Value::Null,
+            usage: json!({"output_tokens": 0}),
             ended: false,
         }
     }
@@ -393,7 +402,9 @@ impl Reply {
                 }}),
             );
         }
-        if let Some(piece) = delta["reasoning_content"].as_str() {
+        if let Some(piece) =
+            delta["reasoning_content"].as_str().filter(|piece| !piece.is_empty())
+        {
             self.open(
                 &mut out,
                 Block::Thinking,
@@ -409,12 +420,16 @@ impl Reply {
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             let function = &call["function"];
             // A call's first delta names it; any later one only extends it.
-            if let Some(name) = function["name"].as_str() {
+            if let Some(name) =
+                function["name"].as_str().filter(|name| !name.is_empty())
+            {
                 self.close(&mut out);
                 let block = json!({"type": "tool_use", "id": call["id"], "name": name, "input": {}});
                 self.open(&mut out, Block::ToolUse, block);
             }
-            if let Some(arguments) = function["arguments"].as_str() {
+            if self.open == Some(Block::ToolUse)
+                && let Some(arguments) = function["arguments"].as_str()
+            {
                 self.delta(
                     &mut out,
                     json!({"type": "input_json_delta", "partial_json": arguments}),
