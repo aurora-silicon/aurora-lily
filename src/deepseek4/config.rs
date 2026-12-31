@@ -131,7 +131,9 @@ pub struct Config {
     pub eos: u32,
 }
 
-fn default_v4_sources(compress_ratios: &[usize]) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+fn default_v4_sources(
+    compress_ratios: &[usize],
+) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
     let kv_src = compress_ratios
         .iter()
         .enumerate()
@@ -151,7 +153,9 @@ impl Config {
         let variant = match arch {
             ARCH => Variant::V4,
             ARCH_V41 => Variant::V41,
-            other => bail!("GGUF architecture {other:?}, expected {ARCH:?} or {ARCH_V41:?}"),
+            other => {
+                bail!("GGUF architecture {other:?}, expected {ARCH:?} or {ARCH_V41:?}")
+            }
         };
         ensure!(
             g.get(&format!("{arch}.checkpoint_variant")).is_none(),
@@ -195,7 +199,9 @@ impl Config {
                 "layer {il} SwiGLU clamp {v:?} differs from layer 0's {swiglu_limit}"
             );
         }
-        if let Some(Value::Array(sh_clamps)) = g.get(&format!("{arch}.swiglu_clamp_shexp")) {
+        if let Some(Value::Array(sh_clamps)) =
+            g.get(&format!("{arch}.swiglu_clamp_shexp"))
+        {
             ensure!(
                 sh_clamps.len() >= n_layer,
                 "swiglu_clamp_shexp is shorter than the layers"
@@ -233,7 +239,9 @@ impl Config {
             g.str(&format!("{arch}.rope.scaling.type"))? == "yarn",
             "rope scaling is not yarn"
         );
-        let vocab = if let Some(v) = g.get(&format!("{arch}.vocab_size")).and_then(Value::as_u64) {
+        let vocab = if let Some(v) =
+            g.get(&format!("{arch}.vocab_size")).and_then(Value::as_u64)
+        {
             usize::try_from(v).context("vocab_size")?
         } else if let Some(Value::Array(toks)) = g.get("tokenizer.ggml.tokens") {
             toks.len()
@@ -245,168 +253,190 @@ impl Config {
             u32::try_from(v).with_context(|| format!("{k} {v} is not a token id"))
         };
 
-        let (kv_src, topk_src, cand_source_layer, cand_block_size, cand_topk_blocks, engram) =
-            if variant == Variant::V41 {
-                let u_vec = |k: &str| -> Result<Vec<usize>> {
-                    array(k)?
+        let (
+            kv_src,
+            topk_src,
+            cand_source_layer,
+            cand_block_size,
+            cand_topk_blocks,
+            engram,
+        ) = if variant == Variant::V41 {
+            let u_vec = |k: &str| -> Result<Vec<usize>> {
+                array(k)?
+                    .iter()
+                    .map(|v| {
+                        let n =
+                            v.as_u64().with_context(|| format!("{arch}.{k} entry"))?;
+                        usize::try_from(n).with_context(|| format!("{arch}.{k} entry"))
+                    })
+                    .collect()
+            };
+            let kv_sources = u_vec("attention.kv_source_layers")?;
+            let idx_sources = u_vec("attention.indexer.source_layers")?;
+            let mut kv_src = vec![None; n_layer];
+            let mut topk_src = vec![None; n_layer];
+            let mut last_kv: Option<usize> = None;
+            let mut last_idx: Option<usize> = None;
+            for il in 0..n_layer {
+                let ratio = compress_ratios[il];
+                let is_kv = kv_sources.contains(&il);
+                let is_idx = idx_sources.contains(&il);
+                ensure!(
+                    !((is_kv || is_idx) && ratio == 0),
+                    "DeepSeek-V4.1 source layer {il} has compress ratio 0"
+                );
+                if is_kv {
+                    last_kv = Some(il);
+                }
+                if is_idx {
+                    last_idx = Some(il);
+                }
+                if ratio == 0 {
+                    continue;
+                }
+                let (Some(lkv), Some(lidx)) = (last_kv, last_idx) else {
+                    bail!(
+                        "DeepSeek-V4.1 layer {il}: ratio {ratio} without a preceding kv/index source"
+                    );
+                };
+                ensure!(
+                    ratio <= 2
+                        && lidx >= lkv
+                        && compress_ratios[lkv] == ratio
+                        && compress_ratios[lidx] == ratio,
+                    "DeepSeek-V4.1 layer {il}: ratio {ratio} mismatches kv_src={lkv} / topk_src={lidx}"
+                );
+                kv_src[il] = Some(lkv);
+                topk_src[il] = Some(lidx);
+            }
+            let cand_src_i = g
+                .get(&format!("{arch}.attention.indexer.candidate_source_layer"))
+                .and_then(Value::as_i64)
+                .unwrap_or(-1);
+            let (cand_source_layer, cand_block_size, cand_topk_blocks) = if cand_src_i
+                >= 0
+            {
+                let cs =
+                    usize::try_from(cand_src_i).context("candidate_source_layer")?;
+                let bs = u("attention.indexer.candidate_block_size")?;
+                let topk_b = u("attention.indexer.candidate_top_k_blocks")?;
+                ensure!(
+                    cs < n_layer && topk_src[cs] == Some(cs) && bs > 0 && topk_b > 0,
+                    "DeepSeek-V4.1 invalid candidate selection (src={cs}, bs={bs}, topk_blocks={topk_b})"
+                );
+                for il in cs + 1..n_layer {
+                    if topk_src[il] == Some(il) {
+                        ensure!(
+                            compress_ratios[il] == compress_ratios[cs],
+                            "DeepSeek-V4.1 candidate consumer layer {il} ratio {} != source layer {cs} ratio {}",
+                            compress_ratios[il],
+                            compress_ratios[cs]
+                        );
+                    }
+                }
+                (Some(cs), bs, topk_b)
+            } else {
+                (None, 0, 0)
+            };
+            let engram = if let Some(Value::Array(layers_val)) =
+                g.get(&format!("{arch}.ple.layers"))
+            {
+                if layers_val.is_empty() {
+                    None
+                } else {
+                    let layers: Vec<usize> = layers_val
                         .iter()
                         .map(|v| {
-                            let n = v.as_u64().with_context(|| format!("{arch}.{k} entry"))?;
-                            usize::try_from(n).with_context(|| format!("{arch}.{k} entry"))
+                            let l = v.as_u64().context("ple.layers entry")?;
+                            usize::try_from(l).context("ple.layers entry")
                         })
-                        .collect()
-                };
-                let kv_sources = u_vec("attention.kv_source_layers")?;
-                let idx_sources = u_vec("attention.indexer.source_layers")?;
-                let mut kv_src = vec![None; n_layer];
-                let mut topk_src = vec![None; n_layer];
-                let mut last_kv: Option<usize> = None;
-                let mut last_idx: Option<usize> = None;
-                for il in 0..n_layer {
-                    let ratio = compress_ratios[il];
-                    let is_kv = kv_sources.contains(&il);
-                    let is_idx = idx_sources.contains(&il);
-                    ensure!(
-                        !((is_kv || is_idx) && ratio == 0),
-                        "DeepSeek-V4.1 source layer {il} has compress ratio 0"
-                    );
-                    if is_kv {
-                        last_kv = Some(il);
-                    }
-                    if is_idx {
-                        last_idx = Some(il);
-                    }
-                    if ratio == 0 {
-                        continue;
-                    }
-                    let (Some(lkv), Some(lidx)) = (last_kv, last_idx) else {
-                        bail!("DeepSeek-V4.1 layer {il}: ratio {ratio} without a preceding kv/index source");
-                    };
-                    ensure!(
-                        ratio <= 2
-                            && lidx >= lkv
-                            && compress_ratios[lkv] == ratio
-                            && compress_ratios[lidx] == ratio,
-                        "DeepSeek-V4.1 layer {il}: ratio {ratio} mismatches kv_src={lkv} / topk_src={lidx}"
-                    );
-                    kv_src[il] = Some(lkv);
-                    topk_src[il] = Some(lidx);
-                }
-                let cand_src_i = g
-                    .get(&format!("{arch}.attention.indexer.candidate_source_layer"))
-                    .and_then(Value::as_i64)
-                    .unwrap_or(-1);
-                let (cand_source_layer, cand_block_size, cand_topk_blocks) = if cand_src_i >= 0 {
-                    let cs = usize::try_from(cand_src_i).context("candidate_source_layer")?;
-                    let bs = u("attention.indexer.candidate_block_size")?;
-                    let topk_b = u("attention.indexer.candidate_top_k_blocks")?;
-                    ensure!(
-                        cs < n_layer && topk_src[cs] == Some(cs) && bs > 0 && topk_b > 0,
-                        "DeepSeek-V4.1 invalid candidate selection (src={cs}, bs={bs}, topk_blocks={topk_b})"
-                    );
-                    for il in cs + 1..n_layer {
-                        if topk_src[il] == Some(il) {
-                            ensure!(
-                                compress_ratios[il] == compress_ratios[cs],
-                                "DeepSeek-V4.1 candidate consumer layer {il} ratio {} != source layer {cs} ratio {}",
-                                compress_ratios[il],
-                                compress_ratios[cs]
-                            );
-                        }
-                    }
-                    (Some(cs), bs, topk_b)
-                } else {
-                    (None, 0, 0)
-                };
-                let engram = if let Some(Value::Array(layers_val)) = g.get(&format!("{arch}.ple.layers")) {
-                    if layers_val.is_empty() {
-                        None
-                    } else {
-                        let layers: Vec<usize> = layers_val
-                            .iter()
-                            .map(|v| {
-                                let l = v.as_u64().context("ple.layers entry")?;
-                                usize::try_from(l).context("ple.layers entry")
-                            })
-                            .collect::<Result<_>>()?;
-                        let ngram_size = u("ple.ngram_size")?;
-                        let heads_per_ngram = u("ple.heads_per_ngram")?;
-                        let head_dim = u("embedding_length_per_layer_input")?;
-                        let multipliers: Vec<u64> = array("ple.layer_multipliers")?
-                            .iter()
-                            .map(|v| v.as_u64().context("ple.layer_multipliers entry"))
-                            .collect::<Result<_>>()?;
-                        let head_offsets: Vec<u32> = array("ple.head_offsets")?
-                            .iter()
-                            .map(|v| {
-                                let n = v.as_u64().context("ple.head_offsets entry")?;
-                                u32::try_from(n).context("ple.head_offsets entry")
-                            })
-                            .collect::<Result<_>>()?;
-                        let head_vocab_sizes: Vec<u32> = array("ple.head_vocab_sizes")?
-                            .iter()
-                            .map(|v| {
-                                let n = v.as_u64().context("ple.head_vocab_sizes entry")?;
-                                u32::try_from(n).context("ple.head_vocab_sizes entry")
-                            })
-                            .collect::<Result<_>>()?;
-                        let pad_token_id = u32::try_from(g.u64(&format!("{arch}.engram.pad_token_id"))?)
+                        .collect::<Result<_>>()?;
+                    let ngram_size = u("ple.ngram_size")?;
+                    let heads_per_ngram = u("ple.heads_per_ngram")?;
+                    let head_dim = u("embedding_length_per_layer_input")?;
+                    let multipliers: Vec<u64> = array("ple.layer_multipliers")?
+                        .iter()
+                        .map(|v| v.as_u64().context("ple.layer_multipliers entry"))
+                        .collect::<Result<_>>()?;
+                    let head_offsets: Vec<u32> = array("ple.head_offsets")?
+                        .iter()
+                        .map(|v| {
+                            let n = v.as_u64().context("ple.head_offsets entry")?;
+                            u32::try_from(n).context("ple.head_offsets entry")
+                        })
+                        .collect::<Result<_>>()?;
+                    let head_vocab_sizes: Vec<u32> = array("ple.head_vocab_sizes")?
+                        .iter()
+                        .map(|v| {
+                            let n = v.as_u64().context("ple.head_vocab_sizes entry")?;
+                            u32::try_from(n).context("ple.head_vocab_sizes entry")
+                        })
+                        .collect::<Result<_>>()?;
+                    let pad_token_id =
+                        u32::try_from(g.u64(&format!("{arch}.engram.pad_token_id"))?)
                             .context("engram.pad_token_id")?;
-                        let token_map: Vec<i32> = array("engram.token_map")?
-                            .iter()
-                            .map(|v| {
-                                let n = v.as_i64().context("engram.token_map entry")?;
-                                i32::try_from(n).context("engram.token_map entry")
-                            })
-                            .collect::<Result<_>>()?;
-                        let n_e = layers.len();
-                        let n_cols = ngram_size.saturating_sub(1) * heads_per_ngram;
-                        ensure!(
-                            ngram_size >= 2
-                                && ngram_size <= 8
-                                && n_cols > 0
-                                && head_dim > 0
-                                && multipliers.len() == n_e * ngram_size
-                                && head_offsets.len() == n_e * n_cols
-                                && head_vocab_sizes.len() == n_e * n_cols
-                                && (pad_token_id as usize) < token_map.len()
-                                && token_map[pad_token_id as usize] >= 0,
-                            "DeepSeek-V4.1 engram metadata is inconsistent"
-                        );
-                        for (idx, &l) in layers.iter().enumerate() {
-                            ensure!(
-                                l < n_layer && (idx == 0 || l > layers[idx - 1]),
-                                "DeepSeek-V4.1 engram layer {l} out of range or out of order"
-                            );
-                        }
-                        for (c, (&off, &prime)) in
-                            head_offsets.iter().zip(&head_vocab_sizes).enumerate()
-                        {
-                            ensure!(
-                                prime >= 2 && u64::from(off) + u64::from(prime) <= i32::MAX as u64,
-                                "DeepSeek-V4.1 engram head {c} bucket range invalid"
-                            );
-                        }
-                        Some(EngramConfig {
-                            layers,
-                            ngram_size,
-                            heads_per_ngram,
-                            head_dim,
-                            multipliers,
-                            head_offsets,
-                            head_vocab_sizes,
-                            pad_token_id,
-                            token_map,
+                    let token_map: Vec<i32> = array("engram.token_map")?
+                        .iter()
+                        .map(|v| {
+                            let n = v.as_i64().context("engram.token_map entry")?;
+                            i32::try_from(n).context("engram.token_map entry")
                         })
+                        .collect::<Result<_>>()?;
+                    let n_e = layers.len();
+                    let n_cols = ngram_size.saturating_sub(1) * heads_per_ngram;
+                    ensure!(
+                        (2..=8).contains(&ngram_size)
+                            && n_cols > 0
+                            && head_dim > 0
+                            && multipliers.len() == n_e * ngram_size
+                            && head_offsets.len() == n_e * n_cols
+                            && head_vocab_sizes.len() == n_e * n_cols
+                            && (pad_token_id as usize) < token_map.len()
+                            && token_map[pad_token_id as usize] >= 0,
+                        "DeepSeek-V4.1 engram metadata is inconsistent"
+                    );
+                    for (idx, &l) in layers.iter().enumerate() {
+                        ensure!(
+                            l < n_layer && (idx == 0 || l > layers[idx - 1]),
+                            "DeepSeek-V4.1 engram layer {l} out of range or out of order"
+                        );
                     }
-                } else {
-                    None
-                };
-                (kv_src, topk_src, cand_source_layer, cand_block_size, cand_topk_blocks, engram)
+                    for (c, (&off, &prime)) in
+                        head_offsets.iter().zip(&head_vocab_sizes).enumerate()
+                    {
+                        ensure!(
+                            prime >= 2
+                                && u64::from(off) + u64::from(prime) <= i32::MAX as u64,
+                            "DeepSeek-V4.1 engram head {c} bucket range invalid"
+                        );
+                    }
+                    Some(EngramConfig {
+                        layers,
+                        ngram_size,
+                        heads_per_ngram,
+                        head_dim,
+                        multipliers,
+                        head_offsets,
+                        head_vocab_sizes,
+                        pad_token_id,
+                        token_map,
+                    })
+                }
             } else {
-                let (kv_src, topk_src) = default_v4_sources(&compress_ratios);
-                (kv_src, topk_src, None, 0, 0, None)
+                None
             };
+            (
+                kv_src,
+                topk_src,
+                cand_source_layer,
+                cand_block_size,
+                cand_topk_blocks,
+                engram,
+            )
+        } else {
+            let (kv_src, topk_src) = default_v4_sources(&compress_ratios);
+            (kv_src, topk_src, None, 0, 0, None)
+        };
 
         let c = Self {
             variant,
@@ -863,7 +893,11 @@ impl Config {
             self.ff_expert,
             self.hidden
         );
-        ensure!(self.sinkhorn_iters >= 1, "Sinkhorn iterations {}", self.sinkhorn_iters);
+        ensure!(
+            self.sinkhorn_iters >= 1,
+            "Sinkhorn iterations {}",
+            self.sinkhorn_iters
+        );
         ensure!(
             self.compress_ratios.len() == self.n_layer
                 && self.kv_src.len() == self.n_layer

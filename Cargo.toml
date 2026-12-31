@@ -31,6 +31,10 @@ name = "lily-bench"
 path = "src/bin/lily-bench.rs"
 
 [[bin]]
+name = "lily-transcribe"
+path = "src/bin/lily-transcribe.rs"
+
+[[bin]]
 name = "lily-probe"
 path = "src/bin/lily-probe.rs"
 
@@ -103,6 +107,12 @@ lily-gguf-tables = { path = "crates/lily-gguf-tables" }
 # Stop-signal handling (`pthread_sigmask`/`sigwait`), `getpwuid_r`, `statvfs`,
 # `posix_fadvise`, `setpriority`, and `mmap` helpers.
 libc = "0.2.189"
+# FLAC and MP3 uploads of the Nemotron Transcribe API
+# (`src/nemotron_transcribe/audio.rs`; WAV is parsed by hand to reproduce
+# NeMo-Speech.cpp's integer mixdown). Symphonia is pure Rust, maintained, and
+# with the defaults off pulls only its core plus the two bundles: no Ogg,
+# MP4, AAC or Vorbis, which the reference rejects (422) as well.
+symphonia = { version = "0.5.4", default-features = false, features = ["flac", "mp3"] }
 
 [dev-dependencies]
 rand = { version = "0.8.5", features = ["small_rng"] }

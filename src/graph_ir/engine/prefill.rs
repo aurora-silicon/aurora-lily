@@ -595,6 +595,74 @@ impl Prefill for GraphModel {
                 GraphStateInner::Glimmer(st),
                 GraphScratchInner::Glimmer(sc),
             ) => exec.prefill_until_media(ctx, st, sc, tokens, media, stop),
+            (
+                GraphBackend::Generic(graph),
+                GraphStateInner::Generic(gst),
+                GraphScratchInner::Generic(gsc),
+            ) => {
+                // Soft-token rows (Nemotron Transcribe's speech embeddings):
+                // every chunk's overlap with a span replaces the looked-up
+                // rows of its placeholder tokens (`ExecScratch::media_rows`).
+                ensure!(!tokens.is_empty(), "empty graph_ir prefill");
+                ensure!(
+                    (!graph.has_mtp() || graph.has_nemotron_mtp())
+                        && !graph.has_dflash2(),
+                    "soft-token prefill with a draft head is not implemented"
+                );
+                let vocab = self.vocab_size();
+                for &tok in tokens {
+                    ensure!(
+                        (tok as usize) < vocab,
+                        "token id {tok} out of vocab {vocab}"
+                    );
+                }
+                let h = graph.spec.dims.hidden_size;
+                for (span, rows) in media {
+                    ensure!(
+                        rows.len() == span.len * h,
+                        "media span of {} rows carries {} values",
+                        span.len,
+                        rows.len()
+                    );
+                }
+                let st = &mut gst.core;
+                st.ensure_capacity(ctx, st.pos() + tokens.len())?;
+                let exec = gsc.exec.get_mut();
+                exec.ensure_splits(ctx, graph, st.capacity())?;
+                let chunk_cap = self.prefill_chunk.min(exec.max_m());
+                let logits_view = gsc.core.logits.view(0, &[1, vocab])?;
+                prefill::chunks(tokens, chunk_cap, stop, |part, _last| {
+                    let pos0 = st.pos();
+                    let end = pos0 + part.len();
+                    let mut rows = Vec::new();
+                    for (span, data) in media {
+                        let (a, b) = (span.start.max(pos0), span.end().min(end));
+                        if a < b {
+                            let src = &data[(a - span.start) * h..(b - span.start) * h];
+                            rows.push((
+                                a - pos0,
+                                Tensor::from_f32_as_bf16(ctx, src, &[b - a, h])?,
+                            ));
+                        }
+                    }
+                    *exec.media_rows.borrow_mut() = rows;
+                    let res = if graph.has_nemotron_mtp() {
+                        graph.prefill_mtp_chunk(
+                            ctx,
+                            st,
+                            exec,
+                            &logits_view,
+                            &mut gst.spec,
+                            gsc.spec.get_mut(),
+                            part,
+                        )
+                    } else {
+                        graph.forward_chunk(ctx, st, exec, &logits_view, part, false)
+                    };
+                    exec.media_rows.borrow_mut().clear();
+                    res
+                })
+            }
             _ => bail!("this model has no multimodal prefill"),
         }
     }

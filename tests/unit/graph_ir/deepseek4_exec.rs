@@ -97,9 +97,7 @@ fn v41_engram_snapshot_round_trip_preserves_history() {
 
     let mut restored_state =
         Ds4GraphState::new(&ctx, &cfg, 32, 32).expect("restored state");
-    restored_state
-        .restore(&ctx, &restored_snap)
-        .expect("restore");
+    restored_state.restore(&ctx, &restored_snap).expect("restore");
     assert_eq!(restored_state.pos, prefix.len());
     assert_eq!(restored_state.engram_hist, vec![101, 202, 303]);
 
@@ -137,7 +135,9 @@ fn v41_engram_snapshot_round_trip_preserves_history() {
     let no_eg_layout = no_eg_state.live_layout().expect("no-engram live_layout");
     let mut no_eg_bytes = Vec::new();
     // SAFETY: `no_eg_state` stays alive and idle for the duration of `write_layout`.
-    unsafe { write_layout(&no_eg_layout, &mut no_eg_bytes, None).expect("write no-eg") };
+    unsafe {
+        write_layout(&no_eg_layout, &mut no_eg_bytes, None).expect("write no-eg")
+    };
     assert_eq!(no_eg_bytes.len() + 3 * 4, snap_bytes.len());
     let no_eg_restored =
         read_snapshot_for_cfg(&ctx, &v41_no_engram, &mut Cursor::new(&no_eg_bytes))
@@ -151,8 +151,7 @@ fn v41_engram_snapshot_round_trip_preserves_history() {
     let mut v4_bytes = Vec::new();
     // SAFETY: `v4_state` stays alive and idle for the duration of `write_layout`.
     unsafe { write_layout(&v4_layout, &mut v4_bytes, None).expect("write v4") };
-    let v4_restored =
-        read_snapshot_for_cfg(&ctx, &v4_cfg, &mut Cursor::new(&v4_bytes))
-            .expect("read v4 snapshot");
+    let v4_restored = read_snapshot_for_cfg(&ctx, &v4_cfg, &mut Cursor::new(&v4_bytes))
+        .expect("read v4 snapshot");
     assert!(v4_restored.engram_hist.is_empty());
 }

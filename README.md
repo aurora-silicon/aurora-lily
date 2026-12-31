@@ -3,11 +3,15 @@
 Fast local inference of mixture-of-experts, hybrid language models, and
 multimodal embedding models on Apple Silicon running Linux. lily is a compact
 inference server with hand-written GPU kernels; this fork runs it on Linux
-through Vulkan (Mesa's Borealis driver) and serves twelve model families, from a
+through Vulkan (Mesa's Borealis driver) on machines ranging from a
 16 GB laptop to a 128 GB workstation. The server is OpenAI-compatible
 (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`,
 tools, `reasoning_content`, streaming) and is used daily as a coding-agent
 backend.
+
+For offline transcription, speaker labels, word times and translation, see
+[Nemotron 3.5 Transcribe](docs/nemotron-transcribe.md). Its dedicated server
+accepts multipart audio and chat requests with `input_audio`.
 
 | Memory | Model                        | Weights                              | Speculative drafts            |
 |--------|------------------------------|--------------------------------------|-------------------------------|

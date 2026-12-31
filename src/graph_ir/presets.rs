@@ -169,6 +169,9 @@ pub fn mistral5_nano_spec() -> ModelGraphSpec {
             situ: false,
             concurrent_shortcut: true,
             routed_scaling_factor: Some(3.16),
+            relu2: false,
+            sigmoid_router: false,
+            router_bias: None,
         });
         push_wr_read(ops, "ffn", "ffn_in");
         ops.push(GraphOp::Linear {
@@ -299,6 +302,7 @@ pub fn mistral5_nano_spec() -> ModelGraphSpec {
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         stream_topology: StreamTopology::WideResidual { streams, fp32_block0: true },
         skip_prefixes: vec!["mtp_layers.".into(), "mtp_".into()],
@@ -511,6 +515,9 @@ pub fn qwen36_mlx_spec_from_config(
                 situ: false,
                 concurrent_shortcut: false,
                 routed_scaling_factor: None,
+                relu2: false,
+                sigmoid_router: false,
+                router_bias: None,
             });
         } else {
             ops.push(GraphOp::Linear {
@@ -715,6 +722,7 @@ pub fn qwen36_mlx_spec_from_config(
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         skip_prefixes: QWEN36_MLX_SKIP_PREFIXES
             .iter()
@@ -825,6 +833,9 @@ fn qwen36_spec_inner(
                 situ: false,
                 concurrent_shortcut: false,
                 routed_scaling_factor: None,
+                relu2: false,
+                sigmoid_router: false,
+                router_bias: None,
             });
         } else {
             ops.push(GraphOp::Linear {
@@ -1036,9 +1047,196 @@ fn qwen36_spec_inner(
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         stream_topology: StreamTopology::SingleStream,
         skip_prefixes: vec![],
+        layer_templates,
+        layer_schedule,
+    }
+}
+
+/// Builds a [`ModelGraphSpec`] from a Nemotron-H GGUF
+/// [`crate::nemotron_h::Config`] (`nemotron_h_moe`, llama.cpp tensor names).
+///
+/// Every block is `x += mixer(rmsnorm(x, attn_norm))` with one of three
+/// templates: `mamba` ([`GraphOp::Mamba2Block`]), `moe` (ungated ReLU² routed
+/// experts with sigmoid routing, the `exp_probs_b` selection bias, the
+/// renormalized weights scaled by `expert_weights_scale`, and one ungated
+/// shared expert) and `attn` (GQA with no positional encoding: Nemotron-H's
+/// attention layers have no RoPE). Optional MTP runs separately from the trunk.
+pub fn nemotron_h_spec_from_config(cfg: &crate::nemotron_h::Config) -> ModelGraphSpec {
+    use crate::nemotron_h::LayerKind;
+    let h = cfg.hidden;
+    let eps = cfg.rms_eps;
+    let nq = cfg.n_head;
+    let nkv = cfg.n_head_kv.max(1);
+    let hd = cfg.head_dim;
+    let norm = || GraphOp::RmsNorm {
+        input: "x".into(),
+        output: "h".into(),
+        weight: "blk.{layer}.attn_norm.weight".into(),
+        eps,
+        zero_centered: false,
+    };
+    let add = |b: &str| GraphOp::Add { a: "x".into(), b: b.into(), output: "x".into() };
+    let mamba_ops = vec![
+        norm(),
+        GraphOp::Mamba2Block {
+            input: "h".into(),
+            output: "mix".into(),
+            in_weight: "blk.{layer}.ssm_in".into(),
+            conv_weight: "blk.{layer}.ssm_conv1d.weight".into(),
+            conv_bias: "blk.{layer}.ssm_conv1d.bias".into(),
+            ssm_a: "blk.{layer}.ssm_a".into(),
+            ssm_d: "blk.{layer}.ssm_d".into(),
+            dt_bias: "blk.{layer}.ssm_dt.bias".into(),
+            norm_weight: "blk.{layer}.ssm_norm.weight".into(),
+            out_weight: "blk.{layer}.ssm_out".into(),
+            heads: cfg.ssm_heads,
+            head_dim: cfg.ssm_head_dim,
+            groups: cfg.ssm_groups,
+            state_size: cfg.ssm_state,
+            conv_kernel: cfg.ssm_conv,
+            eps,
+        },
+        add("mix"),
+    ];
+    let shared = cfg.ff_shared > 0;
+    let moe_ops = vec![
+        norm(),
+        GraphOp::MoeBlock {
+            input: "h".into(),
+            output: "mix".into(),
+            router_weight: "blk.{layer}.ffn_gate_inp".into(),
+            gate_weight: String::new(),
+            up_weight: "blk.{layer}.ffn_up_exps".into(),
+            gate_up_weight: None,
+            down_weight: "blk.{layer}.ffn_down_exps".into(),
+            num_experts: cfg.n_expert,
+            top_k: cfg.n_expert_used,
+            intermediate_size: cfg.ff_expert,
+            norm_topk_prob: cfg.expert_norm,
+            gelu: false,
+            router_scale_weight: None,
+            expert_scale_weight: None,
+            shared_gate_weight: None,
+            shared_up_weight: shared.then(|| "blk.{layer}.ffn_up_shexp".into()),
+            shared_down_weight: shared.then(|| "blk.{layer}.ffn_down_shexp".into()),
+            shared_expert_gate: None,
+            situ: false,
+            concurrent_shortcut: false,
+            routed_scaling_factor: (cfg.expert_scale != 1.0)
+                .then_some(cfg.expert_scale),
+            relu2: true,
+            sigmoid_router: true,
+            router_bias: Some("blk.{layer}.exp_probs_b.bias".into()),
+        },
+        add("mix"),
+    ];
+    let attn_ops = vec![
+        norm(),
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "q".into(),
+            weight: "blk.{layer}.attn_q".into(),
+            bias: None,
+            out_features: nq * hd,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "k".into(),
+            weight: "blk.{layer}.attn_k".into(),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        },
+        GraphOp::Linear {
+            input: "h".into(),
+            output: "v".into(),
+            weight: "blk.{layer}.attn_v".into(),
+            bias: None,
+            out_features: nkv * hd,
+            in_features: h,
+        },
+        GraphOp::GqaAttention {
+            q: "q".into(),
+            k: "k".into(),
+            v: "v".into(),
+            output: "attn".into(),
+            num_q_heads: nq,
+            num_kv_heads: nkv,
+            head_dim: hd,
+            scale: None,
+            sliding_window: None,
+            logit_softcap: None,
+            gate: None,
+            kv_source_layer: None,
+            rel_pos: false,
+            zero_sink: false,
+            l2_clip: None,
+            log_tau: false,
+        },
+        GraphOp::Linear {
+            input: "attn".into(),
+            output: "o".into(),
+            weight: "blk.{layer}.attn_output".into(),
+            bias: None,
+            out_features: h,
+            in_features: nq * hd,
+        },
+        add("o"),
+    ];
+    let mut layer_templates = BTreeMap::new();
+    let mut layer_schedule = Vec::with_capacity(cfg.n_layer);
+    for kind in &cfg.kinds {
+        let (name, ops) = match kind {
+            LayerKind::Mamba => ("mamba", &mamba_ops),
+            LayerKind::Moe => ("moe", &moe_ops),
+            LayerKind::Attention => ("attn", &attn_ops),
+        };
+        layer_templates.entry(name.to_string()).or_insert_with(|| ops.clone());
+        layer_schedule.push(name.to_string());
+    }
+    ModelGraphSpec {
+        schema_version: SCHEMA_VERSION,
+        name: format!("{}-graph", crate::nemotron_h::ARCH),
+        arch_family: crate::nemotron_h::ARCH.into(),
+        dims: ModelDims {
+            vocab_size: cfg.vocab,
+            hidden_size: h,
+            num_layers: cfg.n_layer,
+            num_attention_heads: nq,
+            num_key_value_heads: nkv,
+            head_dim: hd,
+            intermediate_size: cfg.ff_expert,
+            rms_norm_eps: eps,
+            max_position_embeddings: cfg.context_length,
+            eos_token_ids: vec![cfg.eos],
+            tie_word_embeddings: false,
+        },
+        // Unused: no layer applies RoPE.
+        rope: RopeSpec {
+            theta: 10_000.0,
+            partial_rotary_factor: 1.0,
+            traditional: false,
+        },
+        embeddings: EmbeddingsSpec {
+            embed_tokens: "token_embd".into(),
+            final_norm: "output_norm.weight".into(),
+            final_norm_zero_centered: false,
+            lm_head: Some("output".into()),
+            logit_scale: None,
+            logit_softcap: None,
+            embed_scale: None,
+            embed_norm_eps: None,
+            logits_bf16: false,
+        },
+        stream_topology: StreamTopology::SingleStream,
+        skip_prefixes: (cfg.n_layer..cfg.n_layer + cfg.n_mtp)
+            .map(|il| format!("blk.{il}."))
+            .collect(),
         layer_templates,
         layer_schedule,
     }
@@ -1310,6 +1508,9 @@ fn gemma4_spec_inner(
                 situ: false,
                 concurrent_shortcut: false,
                 routed_scaling_factor: None,
+                relu2: false,
+                sigmoid_router: false,
+                router_bias: None,
             });
             ops.push(GraphOp::RmsNorm {
                 input: "m2".into(),
@@ -1393,6 +1594,7 @@ fn gemma4_spec_inner(
             logit_softcap: (cfg.softcap > 0.0).then_some(cfg.softcap),
             embed_scale: Some((h as f32).sqrt()),
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         stream_topology: StreamTopology::SingleStream,
         skip_prefixes: vec![],
@@ -1623,6 +1825,7 @@ pub fn glimmer_spec_from_dims(
             logit_softcap: Some(20.0),
             embed_scale: None,
             embed_norm_eps: Some(eps),
+            logits_bf16: false,
         },
         stream_topology: StreamTopology::SingleStream,
         skip_prefixes: vec![],
@@ -1820,6 +2023,9 @@ pub fn glm53_spec_from_config(cfg: &crate::glm53::config::Config) -> ModelGraphS
                 situ: false,
                 concurrent_shortcut: false,
                 routed_scaling_factor: Some(cfg.expert_weight_scale),
+                relu2: false,
+                sigmoid_router: false,
+                router_bias: None,
             });
         } else {
             ops.push(GraphOp::Linear {
@@ -1925,6 +2131,7 @@ pub fn glm53_spec_from_config(cfg: &crate::glm53::config::Config) -> ModelGraphS
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         stream_topology: StreamTopology::HyperConnect { streams: cfg.n_hc },
         skip_prefixes,
@@ -2087,6 +2294,9 @@ pub fn deepseek4_spec_from_config(
                 situ: false,
                 concurrent_shortcut: false,
                 routed_scaling_factor: Some(cfg.expert_weight_scale),
+                relu2: false,
+                sigmoid_router: false,
+                router_bias: None,
             },
             GraphOp::HyperConnect {
                 kind: HcOpKind::Inject,
@@ -2157,6 +2367,7 @@ pub fn deepseek4_spec_from_config(
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         stream_topology: StreamTopology::HyperConnect { streams: cfg.n_hc },
         skip_prefixes: vec![],
@@ -2238,6 +2449,9 @@ pub fn qwen4exp_spec_from_config(
         situ: false,
         concurrent_shortcut: false,
         routed_scaling_factor: None,
+        relu2: false,
+        sigmoid_router: false,
+        router_bias: None,
     };
     let make_ple_op =
         |ple: &crate::qwen4exp::config::PleConfig| GraphOp::PerLayerEmbedding {
@@ -2372,6 +2586,7 @@ pub fn qwen4exp_spec_from_config(
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         stream_topology: StreamTopology::HyperConnect { streams: cfg.hc_count },
         skip_prefixes: vec![],
@@ -2562,6 +2777,9 @@ pub fn inkling2_spec_from_config(
             situ: true,
             concurrent_shortcut: false,
             routed_scaling_factor: Some(cfg.route_scale),
+            relu2: false,
+            sigmoid_router: false,
+            router_bias: None,
         });
         ops.push(GraphOp::ShortConv {
             input: "ffn_out".into(),
@@ -2626,6 +2844,7 @@ pub fn inkling2_spec_from_config(
                 .then_some(cfg.final_logit_softcapping),
             embed_scale: None,
             embed_norm_eps: Some(eps),
+            logits_bf16: false,
         },
         stream_topology: StreamTopology::LoopAttnRes { num_blocks, visit_schedule },
         skip_prefixes: vec![],
@@ -2735,6 +2954,7 @@ pub fn example_squared_relu_spec() -> ModelGraphSpec {
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         skip_prefixes: vec![],
         stream_topology: StreamTopology::SingleStream,

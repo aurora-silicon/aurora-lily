@@ -1,0 +1,350 @@
+#version 460
+// Mamba-2 mixer and Nemotron-H routing kernels (src/kernels/mamba2.rs,
+// docs/nemotron-h.md). Each kernel is checked against the f32 CPU reference
+// in tests/support/cpu_ref.rs (tests/unit/mamba2.rs).
+#define LILY_BF16_BITS
+#include "common.glsl"
+
+// ---------------------------------------------------------------------------
+// mamba2_conv: causal depthwise conv over the xBC channels of the input
+// projection, with bias and SiLU. Token t reads the previous K - 1 inputs,
+// those before the chunk from the per-channel window, so every (t, c) is
+// independent: one thread each.
+// out[t][c] = silu(b[c] + sum_{j<K-1} in(t - K + 1 + j) * w[c][j] + x[t][c] * w[c][K-1]),
+// in(s) = x[s][c] for s >= 0, win[c][K - 1 + s] before the chunk.
+// mamba2_conv_window then advances the window to the chunk's last K - 1
+// inputs (a pass of its own: the conv reads the old window).
+// Grid::Threads (C, m) / (C).
+// Buffers: 0 proj bf16 [m][P] (xBC at column off), 1 w f32 [C][K],
+// 2 b f32 [C], 3 win f32 [C][K-1], 4 out f32 [m][C] (conv only).
+// Params: 5 m, 6 C, 7 P, 8 off, 9 K (2..=8).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_mamba2_conv
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint c = thread_position_in_grid.x, t = thread_position_in_grid.y;
+    const uint C = arg_u32(6), P = arg_u32(7), off = arg_u32(8);
+    const uint K = arg_u32(9);
+    const uint taps = K - 1u;
+    F32 w = F32(arg(1) + 4u * uint64_t(c) * K);
+    F32 win = F32(arg(3) + 4u * uint64_t(c) * taps);
+    float acc = F32(arg(2)).v[c];
+    for (uint j = 0u; j < taps; ++j) {
+        // Input t - taps + j: the window's entry t + j while it precedes the chunk.
+        const uint at = t + j;
+        const float h = at < taps ? win.v[at]
+                                  : BF16_LOAD(arg(0) + 2u * (uint64_t(at - taps) * P + off), c);
+        acc += h * w.v[j];
+    }
+    acc += BF16_LOAD(arg(0) + 2u * (uint64_t(t) * P + off), c) * w.v[taps];
+    F32(arg(4) + 4u * uint64_t(t) * C).v[c] = acc / (1.0 + exp(-acc));
+}
+#endif
+
+// mamba2_conv_serial: both in one pass for a few rows (decode, verify),
+// where the second pass's barrier would cost more than the walk: one thread
+// per channel walks the m rows in order. Grid::Threads (C).
+#ifdef KERNEL_mamba2_conv_serial
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint c = thread_position_in_grid.x;
+    const uint m = arg_u32(5), C = arg_u32(6), P = arg_u32(7), off = arg_u32(8);
+    const uint K = arg_u32(9);
+    const uint taps = K - 1u;
+    F32 w = F32(arg(1) + 4u * uint64_t(c) * K);
+    F32 win = F32(arg(3) + 4u * uint64_t(c) * taps);
+    float wv[8];
+    float hist[8];
+    for (uint j = 0u; j < K; ++j) wv[j] = w.v[j];
+    for (uint j = 0u; j < taps; ++j) hist[j] = win.v[j];
+    const float bias = F32(arg(2)).v[c];
+    for (uint t = 0u; t < m; ++t) {
+        const float x = BF16_LOAD(arg(0) + 2u * (uint64_t(t) * P + off), c);
+        float acc = bias;
+        for (uint j = 0u; j < taps; ++j) acc += hist[j] * wv[j];
+        acc += x * wv[taps];
+        for (uint j = 0u; j + 1u < taps; ++j) hist[j] = hist[j + 1u];
+        hist[taps - 1u] = x;
+        F32(arg(4) + 4u * uint64_t(t) * C).v[c] = acc / (1.0 + exp(-acc));
+    }
+    for (uint j = 0u; j < taps; ++j) win.v[j] = hist[j];
+}
+#endif
+
+#ifdef KERNEL_mamba2_conv_window
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint c = thread_position_in_grid.x;
+    const uint m = arg_u32(5), P = arg_u32(7), off = arg_u32(8);
+    const uint K = arg_u32(9);
+    const uint taps = K - 1u;
+    F32 win = F32(arg(3) + 4u * uint64_t(c) * taps);
+    float hist[8];
+    // New entry j is input m - taps + j: the chunk's, or the old window's
+    // entry m + j when the chunk is shorter than the window.
+    for (uint j = 0u; j < taps; ++j) {
+        hist[j] = m + j < taps ? win.v[m + j]
+                               : BF16_LOAD(arg(0) + 2u * (uint64_t(m + j - taps) * P + off), c);
+    }
+    for (uint j = 0u; j < taps; ++j) win.v[j] = hist[j];
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// mamba2_scan: the selective scan. One 32-lane subgroup per state row (head
+// h, channel p), each lane holding N / 32 state entries, eight rows a
+// workgroup; the rows walk the m tokens in order.
+//   dt = softplus(dt_raw[t][h] + dt_bias[h]), dA = exp(dt * A[h]),
+//   s[n] = s[n] * dA + dt * B[t][g][n] * x[t][h][p],
+//   y[t][h][p] = sum_n s[n] * C[t][g][n] + D[h] * x[t][h][p],
+// with g = h / (H / G). x, B and C are the conv output's columns
+// [0, H * Pd), [H * Pd, H * Pd + G * N) and [H * Pd + G * N, H * Pd + 2 G N).
+// Grid::Threadgroups (ceil(H * Pd / 8)), 256 threads.
+// Buffers: 0 xbc f32 [m][Cx], 1 proj bf16 [m][P] (dt at column off_dt),
+// 2 A f32 [H], 3 D f32 [H], 4 dt_bias f32 [H], 5 state f32 [H][Pd][N]
+// (read and written), 6 y f32 [m][H * Pd].
+// Params: 7 m, 8 H, 9 Pd, 10 G, 11 N (multiple of 32, at most 256),
+// 12 Cx, 13 P, 14 off_dt.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_mamba2_scan
+void main() {
+    const uint m = arg_u32(7), H = arg_u32(8), Pd = arg_u32(9), G = arg_u32(10);
+    const uint N = arg_u32(11), Cx = arg_u32(12), P = arg_u32(13), off_dt = arg_u32(14);
+    const uint row = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (row >= H * Pd) return;
+    const uint h = row / Pd;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint per = N / 32u;
+    const uint g = h / (H / G);
+    const uint dI = H * Pd;
+    const uint b_off = dI + g * N;
+    const uint c_off = dI + G * N + g * N;
+    const float A = F32(arg(2)).v[h];
+    const float D = F32(arg(3)).v[h];
+    const float dtb = F32(arg(4)).v[h];
+    F32 st = F32(arg(5) + 4u * uint64_t(row) * N);
+    float s[8];
+    // Constant indices keep the state in registers.
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        s[i] = 0.0;
+        if (i < per) s[i] = st.v[lane + 32u * i];
+    }
+    for (uint t = 0u; t < m; ++t) {
+        F32 xr = F32(arg(0) + 4u * uint64_t(t) * Cx);
+        const float x = xr.v[row];
+        const float dr = BF16_LOAD(arg(1) + 2u * (uint64_t(t) * P + off_dt), h) + dtb;
+        const float dt = dr > 20.0 ? dr : log(1.0 + exp(dr));
+        const float dA = exp(dt * A);
+        const float dtx = dt * x;
+        float acc = 0.0;
+        [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+            if (i < per) {
+                const uint n = lane + 32u * i;
+                s[i] = s[i] * dA + dtx * xr.v[b_off + n];
+                acc += s[i] * xr.v[c_off + n];
+            }
+        }
+        acc = subgroupAdd(acc);
+        if (lane == 0u) {
+            F32(arg(6) + 4u * uint64_t(t) * dI).v[row] = acc + D * x;
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        if (i < per) st.v[lane + 32u * i] = s[i];
+    }
+}
+#endif
+
+// mamba2_scan_staged: mamba2_scan for prompts. A workgroup takes 32 rows
+// of one head (Pd a multiple of 32), so they share dt, B and C: it stages a
+// block of T = 2048 / N tokens of them (and of its rows' x) in shared memory
+// with coalesced loads, and walks the block from there. A subgroup holds
+// eight rows, four lanes a row, each lane N / 4 consecutive state entries:
+// a token's sum over the state is then two shuffles for all eight rows (one
+// row a subgroup spent most of its time in the 32-lane reductions and in
+// shared-memory reads of B and C, which four rows a lane now share). The
+// arithmetic is mamba2_scan's; the state sum adds in another order.
+// Grid::Threadgroups (H * Pd / 32), 128 threads. Buffers and params as
+// mamba2_scan; N at most 128.
+#ifdef KERNEL_mamba2_scan_staged
+#define RW 32u
+shared vec4 sb[512];
+shared vec4 sc[512];
+shared float sx[RW * 64];
+shared float sdt[64];
+shared float sda[64];
+void main() {
+    const uint m = arg_u32(7), H = arg_u32(8), Pd = arg_u32(9), G = arg_u32(10);
+    const uint N = arg_u32(11), Cx = arg_u32(12), P = arg_u32(13), off_dt = arg_u32(14);
+    const uint row0 = gl_WorkGroupID.x * RW;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint q = lane & 3u;                     // the lane's quarter of the state
+    const uint rl = 8u * gl_SubgroupID + (lane >> 2u); // its row of the RW
+    const uint row = row0 + rl;
+    const uint h = row0 / Pd;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint per4 = N / 16u;                    // vec4s of state a lane holds
+    const uint N4 = N / 4u;
+    const uint T = 2048u / N;
+    const uint g = h / (H / G);
+    const uint dI = H * Pd;
+    const uint b_off = dI + g * N;
+    const uint c_off = dI + G * N + g * N;
+    const float A = F32(arg(2)).v[h];
+    const float D = F32(arg(3)).v[h];
+    const float dtb = F32(arg(4)).v[h];
+    // s[i]: state entries 4 (q per4 + i) .. + 3; constant indices keep it in
+    // registers.
+    vec4 s[8];
+    F32x4 st = F32x4(arg(5) + 4u * uint64_t(row) * N);
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        s[i] = vec4(0.0);
+        if (i < per4) s[i] = st.v[q * per4 + i];
+    }
+    float yv = 0.0;
+    for (uint t0 = 0u; t0 < m; t0 += T) {
+        const uint nt = min(T, m - t0);
+        barrier();
+        for (uint i = tid; i < nt * N4; i += 128u) {
+            const uint tt = i / N4, n4 = i - tt * N4;
+            F32x4 xr = F32x4(arg(0) + 4u * uint64_t(t0 + tt) * Cx);
+            sb[i] = xr.v[b_off / 4u + n4];
+            sc[i] = xr.v[c_off / 4u + n4];
+        }
+        for (uint i = tid; i < nt * RW; i += 128u) {
+            const uint tt = i / RW, r = i % RW;
+            sx[i] = F32(arg(0) + 4u * uint64_t(t0 + tt) * Cx).v[row0 + r];
+        }
+        if (tid < nt) {
+            const float dr = BF16_LOAD(arg(1) + 2u * (uint64_t(t0 + tid) * P + off_dt), h) + dtb;
+            const float dt = dr > 20.0 ? dr : log(1.0 + exp(dr));
+            sdt[tid] = dt;
+            sda[tid] = exp(dt * A);
+        }
+        barrier();
+        for (uint tt = 0u; tt < nt; ++tt) {
+            const float x = sx[tt * RW + rl];
+            const float dA = sda[tt];
+            const float dtx = sdt[tt] * x;
+            vec4 acc = vec4(0.0);
+            [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+                if (i < per4) {
+                    const uint n4 = tt * N4 + q * per4 + i;
+                    s[i] = s[i] * dA + dtx * sb[n4];
+                    acc += s[i] * sc[n4];
+                }
+            }
+            float sum = (acc.x + acc.y) + (acc.z + acc.w);
+            sum += subgroupShuffleXor(sum, 1u);
+            sum += subgroupShuffleXor(sum, 2u);
+            // Lane q of the row keeps the y of the block's tokens tt = q mod 4
+            // until four are ready, then the four store them.
+            if (q == (tt & 3u)) yv = sum + D * x;
+            if ((tt & 3u) == 3u || tt + 1u == nt) {
+                if (q <= (tt & 3u)) {
+                    F32(arg(6) + 4u * uint64_t(t0 + (tt & ~3u) + q) * dI).v[row] = yv;
+                }
+            }
+        }
+    }
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {
+        if (i < per4) st.v[q * per4 + i] = s[i];
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// mamba2_gated_norm: v = y * silu(z), RMS-normalized over groups of gs
+// channels and scaled: out = bf16(w * v * rsqrt(mean_group(v^2) + eps)).
+// One workgroup per (row, group).
+// Grid::Threadgroups (m * (dI / gs)), 256 threads.
+// Buffers: 0 y f32 [m][dI], 1 proj bf16 [m][P] (z at column 0), 2 w f32 [dI],
+// 3 out bf16 [m][dI]. Params: 4 dI, 5 gs, 6 P, 7 eps.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_mamba2_gated_norm
+shared float partial[32];
+shared float inv_rms;
+void main() {
+    const uint dI = arg_u32(4), gs = arg_u32(5), P = arg_u32(6);
+    const float eps = arg_f32(7);
+    const uint groups = dI / gs;
+    const uint row = gl_WorkGroupID.x / groups;
+    const uint grp = gl_WorkGroupID.x % groups;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint base = grp * gs;
+    F32 y = F32(arg(0) + 4u * uint64_t(row) * dI);
+    const uint64_t zrow = arg(1) + 2u * uint64_t(row) * P;
+    float acc = 0.0;
+    for (uint i = tid; i < gs; i += 256u) {
+        const float z = BF16_LOAD(zrow, base + i);
+        const float v = y.v[base + i] * (z / (1.0 + exp(-z)));
+        acc += v * v;
+    }
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID == 0u) partial[gl_SubgroupID] = acc;
+    barrier();
+    if (tid == 0u) {
+        float total = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; ++i) total += partial[i];
+        inv_rms = inversesqrt(total / float(gs) + eps);
+    }
+    barrier();
+    const uint64_t orow = arg(3) + 2u * uint64_t(row) * dI;
+    for (uint i = tid; i < gs; i += 256u) {
+        const float z = BF16_LOAD(zrow, base + i);
+        const float v = y.v[base + i] * (z / (1.0 + exp(-z)));
+        BF16_STORE(orow, base + i, F32(arg(2)).v[base + i] * v * inv_rms);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// sigmoid_router_topk: DeepSeek-V3-style routing (Nemotron-H). Per row,
+// s[e] = sigmoid(logit[e]); the k experts with the largest s[e] + bias[e]
+// (ties to the lower id) are chosen in descending order and weighted by
+// their s[e], divided by their sum (+ 1e-20) when norm != 0, times scale.
+// One subgroup per row: lanes compute the scores, lane 0 selects.
+// Grid::Threadgroups (m), 32 threads.
+// Buffers: 0 logits f32 [m][E], 1 bias f32 [E], 2 idx u32 [m][k],
+// 3 weights f32 [m][k]. Params: 4 E (at most 512), 5 k (at most 32), 6 norm,
+// 7 scale.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_sigmoid_router_topk
+shared float score[512];
+shared float choice[512];
+void main() {
+    const uint E = arg_u32(4), k = arg_u32(5), norm = arg_u32(6);
+    const float scale = arg_f32(7);
+    const uint row = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationIndex;
+    F32 lg = F32(arg(0) + 4u * uint64_t(row) * E);
+    F32 bias = F32(arg(1));
+    for (uint e = lane; e < E; e += 32u) {
+        const float s = 1.0 / (1.0 + exp(-lg.v[e]));
+        score[e] = s;
+        choice[e] = s + bias.v[e];
+    }
+    barrier();
+    if (lane == 0u) {
+        U32 idx = U32(arg(2) + 4u * uint64_t(row) * k);
+        F32 wt = F32(arg(3) + 4u * uint64_t(row) * k);
+        float sum = 0.0;
+        for (uint j = 0u; j < k; ++j) {
+            uint best = 0u;
+            float bv = uintBitsToFloat(0xff800000u);
+            for (uint e = 0u; e < E; ++e) {
+                if (choice[e] > bv) {
+                    bv = choice[e];
+                    best = e;
+                }
+            }
+            choice[best] = uintBitsToFloat(0xff800000u);
+            idx.v[j] = best;
+            wt.v[j] = score[best];
+            sum += score[best];
+        }
+        const float inv = norm != 0u ? 1.0 / (sum + 1e-20) : 1.0;
+        for (uint j = 0u; j < k; ++j) wt.v[j] = wt.v[j] * inv * scale;
+    }
+}
+#endif

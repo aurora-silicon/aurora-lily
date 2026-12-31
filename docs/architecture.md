@@ -384,6 +384,18 @@ sampling the verifier runs Leviathan et al. speculative sampling against the
 drafter's kept distribution `q` and the target's distribution `p` using
 disjoint RNG domains.
 
+- **Nemotron 3.5 Transcribe (experimental, opt-in):** set
+  `LILY_NEMOTRON_TRANSCRIBE_MTP=1` and `LoadOptions.mtp_drafts = 1` together
+  to load the decoder GGUF's inline `nextn` block. Its NoPE attention, ReLU²
+  MoE and final LayerNorm share the target embedding and LM head. The generic
+  runner primes draft KV with the same soft audio rows as the target.
+  `GraphModel::speculate_transcribe` takes the last unfed prompt ID after
+  `prefill_until_media`, applies the speech script guard before verification,
+  and returns greedy tokens including the stop ID. Temperature sampling stays
+  on the ordinary speech decoder. With only one draft, every Mamba-2 mixer
+  needs one post-anchor snapshot of its FP32 scan state and convolution
+  history: rejection swaps both back, acceptance leaves both in place.
+  Wider windows are refused because they would need partial replay.
 - **GPU-decided acceptance:** the draft pass runs immediately after the verify
   pass; `spec_accept` counts leading matches `a` on the GPU and writes a
   control block consumed by subsequent dispatches via `Param::Gpu`, removing

@@ -445,9 +445,8 @@ fn open_single_shard(path: &Path, shard: usize) -> Result<SingleShard> {
         len: file_len,
         budget: HEADER_BUDGET,
     };
-    let magic = h
-        .fixed::<4>()
-        .with_context(|| format!("{} is too short", path.display()))?;
+    let magic =
+        h.fixed::<4>().with_context(|| format!("{} is too short", path.display()))?;
     ensure!(&magic == b"GGUF", "{} is not a GGUF file", path.display());
     let version = h.u32()?;
     ensure!(version == 3, "GGUF version {version}; lily reads version 3");
@@ -463,13 +462,9 @@ fn open_single_shard(path: &Path, shard: usize) -> Result<SingleShard> {
         h.charge(size_of::<(String, Value)>() as u64 + ENTRY_OVERHEAD)?;
         let key = h.string()?;
         let ty = h.u32()?;
-        let value = h
-            .value(ty, false)
-            .with_context(|| format!("reading metadata {key}"))?;
-        ensure!(
-            !metadata.contains_key(&key),
-            "GGUF metadata key {key} appears twice"
-        );
+        let value =
+            h.value(ty, false).with_context(|| format!("reading metadata {key}"))?;
+        ensure!(!metadata.contains_key(&key), "GGUF metadata key {key} appears twice");
         metadata.insert(key, value);
     }
     // The raw table, then the parsed one and its index (a second copy
@@ -512,17 +507,9 @@ fn open_single_shard(path: &Path, shard: usize) -> Result<SingleShard> {
     let mut tensors = Vec::new();
     tensors.try_reserve_exact(raw.len())?;
     for (name, dims, ty_id, offset) in raw {
-        let info = tensor_info(
-            &name,
-            &dims,
-            ty_id,
-            offset,
-            data,
-            alignment,
-            file_len,
-            shard,
-        )
-        .with_context(|| format!("tensor {name}"))?;
+        let info =
+            tensor_info(&name, &dims, ty_id, offset, data, alignment, file_len, shard)
+                .with_context(|| format!("tensor {name}"))?;
         tensors.push(info);
     }
     Ok(SingleShard { file_len, metadata, tensors })
@@ -530,7 +517,11 @@ fn open_single_shard(path: &Path, shard: usize) -> Result<SingleShard> {
 
 /// Derives the sibling shard filename for `shard_idx` (`0`-based) from a
 /// llama.cpp-style split filename `*-00001-of-{count:05}.gguf`.
-fn split_shard_path(first_path: &Path, shard_idx: usize, count: usize) -> Result<PathBuf> {
+fn split_shard_path(
+    first_path: &Path,
+    shard_idx: usize,
+    count: usize,
+) -> Result<PathBuf> {
     let name = first_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -542,7 +533,8 @@ fn split_shard_path(first_path: &Path, shard_idx: usize, count: usize) -> Result
             first_path.display()
         )
     })?;
-    Ok(first_path.with_file_name(format!("{stem}-{:05}-of-{count:05}.gguf", shard_idx + 1)))
+    Ok(first_path
+        .with_file_name(format!("{stem}-{:05}-of-{count:05}.gguf", shard_idx + 1)))
 }
 
 impl Gguf {
@@ -568,14 +560,9 @@ impl Gguf {
             tensors.push(info);
         }
 
-        let split_count = metadata
-            .get("split.count")
-            .and_then(Value::as_u64)
-            .unwrap_or(1);
-        let split_no = metadata
-            .get("split.no")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let split_count =
+            metadata.get("split.count").and_then(Value::as_u64).unwrap_or(1);
+        let split_no = metadata.get("split.no").and_then(Value::as_u64).unwrap_or(0);
         if split_count > 1 && split_no == 0 {
             let count = usize::try_from(split_count)
                 .context("GGUF split.count overflows usize")?;
@@ -598,7 +585,8 @@ impl Gguf {
                     );
                 }
                 let next = open_single_shard(&sibling, idx)?;
-                if let Some(no) = next.metadata.get("split.no").and_then(Value::as_u64) {
+                if let Some(no) = next.metadata.get("split.no").and_then(Value::as_u64)
+                {
                     ensure!(
                         no == idx as u64,
                         "{} declares split.no={no}, expected {idx}",
@@ -684,7 +672,12 @@ impl Gguf {
     }
 
     /// Reads `len` bytes at absolute offset `offset` inside shard `shard`.
-    pub fn read_bytes_from(&self, shard: usize, offset: u64, len: usize) -> Result<Vec<u8>> {
+    pub fn read_bytes_from(
+        &self,
+        shard: usize,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
         use std::os::unix::fs::FileExt;
         ensure!(
             shard < self.shard_paths.len(),

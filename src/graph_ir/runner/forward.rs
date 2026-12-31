@@ -10,6 +10,21 @@ use super::projection::{
 use super::recurrent::run_gdn_block_layout;
 use super::*;
 
+/// Per-run eligibility after the packed batch has bypassed unmasked decode
+/// (`m <= MAX_BATCH_ROWS`). A larger batch can still contain short runs.
+fn d128_prefill_eligible(
+    m: usize,
+    d: usize,
+    format: KvFormat,
+    supported: impl FnOnce() -> bool,
+) -> bool {
+    m > 1 && d == 128 && format == KvFormat::Bf16 && supported()
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/runner_d128_boundary.rs"]
+mod d128_boundary;
+
 impl LoadedGraph {
     /// Runs a single chunk (`1..=exec.max_m()` tokens) against caller-owned KV
     /// caches and execution scratch, committing and waiting before returning.
@@ -329,6 +344,25 @@ impl LoadedGraph {
                 }
             }
             _ => bail!("invalid token input combination"),
+        }
+        // Soft-token rows (speech embeddings) replace the looked-up rows of
+        // their placeholders, before any scaling: the reference splices the
+        // encoder's projected rows straight into the decoder's input.
+        {
+            let rows = exec.media_rows.borrow();
+            if !rows.is_empty() {
+                let p = open_pass(ctx, pass)?;
+                for (row, src) in rows.iter() {
+                    let len = src.shape().first().copied().unwrap_or(0);
+                    ensure!(
+                        len > 0 && row + len <= m && src.numel() == len * h,
+                        "media rows {row}+{len} outside the chunk of {m} rows"
+                    );
+                    let dst = x_init.view(row * h, &[len, h])?;
+                    elementwise::copy_words(ctx, p, src, &dst)?;
+                }
+                p.memory_barrier()?;
+            }
         }
         if let Some(s) = self.spec.embeddings.embed_scale
             && s != 1.0
@@ -1421,7 +1455,8 @@ impl LoadedGraph {
                             let mut staging_dirty = false;
                             for run in runs {
                                 let (kv_k, kv_v) = kv_slot(run.state, *kv_index)?;
-                                let is_q4 = kv_k.kv().format()? == KvFormat::Q4;
+                                let format = kv_k.kv().format()?;
+                                let is_q4 = format == KvFormat::Q4;
                                 let q_v = q_t.view(
                                     off * q_stride,
                                     &[run.len, *num_q_heads, *head_dim],
@@ -1574,6 +1609,25 @@ impl LoadedGraph {
                                             *scale,
                                         )?;
                                     }
+                                } else if d128_prefill_eligible(
+                                    run.len,
+                                    *head_dim,
+                                    format,
+                                    || attention::sdpa_prefill_d128_supported(ctx),
+                                ) {
+                                    // Nemotron-H: one flash-attention pass instead
+                                    // of a decode kernel per prompt row.
+                                    attention::sdpa_prefill_d128(
+                                        ctx,
+                                        p,
+                                        &q_v,
+                                        &kv_k.values,
+                                        &kv_v.values,
+                                        &out_v,
+                                        run.pos,
+                                        *scale,
+                                    )?;
+                                    crate::kernels::trace_speech_route("fa");
                                 } else {
                                     // `sdpa_prefill` requires head_dim == 256; run causal
                                     // `sdpa_decode` per query row for arbitrary head dims.
@@ -1855,6 +1909,26 @@ impl LoadedGraph {
                             &exec.dequant_scratch,
                             &exec.f32_gemm_scratch,
                             exec.moe.as_ref().context("MoE scratch missing")?,
+                            snap_row.is_some(),
+                        )?;
+                    }
+                    LoadedOp::Mamba2Block { gdn_index, input, output, mamba } => {
+                        let inp = pool.get(input, m)?;
+                        let out = pool.alloc_out(output, h, m, &[input])?;
+                        super::mamba::run_mamba2_block_layout(
+                            ctx,
+                            pass,
+                            mamba,
+                            runs,
+                            self.kv_shapes.len(),
+                            *gdn_index,
+                            &inp,
+                            &out,
+                            m,
+                            &exec.dequant_scratch,
+                            &exec.f32_gemm_scratch,
+                            exec.mamba.as_ref().context("Mamba-2 scratch missing")?,
+                            snap_row,
                         )?;
                     }
                 }
@@ -2098,6 +2172,11 @@ impl LoadedGraph {
                 scale.unwrap_or(1.0),
                 cap.unwrap_or(0.0),
             )?;
+            p.memory_barrier()?;
+        }
+        if self.spec.embeddings.logits_bf16 {
+            let p = open_pass(ctx, pass)?;
+            elementwise::round_bf16_f32(ctx, p, logits)?;
             p.memory_barrier()?;
         }
         Ok(())

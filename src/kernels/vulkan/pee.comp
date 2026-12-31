@@ -1,0 +1,502 @@
+#version 460
+// The kernels of the Nemotron Transcribe speech encoder (src/kernels/pee.rs,
+// src/nemotron_transcribe/pee.rs): the Parallel Expert Encoder's RoPE
+// transformers (ASR expert, Sortformer speaker expert, CTC timestamp head),
+// the speaker head, the fusion and the CTC classifier's normalizers.
+//
+// NeMo-Speech.cpp's CPU ggml multiplies F16 weights by F32 activations.
+// ASR keeps that precision via a pair of F16 products on the matrix units.
+// The speaker and CTC paths use single F16 operands. All accumulate in F32.
+#define LILY_PRECISE_ISOLATED
+#include "common.glsl"
+
+// ---------------------------------------------------------------------------
+// Shared epilogue of the GEMMs: alpha * acc (+ bias), an activation, then
+// optionally added to what C holds (a residual), stored f32 or f16.
+// flags: bit 0 bias, bit 1 accumulate into C (f32 output only), bit 2 f16
+// output, bit 3 F32 input A, bits 4..5 the activation (0 none, 1 exact GELU, 2 ReLU, 3 sigmoid).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_pee_gemm_f16) || defined(KERNEL_pee_gemm_f16_ref) || defined(KERNEL_pee_gemm_mixed)
+// erf by Abramowitz and Stegun 7.1.26 (|error| < 1.5e-7, below the f16
+// rounding of every GELU output here), as elementwise.comp's.
+float pee_erf(float x) {
+    float s = sign(x), a = abs(x);
+    float t = 1.0 / (1.0 + 0.3275911 * a);
+    float y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * exp(-a * a);
+    return s * y;
+}
+float pee_act(float v, uint act) {
+    if (act == 1u) return 0.5 * v * (1.0 + pee_erf(v * 0.70710678118654752));
+    if (act == 2u) return max(v, 0.0);
+    if (act == 3u) return 1.0 / (1.0 + exp(-v));
+    return v;
+}
+void pee_store(uint64_t c, uint64_t bias, uint flags, float alpha, uint row, uint col, uint ldc, float acc) {
+    float v = alpha * acc;
+    if ((flags & 1u) != 0u) v += F32(bias).v[col];
+    v = pee_act(v, (flags >> 4) & 3u);
+    uint64_t at = uint64_t(row) * ldc + col;
+    if ((flags & 4u) != 0u) {
+        F16(c + 2ul * at).v[0] = float16_t(v);
+    } else {
+        if ((flags & 2u) != 0u) v += F32(c + 4ul * at).v[0];
+        F32(c + 4ul * at).v[0] = v;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_gemm_f16 / pee_gemm_mixed: C[z][m][n] = epilogue(sum_k A[z][m][k] * B[z][n][k]) on the
+// matrix units, F16 weights, f32 accumulation. A row-major (lda), B the
+// weight rows (ldb, a Linear layer's (out, in) layout), batch z = grid z
+// with element strides a_batch, b_batch, c_batch.
+//
+// gemm.comp's tile (a threadgroup of two subgroups computes 64 x 64, a
+// subgroup 32 rows by four 16-column blocks, K walked 64 at a time with
+// operands from 16-byte loads), with F16 operands; edges clamp instead of
+// branching (rows past M read row M - 1, columns past N row N - 1, never
+// stored). K must be a multiple of 16: past the last 64-deep group the K
+// tail goes 16 at a time in K order (the CTC head's 80-wide heads).
+// lda, ldb, a_batch and b_batch must be multiples of 8 (16-byte vectors).
+//
+// Buffers: 0 A, 1 B, 2 C, 3 bias (f32). Params: 4 M, 5 N, 6 K, 7 lda,
+// 8 ldb, 9 ldc, 10 a_batch, 11 b_batch, 12 c_batch, 13 flags, 14 alpha.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_pee_gemm_f16) || defined(KERNEL_pee_gemm_mixed)
+#include "matmul.glsl"
+#include "attention_common.glsl"
+#undef MatA
+#undef MatB
+#define MatA coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA>
+#define MatB coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB>
+// matmul.glsl's loaders read 16-bit lanes through MAT_LO / MAT_HI: as F16.
+#undef MAT_LO
+#undef MAT_HI
+#define MAT_LO(w) uint16BitsToFloat16(uint16_t(w))
+#define MAT_HI(w) uint16BitsToFloat16(uint16_t((w) >> 16))
+
+#define PG_A_LOAD(m, at0, at1)                                                                \
+    uvec4 m##00 = aw.v[at0], m##01 = aw.v[(at0) + 1], m##02 = aw.v[(at0) + 2], m##03 = aw.v[(at0) + 3]; \
+    uvec4 m##10 = aw.v[at1], m##11 = aw.v[(at1) + 1], m##12 = aw.v[(at1) + 2], m##13 = aw.v[(at1) + 3];
+#define PG_A_BLOCK(m, v)                                                                      \
+    MatA m##0, m##1, m##2, m##3;                                                              \
+    MAT_K64_A(m##0, m##1, m##2, m##3, v##00, v##01, v##02, v##03, v##10, v##11, v##12, v##13, odd16)
+#define PG_B_LOAD(bb, at)                                                                     \
+    uvec4 w##bb##0 = bw.v[at(bb, 0)], w##bb##1 = bw.v[at(bb, 1)], w##bb##2 = bw.v[at(bb, 2)], w##bb##3 = bw.v[at(bb, 3)];
+#define PG_B_STEP(bb, t)                                                                      \
+    MAT_K64_B(mb, t, w##bb##0, w##bb##1, w##bb##2, w##bb##3)                                  \
+    acc0##bb = coopMatMulAdd(ma##t, mb, acc0##bb);                                            \
+    acc1##bb = coopMatMulAdd(mc##t, mb, acc1##bb);
+#define PG_B_BLOCK(bb) PG_B_STEP(bb, 0) PG_B_STEP(bb, 1) PG_B_STEP(bb, 2) PG_B_STEP(bb, 3)
+#define PG_GROUP(at)                                                                          \
+    {                                                                                         \
+        PG_A_LOAD(va, a00 + g, a01 + g)                                                       \
+        PG_A_BLOCK(ma, va)                                                                    \
+        PG_A_LOAD(vc, a10 + g, a11 + g)                                                       \
+        PG_B_LOAD(0, at)                                                                      \
+        PG_A_BLOCK(mc, vc)                                                                    \
+        MatB mb;                                                                              \
+        PG_B_LOAD(1, at) PG_B_BLOCK(0)                                                        \
+        PG_B_LOAD(2, at) PG_B_BLOCK(1)                                                        \
+        PG_B_LOAD(3, at) PG_B_BLOCK(2)                                                        \
+        PG_B_BLOCK(3)                                                                         \
+    }
+#define PG_B_INSIDE(bb, j) (b_at + g + (16 * bb + j) * ldb8)
+#define PG_B_CLAMPED(bb, j) (min(b_col + (16 * bb + j), N - 1) * ldb8 + b_vec + g)
+#ifdef KERNEL_pee_gemm_mixed
+#define PG_CORRECT(bb)                                                                        \
+        acc0##bb = coopMatMulAdd(lo0, mb, acc0##bb);                                          \
+        acc1##bb = coopMatMulAdd(lo1, mb, acc1##bb);
+#else
+#define PG_CORRECT(bb)
+#endif
+// One 16-deep K-order step of column block bb against both row blocks.
+#define PG_TAIL_B(bb)                                                                         \
+    {                                                                                         \
+        uint c_0 = min(b_col + 16 * bb, N - 1), c_1 = min(b_col + 16 * bb + 1, N - 1);        \
+        uint c_2 = min(b_col + 16 * bb + 2, N - 1), c_3 = min(b_col + 16 * bb + 3, N - 1);    \
+        uint kw = (k0 + lane_row) / 2;                                                        \
+        uint p0 = bw2.v[c_0 * ldb2 + kw], p1 = bw2.v[c_1 * ldb2 + kw];                        \
+        uint p2 = bw2.v[c_2 * ldb2 + kw], p3 = bw2.v[c_3 * ldb2 + kw];                        \
+        MatB mb;                                                                              \
+        MAT_B_OF_PAIRS(mb, p0, p1, p2, p3)                                                    \
+        acc0##bb = coopMatMulAdd(ta0, mb, acc0##bb);                                          \
+        acc1##bb = coopMatMulAdd(ta1, mb, acc1##bb);                                          \
+        PG_CORRECT(bb)                                                                        \
+    }
+#define PG_STORE(acc, i, bb)                                                                  \
+    for (uint h = 0; h < 2; ++h) {                                                            \
+        uint row = row0 + 16 * i + lane_row + h, col = col0 + 16 * bb + lane_col;             \
+        if (row >= M) continue;                                                               \
+        for (uint j = 0; j < 4; ++j)                                                          \
+            if (col + j < N) pee_store(c, bias, flags, alpha, row, col + j, ldc, acc[4 * h + j]); \
+    }
+
+void main() {
+    const uint M = arg_u32(4), N = arg_u32(5), K = arg_u32(6);
+    const uint lda = arg_u32(7), ldb = arg_u32(8), ldc = arg_u32(9);
+    const uint a_batch = arg_u32(10), b_batch = arg_u32(11), c_batch = arg_u32(12);
+    const uint flags = arg_u32(13);
+    const float alpha = arg_f32(14);
+    const uint z = gl_WorkGroupID.z;
+    const uint64_t a = arg(0) + ((flags & 8u) != 0u ? 4ul : 2ul) * uint64_t(z) * a_batch;
+    const uint64_t b = arg(1) + 2ul * uint64_t(z) * b_batch;
+    const uint64_t c = arg(2) + ((flags & 4u) != 0u ? 2ul : 4ul) * uint64_t(z) * c_batch;
+    const uint64_t bias = arg(3);
+    const uint row0 = gl_WorkGroupID.y * 64 + 32 * gl_SubgroupID;
+    const uint col0 = gl_WorkGroupID.x * 64;
+    const uint lane_row = mat_lane_row(), lane_col = mat_lane_col();
+    const uint odd16 = 16 * mat_a_odd();
+
+    MatC acc00 = MatC(0.0), acc01 = MatC(0.0), acc02 = MatC(0.0), acc03 = MatC(0.0);
+    MatC acc10 = MatC(0.0), acc11 = MatC(0.0), acc12 = MatC(0.0), acc13 = MatC(0.0);
+
+    const uint lda8 = lda / 8, ldb8 = ldb / 8, ldb2 = ldb / 2;
+    const uint K64 = K & ~63u, G8 = K64 / 8;
+    U32x4 aw = U32x4(a), bw = U32x4(b);
+    U32 bw2 = U32(b);
+    const uint a_row = row0 + lane_row, a_vec = 4 * mat_a_half();
+    const uint r00 = min(a_row, M - 1) * lda8, r01 = min(a_row + 1, M - 1) * lda8;
+    const uint r10 = min(a_row + 16, M - 1) * lda8, r11 = min(a_row + 17, M - 1) * lda8;
+    const uint a00 = r00 + a_vec, a01 = r01 + a_vec, a10 = r10 + a_vec, a11 = r11 + a_vec;
+    const uint b_col = col0 + lane_col, b_vec = lane_row / 2;
+    const uint b_at = b_col * ldb8 + b_vec;
+#ifdef KERNEL_pee_gemm_mixed
+    // NeMo's CPU GGML keeps activations in F32. Feed their leading and
+    // trailing halves to the matrix units against the same F16 weights.
+    F32 af = F32(a);
+    for (uint k0 = 0; k0 < K; k0 += 16) {
+        MatA ta0, ta1, lo0, lo1;
+        [[unroll]] for (uint i = 0; i < 8; ++i) {
+            uint r = row0 + mat_row(i), k = k0 + mat_a_col(i);
+            float x = af.v[min(r, M - 1) * lda + k];
+            float y = af.v[min(r + 16, M - 1) * lda + k];
+            // Avoid float(float16_t(x)), which the driver folds to x.
+            float hx = sign(x) * f16_bits_value(f16_rne_bits(abs(x)));
+            float hy = sign(y) * f16_bits_value(f16_rne_bits(abs(y)));
+            ta0[i] = float16_t(hx);
+            ta1[i] = float16_t(hy);
+            lo0[i] = float16_t(x - hx);
+            lo1[i] = float16_t(y - hy);
+        }
+        PG_TAIL_B(0) PG_TAIL_B(1) PG_TAIL_B(2) PG_TAIL_B(3)
+    }
+#else
+    if (col0 + 64 <= N) {
+        for (uint g = 0; g < G8; g += 8) PG_GROUP(PG_B_INSIDE)
+    } else {
+        for (uint g = 0; g < G8; g += 8) PG_GROUP(PG_B_CLAMPED)
+    }
+    for (uint k0 = K64; k0 < K; k0 += 16) {
+        const uint kv = k0 / 8 + mat_a_half();
+        uvec4 v00 = aw.v[r00 + kv], v01 = aw.v[r01 + kv];
+        uvec4 v10 = aw.v[r10 + kv], v11 = aw.v[r11 + kv];
+        MatA ta0, ta1;
+        MAT_A_OF_ROWS(ta0, v00, v01, odd16)
+        MAT_A_OF_ROWS(ta1, v10, v11, odd16)
+        PG_TAIL_B(0) PG_TAIL_B(1) PG_TAIL_B(2) PG_TAIL_B(3)
+    }
+#endif
+    PG_STORE(acc00, 0, 0) PG_STORE(acc01, 0, 1) PG_STORE(acc02, 0, 2) PG_STORE(acc03, 0, 3)
+    PG_STORE(acc10, 1, 0) PG_STORE(acc11, 1, 1) PG_STORE(acc12, 1, 2) PG_STORE(acc13, 1, 3)
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_gemm_f16_ref: the same product one output per thread, for GPUs without
+// matrix units (and as the tests' second opinion). Same buffers and params.
+// Grid: threads (N, M, batches).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_gemm_f16_ref
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint M = arg_u32(4), N = arg_u32(5), K = arg_u32(6);
+    const uint lda = arg_u32(7), ldb = arg_u32(8), ldc = arg_u32(9);
+    const uint a_batch = arg_u32(10), b_batch = arg_u32(11), c_batch = arg_u32(12);
+    const uint flags = arg_u32(13);
+    const float alpha = arg_f32(14);
+    const uint n = gl_GlobalInvocationID.x, m = gl_GlobalInvocationID.y, z = gl_GlobalInvocationID.z;
+    uint64_t offset = uint64_t(z) * a_batch + uint64_t(m) * lda;
+    F16 a = F16(arg(0) + 2ul * offset);
+    F32 af = F32(arg(0) + 4ul * offset);
+    F16 b = F16(arg(1) + 2ul * (uint64_t(z) * b_batch + uint64_t(n) * ldb));
+    const uint64_t c = arg(2) + ((flags & 4u) != 0u ? 2ul : 4ul) * uint64_t(z) * c_batch;
+    float acc = 0.0;
+    if ((flags & 8u) != 0u) {
+        for (uint k = 0; k < K; ++k) acc += af.v[k] * float(b.v[k]);
+    } else {
+        for (uint k = 0; k < K; ++k) acc += float(a.v[k]) * float(b.v[k]);
+    }
+    pee_store(c, arg(3), flags, alpha, m, n, ldc, acc);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// Workgroup sums of the row kernels (any number of 32-lane subgroups).
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_pee_layernorm) || defined(KERNEL_pee_softmax) || defined(KERNEL_pee_row_lse)
+shared float pee_red[32];
+float pee_wg_sum(float v) {
+    v = subgroupAdd(v);
+    if (gl_SubgroupInvocationID == 0) pee_red[gl_SubgroupID] = v;
+    barrier();
+    float s = 0.0;
+    for (uint i = 0; i < gl_NumSubgroups; ++i) s += pee_red[i];
+    barrier();
+    return s;
+}
+float pee_wg_max(float v) {
+    v = subgroupMax(v);
+    if (gl_SubgroupInvocationID == 0) pee_red[gl_SubgroupID] = v;
+    barrier();
+    float s = pee_red[0];
+    for (uint i = 1; i < gl_NumSubgroups; ++i) s = max(s, pee_red[i]);
+    barrier();
+    return s;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_layernorm: per row of n values, y = (x - mean) / sqrt(var + eps) * w + b
+// (ggml_norm, then the weight and bias), the variance the biased mean of
+// squared deviations. Writes y as f32 and/or f16; with the residual flag the
+// f32 output is res + scale * y (the CTC head's h = x + 0.1 * final_norm(y))
+// and the f16 output the same value.
+// Buffers: 0 x, 1 w, 2 b, 3 out f32, 4 out f16, 5 res. Params: 6 n,
+// 7 ld_in, 8 ld_out, 9 flags (1 f32 out, 2 f16 out, 4 residual), 10 eps,
+// 11 scale. Grid: one workgroup per row.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_layernorm
+void main() {
+    const uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex, nt = gl_WorkGroupSize.x;
+    const uint n = arg_u32(6), ld_in = arg_u32(7), ld_out = arg_u32(8), flags = arg_u32(9);
+    const float eps = arg_f32(10), scale = arg_f32(11);
+    F32 x = F32(arg(0) + 4ul * uint64_t(row) * ld_in);
+    F32 w = F32(arg(1)), bb = F32(arg(2));
+    float s = 0.0;
+    for (uint i = tid; i < n; i += nt) s += x.v[i];
+    const float mean = pee_wg_sum(s) / float(n);
+    float v = 0.0;
+    for (uint i = tid; i < n; i += nt) {
+        float d = x.v[i] - mean;
+        v += d * d;
+    }
+    const float rstd = 1.0 / sqrt(pee_wg_sum(v) / float(n) + eps);
+    const uint64_t o = uint64_t(row) * ld_out;
+    F32 o32 = F32(arg(3) + 4ul * o), res = F32(arg(5) + 4ul * o);
+    F16 o16 = F16(arg(4) + 2ul * o);
+    for (uint i = tid; i < n; i += nt) {
+        float y = (x.v[i] - mean) * rstd * w.v[i] + bb.v[i];
+        if ((flags & 4u) != 0u) y = res.v[i] + scale * y;
+        if ((flags & 1u) != 0u) o32.v[i] = y;
+        if ((flags & 2u) != 0u) o16.v[i] = float16_t(y);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_stack_mel: FeatureStacking of a window's log-mel, the input of the
+// experts' pre_encode: out[t][j * F + f] = x[8 t + j][f] for 8 t + j < len,
+// 0 past it (the zero padding comes after the normalization, as NeMo pads the
+// normalized features); x = (mel - mean) * inv_std when normalizing.
+// Buffers: 0 mel (the window's first frame), 1 mean, 2 inv_std, 3 out f16/f32.
+// Params: 4 len, 5 F (bins), 6 sub, 7 normalize, 8 f32 out. Grid: threads (F * sub, T').
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_stack_mel
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint len = arg_u32(4), F = arg_u32(5), sub = arg_u32(6), norm = arg_u32(7);
+    const uint i = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y;
+    const uint j = i / F, f = i - j * F, frame = t * sub + j;
+    float v = 0.0;
+    if (frame < len) {
+        v = F32(arg(0)).v[frame * F + f];
+        if (norm != 0u) v = (v - F32(arg(1)).v[f]) * F32(arg(2)).v[f];
+    }
+    if (arg_u32(8) != 0u) F32(arg(3)).v[t * F * sub + i] = v;
+    else F16(arg(3)).v[t * F * sub + i] = float16_t(v);
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_qkv_rope: the attention inputs of one RoPE block from the fused QKV
+// projection (rows of q | k | v, head h at columns h * dk of each): q and k
+// get the optional per-head LayerNorm over dk (shared weights), then the NeoX
+// rotation of their first `rot` dims at position t (pairs i, i + rot / 2,
+// angles from the host table `cs`: cos, sin of pos * theta^i computed as
+// ggml's rope cache does); dims past rot pass through. Out: q (f16/f32) and k (f16)
+// [H][T][dk], v transposed [H][dk][ldv] with zeros at t in T .. ldv (the
+// probabilities' padding multiplies them).
+// Buffers: 0 qkv f32, 1 q_norm w, 2 q_norm b, 3 k_norm w, 4 k_norm b, 5 cs,
+// 6 q, 7 k, 8 vt. Params: 9 T, 10 H, 11 dk, 12 rot, 13 qk_norm, 14 eps,
+// 15 ldv, 16 f32 q. Grid: workgroups (ldv, H, 3) of one 32-lane subgroup.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_qkv_rope
+shared float qr_v[256];
+void main() {
+    const uint T = arg_u32(9), H = arg_u32(10), dk = arg_u32(11), rot = arg_u32(12);
+    const uint qk_norm = arg_u32(13), ldv = arg_u32(15);
+    const float eps = arg_f32(14);
+    const bool wide_q = arg_u32(16) != 0u;
+    const uint t = gl_WorkGroupID.x, h = gl_WorkGroupID.y, which = gl_WorkGroupID.z;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint D = H * dk;
+    if (t >= T) {
+        if (which == 2u)
+            for (uint d = lane; d < dk; d += 32) F16(arg(8)).v[(h * dk + d) * ldv + t] = float16_t(0.0);
+        return;
+    }
+    F32 src = F32(arg(0) + 4ul * (uint64_t(t) * 3 * D + which * D + h * dk));
+    if (which == 2u) {
+        for (uint d = lane; d < dk; d += 32) F16(arg(8)).v[(h * dk + d) * ldv + t] = float16_t(src.v[d]);
+        return;
+    }
+    float s = 0.0;
+    for (uint d = lane; d < dk; d += 32) {
+        float x = src.v[d];
+        qr_v[d] = x;
+        s += x;
+    }
+    if (qk_norm != 0u) {
+        const float mean = subgroupAdd(s) / float(dk);
+        float v = 0.0;
+        for (uint d = lane; d < dk; d += 32) {
+            float e = qr_v[d] - mean;
+            v += e * e;
+        }
+        const float rstd = 1.0 / sqrt(subgroupAdd(v) / float(dk) + eps);
+        F32 w = F32(arg(which == 0u ? 1 : 3)), b = F32(arg(which == 0u ? 2 : 4));
+        for (uint d = lane; d < dk; d += 32) qr_v[d] = (qr_v[d] - mean) * rstd * w.v[d] + b.v[d];
+    }
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    const uint half_rot = rot / 2;
+    F32 cs = F32(arg(5) + 4ul * uint64_t(t) * rot);
+    F16 dst = F16(arg(which == 0u ? 6 : 7) + 2ul * (uint64_t(h) * T + t) * dk);
+    for (uint d = lane; d < dk; d += 32) {
+        float y = qr_v[d];
+        if (d < rot) {
+            const uint i = d < half_rot ? d : d - half_rot;
+            const float c = cs.v[2 * i], sn = cs.v[2 * i + 1];
+            y = d < half_rot ? qr_v[d] * c - qr_v[d + half_rot] * sn
+                             : qr_v[d - half_rot] * sn + qr_v[d] * c;
+        }
+        if (which == 0u && wide_q) F32(arg(6)).v[(h * T + t) * dk + d] = y;
+        else dst.v[d] = float16_t(y);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_softmax: probabilities of one row of scores (the scale is applied by
+// the score GEMM), f32 max and sum, stored F16/F32 with zeros in the padding
+// n .. ld (the P V product walks it).
+// Buffers: 0 S f32, 1 P f16/f32. Params: 2 n, 3 ld, 4 f32 out. Grid: one workgroup per row.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_softmax
+void main() {
+    const uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex, nt = gl_WorkGroupSize.x;
+    const uint n = arg_u32(2), ld = arg_u32(3);
+    F32 s = F32(arg(0) + 4ul * uint64_t(row) * ld);
+    const bool wide = arg_u32(4) != 0u;
+    F16 p = F16(arg(1) + 2ul * uint64_t(row) * ld);
+    F32 p32 = F32(arg(1) + 4ul * uint64_t(row) * ld);
+    float m = -3.0e38;
+    for (uint i = tid; i < n; i += nt) m = max(m, s.v[i]);
+    m = pee_wg_max(m);
+    float sum = 0.0;
+    for (uint i = tid; i < n; i += nt) sum += exp(s.v[i] - m);
+    const float inv = 1.0 / pee_wg_sum(sum);
+    for (uint i = tid; i < ld; i += nt) {
+        float v = i < n ? exp(s.v[i] - m) * inv : 0.0;
+        if (wide) p32.v[i] = v;
+        else p.v[i] = float16_t(v);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_row_lse: per row of logits, the maximum and the log-sum-exp (the CTC
+// head's transcript-independent normalizers).
+// Buffers: 0 logits f32, 1 max out, 2 lse out. Params: 3 n, 4 ld.
+// Grid: one workgroup per row.
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_row_lse
+void main() {
+    const uint row = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex, nt = gl_WorkGroupSize.x;
+    const uint n = arg_u32(3), ld = arg_u32(4);
+    F32 s = F32(arg(0) + 4ul * uint64_t(row) * ld);
+    float m = -3.0e38;
+    for (uint i = tid; i < n; i += nt) m = max(m, s.v[i]);
+    m = pee_wg_max(m);
+    float sum = 0.0;
+    for (uint i = tid; i < n; i += nt) sum += exp(s.v[i] - m);
+    sum = pee_wg_sum(sum);
+    if (tid == 0) {
+        F32(arg(1)).v[row] = m;
+        F32(arg(2)).v[row] = log(sum) + m;
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_im2col3: the columns of a kernel-3, padding-1 Conv1d over time (the
+// speaker head's subpixel upsample) in the weight's (out, in, k) order:
+// out[t][c * 3 + k] = x[t + k - 1][c], zero past either end.
+// Buffers: 0 x f16 [T][C], 1 out f16 [T][3 C]. Params: 2 T, 3 C.
+// Grid: threads (3 C, T).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_im2col3
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint T = arg_u32(2), C = arg_u32(3);
+    const uint i = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y;
+    const uint c = i / 3, k = i - 3 * c;
+    const int src = int(t) + int(k) - 1;
+    float16_t v = float16_t(0.0);
+    if (src >= 0 && src < int(T)) v = F16(arg(0)).v[uint(src) * C + c];
+    F16(arg(1)).v[t * 3 * C + i] = v;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_fuse: the thresholded speaker fusion, fused[t][d] = ln[t][d] +
+// sum_s kernel[s][d] * z[t][s] (z the layer-normed binary activity, from the
+// host), stored f16 (the projection's input) and optionally f32.
+// Buffers: 0 ln f32 [T][D], 1 kernel f32 [S][D], 2 z f32 [T][S], 3 out f16,
+// 4 out f32. Params: 5 D, 6 S, 7 want f32. Grid: threads (D, T).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_fuse
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint D = arg_u32(5), S = arg_u32(6), want32 = arg_u32(7);
+    const uint d = gl_GlobalInvocationID.x, t = gl_GlobalInvocationID.y;
+    F32 k = F32(arg(1)), z = F32(arg(2) + 4ul * uint64_t(t) * S);
+    float inf = 0.0;
+    for (uint s = 0; s < S; ++s) inf += k.v[s * D + d] * z.v[s];
+    const uint64_t at = uint64_t(t) * D + d;
+    const float y = F32(arg(0) + 4ul * at).v[0] + inf;
+    F16(arg(3) + 2ul * at).v[0] = float16_t(y);
+    if (want32 != 0u) F32(arg(4) + 4ul * at).v[0] = y;
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// pee_gather_rows: out[i] = src[idx[i]], rows of `words` 32-bit words (the
+// CTC classifier rows of the requested classes). An index at or past
+// src_rows writes a zero row instead of reading past the source (the host
+// rejects such indices first; this keeps the address in bounds regardless).
+// Buffers: 0 src, 1 idx u32, 2 out. Params: 3 words, 4 src_rows.
+// Grid: threads (words, rows).
+// ---------------------------------------------------------------------------
+#ifdef KERNEL_pee_gather_rows
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    const uint words = arg_u32(3), src_rows = arg_u32(4);
+    const uint w = gl_GlobalInvocationID.x, i = gl_GlobalInvocationID.y;
+    const uint r = U32(arg(1)).v[i];
+    uint v = 0u;
+    if (r < src_rows) v = U32(arg(0) + 4ul * uint64_t(r) * words).v[w];
+    U32(arg(2) + 4ul * uint64_t(i) * words).v[w] = v;
+}
+#endif

@@ -2284,6 +2284,70 @@ pub fn moe_gate_up_slotted(
     }
 }
 
+/// Whether [`moe_up_relu2`] has a kernel for experts of `ty`.
+pub fn moe_up_relu2_supports(ty: GgmlType) -> bool {
+    matches!(
+        ty,
+        GgmlType::Q8_0
+            | GgmlType::Q4K
+            | GgmlType::Q5K
+            | GgmlType::Q6K
+            | GgmlType::Iq4Nl
+            | GgmlType::Bf16
+    )
+}
+
+/// Routed experts without a gate (Nemotron-H): `act[i * used + s] =
+/// bf16(relu(up_e x_i)^2)` for expert `e = sel[i * used + s]`, each up row
+/// rounded to bfloat16 before the activation (as [`moe_gate_up`] rounds its
+/// gate and up). Combine with [`moe_down`].
+#[allow(clippy::too_many_arguments)]
+pub fn moe_up_relu2(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    up: &QWeight,
+    ff: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    act: &Tensor,
+    m: usize,
+    used: usize,
+) -> Result<()> {
+    ensure!(ff > 0 && up.rows.is_multiple_of(ff), "expert rows {} of {ff}", up.rows);
+    ensure!(up.cols.is_multiple_of(32), "expert rows of {}", up.cols);
+    ensure!(x.dtype() == DType::BF16 && x.numel() >= m * up.cols, "expert input");
+    ensure!(sel.dtype() == DType::U32 && sel.numel() >= m * used, "selection");
+    ensure!(
+        act.dtype() == DType::BF16 && act.numel() >= m * used * ff,
+        "expert activations"
+    );
+    let name = match up.ty {
+        GgmlType::Q8_0 => "qg_moe_up_relu2_q8_0",
+        GgmlType::Q4K => "qg_moe_up_relu2_q4_k",
+        GgmlType::Q5K => "qg_moe_up_relu2_q5_k",
+        GgmlType::Q6K => "qg_moe_up_relu2_q6_k",
+        GgmlType::Iq4Nl => "qg_moe_up_relu2_iq4_nl",
+        GgmlType::Bf16 => "qg_moe_up_relu2_bf16",
+        other => anyhow::bail!("no ungated expert up over {other:?}"),
+    };
+    let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[up.t.binding(), x.binding(), sel.binding(), act.binding()],
+        &[
+            &u32_bytes(up.cols),
+            &u32_bytes(ff),
+            &u32_bytes(up.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(up.rows / ff),
+        ],
+        Grid::Threadgroups {
+            groups: (ff.div_ceil(8), m * used, 1),
+            threadgroup: (256, 1, 1),
+        },
+    )
+}
+
 /// `LILY_QG_MOE=old`: the one-row-a-subgroup expert kernels (A/B).
 fn old_moe() -> bool {
     qg_old_moe()
@@ -2882,6 +2946,107 @@ pub fn moe_grouped(
     pass.memory_barrier()?;
     dispatch_moe_grouped_gate_up(
         ctx, pass, gate, up, down, ff, x, sc, used, max_tiles, r128,
+    )?;
+    pass.memory_barrier()?;
+    dispatch_moe_grouped_down(ctx, pass, down, hidden, sc, max_tiles, r128)?;
+    pass.memory_barrier()?;
+    moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
+}
+
+fn grouped_up_relu2_name(ty: GgmlType, r128: bool) -> Option<&'static str> {
+    Some(match (ty, r128) {
+        (GgmlType::Q8_0, false) => "qg_gemm_moe_up_relu2_q8_0",
+        (GgmlType::Q6K, false) => "qg_gemm_moe_up_relu2_q6_k",
+        (GgmlType::Q5K, false) => "qg_gemm_moe_up_relu2_q5_k",
+        (GgmlType::Q4K, false) => "qg_gemm_moe_up_relu2_q4_k",
+        (GgmlType::Iq4Nl, false) => "qg_gemm_moe_up_relu2_iq4_nl",
+        (GgmlType::Bf16, false) => "qg_gemm_moe_up_relu2_bf16",
+        (GgmlType::Q8_0, true) => "qg_gemm_moe_up_relu2_q8_0_r128",
+        (GgmlType::Q6K, true) => "qg_gemm_moe_up_relu2_q6_k_r128",
+        (GgmlType::Q5K, true) => "qg_gemm_moe_up_relu2_q5_k_r128",
+        (GgmlType::Q4K, true) => "qg_gemm_moe_up_relu2_q4_k_r128",
+        (GgmlType::Iq4Nl, true) => "qg_gemm_moe_up_relu2_iq4_nl_r128",
+        (GgmlType::Bf16, true) => "qg_gemm_moe_up_relu2_bf16_r128",
+        _ => return None,
+    })
+}
+
+/// Whether [`moe_grouped_relu2`] has matrix-unit kernels for `(up, down)`.
+pub fn moe_grouped_relu2_supports(up: GgmlType, down: GgmlType) -> bool {
+    grouped_up_relu2_name(up, false).is_some()
+        && grouped_down_name(down, false).is_some()
+}
+
+/// Routed experts without a gate (Nemotron-H) over a run of `m` rows grouped
+/// by expert, on the matrix units: the output of [`moe_up_relu2`] then
+/// [`moe_down`] with the shared expert, up to the operands' rounding to
+/// bfloat. Each expert's weights are read once per 64 (or 128) of its rows
+/// instead of once per (row, slot), which is what makes prefill fast. `ff`
+/// must be a multiple of 64: the up tiles write 64 activation columns at a
+/// time and the down GEMM reads `down.cols` of them, so no column past `ff`
+/// may be written.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_relu2(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
+    ensure!(
+        moe_grouped_relu2_supports(up.ty, down.ty),
+        "no grouped ungated expert kernels for up {:?} and down {:?}",
+        up.ty,
+        down.ty
+    );
+    ensure!(ff.is_multiple_of(64), "grouped ungated experts of {ff} rows");
+    let (pairs, n_slots, r128) = validate_moe_grouped_routed(
+        up, up, down, ff, hidden, x, sel, sc, None, m, used, experts, false,
+    )?;
+    ensure!(
+        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
+        "grouped MoE output"
+    );
+    let tile_rows = if r128 { 128 } else { 64 };
+    let max_tiles = dispatch_moe_group(
+        ctx, pass, sel, sc, None, pairs, experts, n_slots, tile_rows, 1024, true,
+    )?;
+    pass.memory_barrier()?;
+    let name = grouped_up_relu2_name(up.ty, r128)
+        .ok_or_else(|| anyhow::anyhow!("no grouped ungated up over {:?}", up.ty))?;
+    let up_k = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &up_k,
+        &[
+            x.binding(),
+            up.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(up.cols),
+            &u32_bytes(up.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(up.cols),
+            &u32_bytes(down.cols),
+        ],
+        Grid::Threadgroups {
+            groups: (ff / 64, max_tiles, 1),
+            threadgroup: (128, 1, 1),
+        },
     )?;
     pass.memory_barrier()?;
     dispatch_moe_grouped_down(ctx, pass, down, hidden, sc, max_tiles, r128)?;
@@ -6453,6 +6618,183 @@ pub fn moe_grouped_i8(
         pass.memory_barrier()?;
         project()?;
     }
+    moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
+}
+
+/// Whether [`moe_grouped_relu2_i8`] has kernels for `(up, down)` experts.
+#[cfg(target_os = "linux")]
+pub fn moe_grouped_relu2_i8_supports(up: GgmlType, down: GgmlType) -> bool {
+    matches!(up, GgmlType::Q8_0 | GgmlType::Iq4Nl)
+        && grouped_down_i8_name(down).is_some()
+}
+
+#[cfg(target_os = "linux")]
+fn grouped_down_i8_name(down: GgmlType) -> Option<&'static str> {
+    Some(match down {
+        GgmlType::Q8_0 => "qg_gemm_moe_down_i8_q8_0",
+        GgmlType::Iq4Nl => "qg_gemm_moe_down_i8_iq4_nl",
+        GgmlType::Iq4Xs => "qg_gemm_moe_down_i8_iq4_xs",
+        GgmlType::Q4K => "qg_gemm_moe_down_i8_q4_k",
+        GgmlType::Q5K => "qg_gemm_moe_down_i8_q5_k",
+        GgmlType::Q6K => "qg_gemm_moe_down_i8_q6_k",
+        _ => return None,
+    })
+}
+
+/// [`moe_grouped_relu2`] on 16x16x16 `SINT8 x SINT8 -> SINT32` cooperative
+/// matrices (`qwen_gguf_moe_i8.comp`): `x` quantized once per 32 values into
+/// `x_i8_scratch`, the up projection's raw int8 codes (Q8_0, IQ4_NL through
+/// its table) against it with `relu(u)^2` quantized in-register into
+/// `sc.act`, the down projection over those codes into `sc.down`, then
+/// [`moe_combine`]. The activations are rounded to int8 codes per 32
+/// values where the bfloat path rounds weights to bfloat; the int8 matrix
+/// units do twice the bfloat ones' work per cycle.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn moe_grouped_relu2_i8(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    up: &QWeight,
+    down: &QWeight,
+    ff: usize,
+    hidden: usize,
+    x: &Tensor,
+    sel: &Tensor,
+    scores: &Tensor,
+    shared: SharedAdd<'_>,
+    out: &Tensor,
+    sc: &MoeGroupScratch,
+    x_i8_scratch: &Tensor,
+    m: usize,
+    used: usize,
+    experts: usize,
+) -> Result<()> {
+    ensure!(
+        ctx.matrix16_int8(),
+        "grouped INT8 experts need 16x16x16 INT8 cooperative matrices"
+    );
+    ensure!(
+        moe_grouped_relu2_i8_supports(up.ty, down.ty),
+        "no grouped INT8 ungated expert kernels for up {:?} and down {:?}",
+        up.ty,
+        down.ty
+    );
+    let k_align = |ty: GgmlType| {
+        if matches!(ty, GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Iq4Xs)
+        {
+            256usize
+        } else {
+            64usize
+        }
+    };
+    ensure!(
+        up.cols.is_multiple_of(64)
+            && down.cols.is_multiple_of(k_align(down.ty))
+            && ff.is_multiple_of(64)
+            && ff <= down.cols
+            && hidden.is_multiple_of(64),
+        "grouped INT8 ungated experts of {ff} x {} and {hidden} x {}",
+        up.cols,
+        down.cols
+    );
+    let need_x = moe_grouped_i8_x_bytes_for(m, up.cols, up.ty)
+        .ok_or_else(|| anyhow::anyhow!("grouped INT8 experts: x_i8 overflow"))?;
+    ensure!(
+        x_i8_scratch.byte_len() >= need_x && x_i8_scratch.binding().1.is_multiple_of(8),
+        "grouped INT8 experts: x_i8 scratch {} < {need_x}",
+        x_i8_scratch.byte_len()
+    );
+    let need_act = moe_grouped_i8_x_bytes_for(sc.capacity, ff, down.ty)
+        .ok_or_else(|| anyhow::anyhow!("grouped INT8 experts: sc.act overflow"))?;
+    ensure!(
+        sc.act.byte_len() >= need_act && sc.act.binding().1.is_multiple_of(8),
+        "grouped INT8 experts: sc.act {} < {need_act}",
+        sc.act.byte_len()
+    );
+    ensure!(
+        up.t.binding().1.is_multiple_of(2) && down.t.binding().1.is_multiple_of(2),
+        "grouped INT8 experts: weight offsets must be 2-byte aligned"
+    );
+    let (pairs, n_slots, _) = validate_moe_grouped_routed(
+        up, up, down, ff, hidden, x, sel, sc, None, m, used, experts, false,
+    )?;
+    ensure!(
+        out.dtype() == DType::BF16 && out.numel() >= m * hidden,
+        "grouped INT8 experts output"
+    );
+    let x_i8 = x_i8_scratch.binding();
+    let max_tiles = dispatch_moe_group(
+        ctx, pass, sel, sc, None, pairs, experts, n_slots, 64, 1024, true,
+    )?;
+    let q_pipe =
+        ctx.pipeline("qg_quant_bf16_to_i8_g32_row", SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &q_pipe,
+        &[x.binding(), x_i8],
+        &[&u32_bytes(m), &u32_bytes(up.cols)],
+        Grid::Threadgroups {
+            groups: ((up.cols / 32).div_ceil(16), m.min(32_768), m.div_ceil(32_768)),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let up_name = match up.ty {
+        GgmlType::Q8_0 => "qg_gemm_moe_up_relu2_i8_q8_0",
+        GgmlType::Iq4Nl => "qg_gemm_moe_up_relu2_i8_iq4_nl",
+        other => anyhow::bail!("grouped INT8 ungated up over {other:?}"),
+    };
+    let up_pipe = ctx.pipeline(up_name, SOURCE, MslVersion::V4_0)?;
+    // The gate/up ABI, `up` again at buffer 6 (unread).
+    pass.dispatch_at(
+        &up_pipe,
+        &[
+            x_i8,
+            up.t.binding(),
+            sc.act.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+            up.t.binding(),
+        ],
+        &[
+            &u32_bytes(ff),
+            &u32_bytes(up.cols),
+            &u32_bytes(up.row_bytes),
+            &u32_bytes(used),
+            &u32_bytes(m),
+            &u32_bytes(sc.capacity),
+        ],
+        Grid::Threadgroups {
+            groups: (ff / 64, max_tiles, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
+    let dn_name = grouped_down_i8_name(down.ty)
+        .ok_or_else(|| anyhow::anyhow!("grouped INT8 down over {:?}", down.ty))?;
+    let dn_pipe = ctx.pipeline(dn_name, SOURCE, MslVersion::V4_0)?;
+    pass.dispatch_at(
+        &dn_pipe,
+        &[
+            sc.act.binding(),
+            down.t.binding(),
+            sc.down.binding(),
+            sc.pairs.binding(),
+            sc.tiles.binding(),
+            sc.tile_count.binding(),
+        ],
+        &[
+            &u32_bytes(hidden),
+            &u32_bytes(ff),
+            &u32_bytes(down.row_bytes),
+            &u32_bytes(sc.capacity),
+        ],
+        Grid::Threadgroups {
+            groups: (hidden / 64, max_tiles, 1),
+            threadgroup: (128, 1, 1),
+        },
+    )?;
+    pass.memory_barrier()?;
     moe_combine(ctx, pass, sc, scores, shared, out, m, used, hidden)
 }
 

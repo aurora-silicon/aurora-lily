@@ -414,6 +414,13 @@ pub fn validate_spec(
                         });
                     }
                 }
+                GraphOp::Mamba2Block { .. } => {
+                    errors.push(ValidationError::InvalidOp {
+                        context: ctx,
+                        message: "mamba2_block is supported for GGUF checkpoints only"
+                            .into(),
+                    });
+                }
                 GraphOp::GdnBlock {
                     qkv_weight,
                     gate_weight,
@@ -1406,6 +1413,30 @@ pub fn validate_spec(
     }
 }
 
+/// The recurrent cache uses whole state-width tiles. Reject impossible shapes
+/// before either validation or loading computes tensor sizes from a sidecar.
+pub(crate) fn supports_mamba2_block(
+    dims: crate::kernels::mamba2::ScanDims,
+    taps: usize,
+) -> bool {
+    if !dims.supported()
+        || !(2..=crate::kernels::mamba2::MAX_CONV_KERNEL).contains(&taps)
+    {
+        return false;
+    }
+    let Some(inner) = dims.heads.checked_mul(dims.head_dim) else {
+        return false;
+    };
+    inner.is_multiple_of(dims.state)
+        && dims
+            .groups
+            .checked_mul(2 * dims.state)
+            .and_then(|bc| bc.checked_add(inner))
+            .and_then(|conv| conv.checked_add(inner))
+            .and_then(|xzbc| xzbc.checked_add(dims.heads))
+            .is_some_and(|width| u32::try_from(width).is_ok())
+}
+
 /// Strictly validates `spec` against a GGUF checkpoint: schema version, dims,
 /// schedule, SSA liveness, ggml-order tensor shapes, float/quant types, and
 /// 100% tensor coverage.
@@ -1638,6 +1669,73 @@ pub fn validate_spec_gguf(
                         });
                     }
                 }
+                GraphOp::Mamba2Block {
+                    in_weight,
+                    conv_weight,
+                    conv_bias,
+                    ssm_a,
+                    ssm_d,
+                    dt_bias,
+                    norm_weight,
+                    out_weight,
+                    heads,
+                    head_dim,
+                    groups,
+                    state_size,
+                    conv_kernel,
+                    ..
+                } => {
+                    num_gdn_layers += 1;
+                    let dims = crate::kernels::mamba2::ScanDims {
+                        heads: *heads,
+                        head_dim: *head_dim,
+                        groups: *groups,
+                        state: *state_size,
+                    };
+                    if !supports_mamba2_block(dims, *conv_kernel) {
+                        errors.push(ValidationError::InvalidOp {
+                            context: ctx,
+                            message: format!(
+                                "invalid Mamba-2 geometry heads={heads}, head_dim={head_dim}, groups={groups}, state={state_size}, conv_kernel={conv_kernel}"
+                            ),
+                        });
+                        continue;
+                    }
+                    let inner = heads * head_dim;
+                    let conv_dim = inner + 2 * groups * state_size;
+                    for (tag, tpl, out_f, in_f) in [
+                        ("in", in_weight, inner + conv_dim + heads, h),
+                        ("out", out_weight, h, inner),
+                    ] {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            out_f,
+                            in_f,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                    }
+                    for (tag, tpl, len) in [
+                        ("conv", conv_weight, conv_dim * conv_kernel),
+                        ("conv_bias", conv_bias, conv_dim),
+                        ("ssm_a", ssm_a, *heads),
+                        ("ssm_d", ssm_d, *heads),
+                        ("dt_bias", dt_bias, *heads),
+                        ("norm", norm_weight, inner),
+                    ] {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.{tag}"),
+                            &expand_layer_template(tpl, layer),
+                            len,
+                            &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                }
                 GraphOp::GdnBlock {
                     qkv_weight,
                     gate_weight,
@@ -1720,6 +1818,8 @@ pub fn validate_spec_gguf(
                     shared_up_weight,
                     shared_down_weight,
                     shared_expert_gate,
+                    relu2,
+                    router_bias,
                     ..
                 } => {
                     if *num_experts == 0 || *top_k == 0 || *top_k > *num_experts {
@@ -1729,6 +1829,16 @@ pub fn validate_spec_gguf(
                                 "invalid MoE config num_experts={num_experts}, top_k={top_k}"
                             ),
                         });
+                    }
+                    if let Some(rb) = router_bias {
+                        check_gguf_float(
+                            gguf,
+                            &format!("{ctx}.router_bias"),
+                            &expand_layer_template(rb, layer),
+                            *num_experts,
+                            &mut consumed,
+                            &mut errors,
+                        );
                     }
                     check_gguf_matrix(
                         gguf,
@@ -1758,6 +1868,17 @@ pub fn validate_spec_gguf(
                                 &mut errors,
                             );
                         }
+                    } else if *relu2 {
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.expert_up"),
+                            &expand_layer_template(up_weight, layer),
+                            num_experts * intermediate_size,
+                            h,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
                     } else {
                         check_gguf_matrix(
                             gguf,
@@ -1807,6 +1928,39 @@ pub fn validate_spec_gguf(
                             &expand_layer_template(es, layer),
                             *num_experts,
                             &mut consumed,
+                            &mut errors,
+                        );
+                    }
+                    if *relu2
+                        && shared_gate_weight.is_none()
+                        && let (Some(su), Some(sd)) =
+                            (shared_up_weight, shared_down_weight)
+                    {
+                        let su_name = resolve_gguf_tensor_name(
+                            gguf,
+                            &expand_layer_template(su, layer),
+                        );
+                        let s_inter = gguf
+                            .tensor(&su_name)
+                            .map_or(*intermediate_size, |t| t.rows());
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.shared_up"),
+                            &expand_layer_template(su, layer),
+                            s_inter,
+                            h,
+                            &mut consumed,
+                            &mut weight_storage,
+                            &mut errors,
+                        );
+                        check_gguf_matrix(
+                            gguf,
+                            &format!("{ctx}.shared_down"),
+                            &expand_layer_template(sd, layer),
+                            h,
+                            s_inter,
+                            &mut consumed,
+                            &mut weight_storage,
                             &mut errors,
                         );
                     }
@@ -2864,7 +3018,8 @@ fn check_template_ssa(
                     env.insert(output.clone(), w);
                 }
             }
-            GraphOp::GdnBlock { input, output, .. } => {
+            GraphOp::GdnBlock { input, output, .. }
+            | GraphOp::Mamba2Block { input, output, .. } => {
                 require_act(
                     &env,
                     tpl_name,
@@ -3038,7 +3193,7 @@ fn infer_op_input_width(
                     env.insert(output.clone(), w);
                 }
             }
-            GraphOp::GdnBlock { output, .. } => {
+            GraphOp::GdnBlock { output, .. } | GraphOp::Mamba2Block { output, .. } => {
                 env.insert(output.clone(), hidden_size);
             }
             GraphOp::Add { a, output, .. } => {
@@ -3512,6 +3667,7 @@ fn op_tag(op: &GraphOp) -> &'static str {
         GraphOp::SigmoidMul { .. } => "sigmoid_mul",
         GraphOp::SquaredRelu { .. } => "squared_relu",
         GraphOp::GdnBlock { .. } => "gdn_block",
+        GraphOp::Mamba2Block { .. } => "mamba2_block",
         GraphOp::Add { .. } => "add",
         GraphOp::Scale { .. } => "scale",
         GraphOp::MoeBlock { .. } => "moe_block",

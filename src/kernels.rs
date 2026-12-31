@@ -8,6 +8,28 @@ use crate::tensor::Tensor;
 #[cfg(target_os = "linux")]
 use crate::weights::QuantWeights;
 
+/// Emit each observed prefill route at most once in a benchmark subprocess.
+pub(crate) fn trace_speech_route(route: &'static str) {
+    use std::sync::Once;
+
+    static GROUPED: Once = Once::new();
+    static INT8: Once = Once::new();
+    static STAGED: Once = Once::new();
+    static FA: Once = Once::new();
+    let seen = match route {
+        "grouped" => &GROUPED,
+        "int8" => &INT8,
+        "staged" => &STAGED,
+        "fa" => &FA,
+        _ => unreachable!("unknown speech route"),
+    };
+    seen.call_once(|| {
+        if std::env::var("LILY_TRANSCRIBE_TRACE_ROUTES").as_deref() == Ok("1") {
+            eprintln!("SALM route: {route}");
+        }
+    });
+}
+
 #[cfg(target_os = "linux")]
 pub mod ane;
 pub mod attention;
@@ -28,12 +50,14 @@ pub mod inkling2;
 pub mod kv_nvfp4h;
 pub(crate) mod linear;
 pub mod loop_sidecar;
+pub mod mamba2;
 pub mod mistral_embed;
 pub mod mlx_ext;
 pub mod mlx_f32;
 pub mod moe;
 pub(crate) mod moe_dispatch;
 pub mod norm;
+pub mod pee;
 pub mod ple;
 pub(crate) mod projection;
 pub mod qsa;

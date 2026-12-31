@@ -1502,6 +1502,42 @@ fn scale_bf16_matches_cpu_out_and_in_place() {
     assert_eq!(inp.to_f32().expect("read in-place"), expected);
 }
 
+/// Midpoints with even and odd low bits, subnormals, overflow, signed
+/// zero and NaN payloads, including a partial final workgroup.
+#[test]
+fn round_bf16_f32_preserves_special_bits_and_rounds_ties_even() {
+    let ctx = MetalContext::new().expect("metal context");
+    let cases = [
+        0,
+        0x8000_0000,
+        0x0000_8000,
+        0x8000_8001,
+        0x3f80_7fff,
+        0x3f80_8000,
+        0x3f80_8001,
+        0x3f81_8000,
+        0xbf81_8000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc1_2345,
+        0xff80_0001,
+    ];
+    for n in [1, 255, 256, 257] {
+        let input: Vec<_> =
+            cases.into_iter().cycle().take(n).map(f32::from_bits).collect();
+        let x = Tensor::from_f32(&ctx, &input, &[n]).unwrap();
+        let pass = ctx.begin().unwrap();
+        round_bf16_f32(&ctx, &pass, &x).unwrap();
+        pass.commit_wait().unwrap();
+        let rounded = cpu_ref::round_bf16(&input);
+        for (i, got) in x.to_f32().unwrap().iter().enumerate() {
+            let want = if input[i].is_finite() { rounded[i] } else { input[i] };
+            assert_eq!(got.to_bits(), want.to_bits(), "n={n} i={i}");
+        }
+    }
+}
+
 #[test]
 fn squared_relu_bf16_matches_cpu_with_and_without_clamp() {
     let ctx = MetalContext::new().expect("metal context");

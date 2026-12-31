@@ -133,7 +133,27 @@ pub(super) fn run_moe_block<'a>(
     dequant_scratch: &Tensor,
     f32_gemm_scratch: &Tensor,
     ms: &MoeScratch,
+    verifying: bool,
 ) -> Result<()> {
+    if m_cfg.relu2 {
+        return run_relu2_moe_block(
+            ctx,
+            pass,
+            m_cfg,
+            inp,
+            out,
+            m,
+            h,
+            dequant_scratch,
+            f32_gemm_scratch,
+            ms,
+            verifying,
+        );
+    }
+    ensure!(
+        m_cfg.router_bias.is_none(),
+        "sigmoid routing is only implemented for ungated ReLU² experts"
+    );
     let e = m_cfg.num_experts;
     let k = m_cfg.top_k;
     let inter = m_cfg.intermediate_size;
@@ -824,6 +844,371 @@ pub(super) fn run_moe_block<'a>(
             };
             for i in 0..h {
                 acc[i] += scale * d_v[i];
+            }
+        }
+    }
+    let out_bf16: Vec<bf16> = out_f32.into_iter().map(bf16::from_f32).collect();
+    out.write_bytes(bytemuck::cast_slice(&out_bf16))
+}
+
+/// The per-slot kernels accept padded down rows. Grouping and INT8 add
+/// stricter requirements after this check, never instead of it.
+fn relu2_gpu_eligible(
+    up: &QWeight,
+    down: &QWeight,
+    experts: usize,
+    used: usize,
+    h: usize,
+    inter: usize,
+) -> bool {
+    qwen_gguf::moe_up_relu2_supports(up.ty)
+        && gguf_moe_down_supports(down.ty)
+        && up.rows == experts * inter
+        && down.rows == experts * h
+        && inter <= down.cols
+        && up.cols == h
+        && h.is_multiple_of(32)
+        && inter.is_multiple_of(32)
+        && experts <= crate::kernels::mamba2::MAX_ROUTER_EXPERTS
+        && used <= 32
+}
+
+fn relu2_grouped_eligible(
+    up: &QWeight,
+    down: &QWeight,
+    m: usize,
+    inter: usize,
+    verifying: bool,
+    enabled: bool,
+) -> bool {
+    m > 1
+        && !verifying
+        && enabled
+        && qwen_gguf::moe_grouped_relu2_supports(up.ty, down.ty)
+        && inter == down.cols
+        && inter.is_multiple_of(64)
+        && up.cols.is_multiple_of(64)
+}
+
+#[cfg(target_os = "linux")]
+fn relu2_i8_eligible(
+    up: &QWeight,
+    down: &QWeight,
+    m: usize,
+    sc: &qwen_gguf::MoeGroupScratch,
+    scratch: &Tensor,
+    enabled: impl FnOnce() -> bool,
+) -> bool {
+    m >= 16
+        && enabled()
+        && qwen_gguf::moe_grouped_relu2_i8_supports(up.ty, down.ty)
+        && up.t.binding().1.is_multiple_of(2)
+        && down.t.binding().1.is_multiple_of(2)
+        && scratch.binding().1.is_multiple_of(8)
+        && qwen_gguf::moe_grouped_i8_x_bytes_for(m, up.cols, up.ty)
+            .is_some_and(|need| scratch.byte_len() >= need)
+        && sc.act.binding().1.is_multiple_of(8)
+        && qwen_gguf::moe_grouped_i8_x_bytes_for(sc.capacity(), down.cols, down.ty)
+            .is_some_and(|need| sc.act.byte_len() >= need)
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/runner_relu2_boundary.rs"]
+mod relu2_boundary;
+
+/// Nemotron-H MoE: sigmoid routing with a selection bias, ungated ReLU²
+/// routed experts and one ungated ReLU² shared expert, summed by the routed
+/// down/combine kernel (`shared_gate_open` makes the shared add unit-weight).
+#[allow(clippy::too_many_arguments)]
+fn run_relu2_moe_block<'a>(
+    ctx: &'a MetalContext,
+    pass: &mut Option<ComputePass<'a>>,
+    m_cfg: &LoadedMoe,
+    inp: &Tensor,
+    out: &Tensor,
+    m: usize,
+    h: usize,
+    dequant_scratch: &Tensor,
+    f32_gemm_scratch: &Tensor,
+    ms: &MoeScratch,
+    verifying: bool,
+) -> Result<()> {
+    let e = m_cfg.num_experts;
+    let k = m_cfg.top_k;
+    let inter = m_cfg.intermediate_size;
+    let bias =
+        m_cfg.router_bias.as_ref().context("ReLU² MoE without sigmoid routing")?;
+    let router_logits = ms.router_logits.view(0, &[m, e])?;
+    let topk_idx = ms.topk_idx.view(0, &[m, k])?;
+    let topk_scores = ms.topk_scores.view(0, &[m, k])?;
+    let expert_act = ms.expert_act.view(0, &[m * k, inter])?;
+    let shared_buf = ms.shared_buf.view(0, &[m, h])?;
+    let shared_gate_open = ms.shared_gate_open.view(0, &[m])?;
+
+    let routed_gpu = match (&m_cfg.expert_up, &m_cfg.expert_down) {
+        (LinearWeights::Gguf(u), LinearWeights::Gguf(d))
+            if u.parts.len() == 1 && d.parts.len() == 1 =>
+        {
+            let (uq, dq) = (&u.parts[0], &d.parts[0]);
+            relu2_gpu_eligible(uq, dq, e, k, h, inter).then_some((uq, dq))
+        }
+        _ => None,
+    };
+    let Some((uq, dq)) = routed_gpu else {
+        return relu2_moe_host(ctx, pass, m_cfg, inp, out, m, h);
+    };
+
+    dispatch_linear_pass(
+        ctx,
+        pass,
+        &m_cfg.router,
+        inp,
+        &router_logits,
+        m,
+        dequant_scratch,
+        f32_gemm_scratch,
+    )?;
+    // Prefill groups the (row, slot) pairs by expert so each expert's
+    // weights are read once per tile of rows instead of once per pair (the
+    // per-slot kernels below spend most of a long prompt re-reading them).
+    // `LILY_RELU2_GROUPED=0` keeps prefill on the per-slot kernels (A/B).
+    static GROUPED_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let grouped_on = *GROUPED_ON.get_or_init(|| {
+        crate::kernels::linear::env_flag_default_on("LILY_RELU2_GROUPED")
+    });
+    // Verification must use the same per-slot reductions as single-token
+    // decode. Grouped prefill changes the BF16 result before routing in the
+    // next layer, even on the first (mandatory) row of a rejected draft.
+    let grouped = relu2_grouped_eligible(
+        uq,
+        dq,
+        m,
+        inter,
+        verifying,
+        grouped_on && ctx.matrix_units(),
+    )
+    .then(|| ms.gguf_group(dq.cols, h))
+    .flatten()
+    .filter(|sc| sc.capacity() >= m * k);
+    {
+        let p = open_pass(ctx, pass)?;
+        crate::kernels::mamba2::sigmoid_router_topk(
+            ctx,
+            p,
+            &router_logits,
+            bias,
+            &topk_idx,
+            &topk_scores,
+            m,
+            e,
+            k,
+            m_cfg.norm_topk_prob,
+            m_cfg.routed_scale,
+        )?;
+        p.memory_barrier()?;
+        if grouped.is_none() {
+            qwen_gguf::moe_up_relu2(
+                ctx,
+                p,
+                uq,
+                inter,
+                inp,
+                &topk_idx,
+                &expert_act,
+                m,
+                k,
+            )?;
+            p.memory_barrier()?;
+        }
+    }
+    let has_shared =
+        if let (Some(su), Some(sd)) = (&m_cfg.shared_up, &m_cfg.shared_down) {
+            let si = su.out_features();
+            let u_s = ms
+                .shared_u
+                .as_ref()
+                .context("shared_u scratch missing")?
+                .view(0, &[m, si])?;
+            let a_s = ms
+                .shared_a
+                .as_ref()
+                .context("shared_a scratch missing")?
+                .view(0, &[m, si])?;
+            dispatch_linear_pass(
+                ctx,
+                pass,
+                su,
+                inp,
+                &u_s,
+                m,
+                dequant_scratch,
+                f32_gemm_scratch,
+            )?;
+            {
+                let p = open_pass(ctx, pass)?;
+                elementwise::squared_relu_bf16(ctx, p, &u_s, &a_s, None)?;
+                p.memory_barrier()?;
+            }
+            dispatch_linear_pass(
+                ctx,
+                pass,
+                sd,
+                &a_s,
+                &shared_buf,
+                m,
+                dequant_scratch,
+                f32_gemm_scratch,
+            )?;
+            true
+        } else {
+            false
+        };
+    if let Some(sc) = grouped {
+        let shared_out = if has_shared {
+            shared_buf
+        } else {
+            ms.shared_zero_buf.view(0, &[m, h])?
+        };
+        let shared = qwen_gguf::SharedAdd { out: &shared_out, gate: &shared_gate_open };
+        let p = open_pass(ctx, pass)?;
+        // INT8 matrix units (M5) where the formats have kernels, from 16 rows
+        // (Qwen's rule; `LILY_INT8_MOE=0` keeps the bfloat GEMMs).
+        #[cfg(target_os = "linux")]
+        if relu2_i8_eligible(uq, dq, m, sc, dequant_scratch, || {
+            ctx.matrix16_int8() && qwen_gguf::i8_moe_enabled(ctx)
+        }) {
+            qwen_gguf::moe_grouped_relu2_i8(
+                ctx,
+                p,
+                uq,
+                dq,
+                inter,
+                h,
+                inp,
+                &topk_idx,
+                &topk_scores,
+                shared,
+                out,
+                sc,
+                dequant_scratch,
+                m,
+                k,
+                e,
+            )?;
+            crate::kernels::trace_speech_route("grouped");
+            crate::kernels::trace_speech_route("int8");
+            return p.memory_barrier();
+        }
+        qwen_gguf::moe_grouped_relu2(
+            ctx,
+            p,
+            uq,
+            dq,
+            inter,
+            h,
+            inp,
+            &topk_idx,
+            &topk_scores,
+            shared,
+            out,
+            sc,
+            m,
+            k,
+            e,
+        )?;
+        crate::kernels::trace_speech_route("grouped");
+        return p.memory_barrier();
+    }
+    let shared = has_shared
+        .then_some(qwen_gguf::SharedAdd { out: &shared_buf, gate: &shared_gate_open });
+    let p = open_pass(ctx, pass)?;
+    qwen_gguf::moe_down(
+        ctx,
+        p,
+        dq,
+        inter,
+        h,
+        &expert_act,
+        &topk_idx,
+        &topk_scores,
+        shared,
+        out,
+        m,
+        k,
+    )?;
+    p.memory_barrier()
+}
+
+/// Exact f32 host path of [`run_relu2_moe_block`] for expert formats without
+/// a kernel (and the reference the GPU path is checked against).
+fn relu2_moe_host<'a>(
+    ctx: &'a MetalContext,
+    pass: &mut Option<ComputePass<'a>>,
+    m_cfg: &LoadedMoe,
+    inp: &Tensor,
+    out: &Tensor,
+    m: usize,
+    h: usize,
+) -> Result<()> {
+    flush_pass(pass)?;
+    let _ = ctx;
+    let e = m_cfg.num_experts;
+    let k = m_cfg.top_k;
+    let inter = m_cfg.intermediate_size;
+    let bias = m_cfg
+        .router_bias
+        .as_ref()
+        .context("ReLU² MoE without sigmoid routing")?
+        .to_f32()?;
+    let x = inp.to_f32()?;
+    let relu2 = |v: f32| {
+        let r = bf16::from_f32(v).to_f32().max(0.0);
+        bf16::from_f32(r * r).to_f32()
+    };
+    let mut out_f32 = vec![0.0f32; m * h];
+    for r in 0..m {
+        let x_row = &x[r * h..(r + 1) * h];
+        let acc = &mut out_f32[r * h..(r + 1) * h];
+        let mut logits = vec![0.0f32; e];
+        matvec_linear_rows(&m_cfg.router, 0, e, x_row, &mut logits)?;
+        let (idx, w) = crate::kernels::mamba2::sigmoid_route_host(
+            &logits,
+            &bias,
+            k,
+            m_cfg.norm_topk_prob,
+            m_cfg.routed_scale,
+        );
+        for (&ex, &w_s) in idx.iter().zip(&w) {
+            let mut up_v = vec![0.0f32; inter];
+            matvec_linear_rows(
+                &m_cfg.expert_up,
+                ex as usize * inter,
+                inter,
+                x_row,
+                &mut up_v,
+            )?;
+            let act: Vec<f32> = up_v.iter().map(|&u| relu2(u)).collect();
+            let mut down_v = vec![0.0f32; h];
+            matvec_linear_rows(
+                &m_cfg.expert_down,
+                ex as usize * h,
+                h,
+                &act,
+                &mut down_v,
+            )?;
+            for i in 0..h {
+                acc[i] += w_s * down_v[i];
+            }
+        }
+        if let (Some(su), Some(sd)) = (&m_cfg.shared_up, &m_cfg.shared_down) {
+            let si = su.out_features();
+            let mut u_v = vec![0.0f32; si];
+            matvec_linear_rows(su, 0, si, x_row, &mut u_v)?;
+            let a_v: Vec<f32> = u_v.iter().map(|&u| relu2(u)).collect();
+            let mut d_v = vec![0.0f32; h];
+            matvec_linear_rows(sd, 0, h, &a_v, &mut d_v)?;
+            for i in 0..h {
+                acc[i] += d_v[i];
             }
         }
     }

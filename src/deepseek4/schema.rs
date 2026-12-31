@@ -110,11 +110,7 @@ pub fn expected_v41(c: &Config) -> Vec<Spec> {
             &[group_in, c.o_lora, c.o_groups],
             V41_DENSE,
         ));
-        v.push(spec(
-            n("attn_output_b.weight"),
-            &[c.o_groups * c.o_lora, h],
-            V41_DENSE,
-        ));
+        v.push(spec(n("attn_output_b.weight"), &[c.o_groups * c.o_lora, h], V41_DENSE));
         if c.is_kv_source(il) {
             v.push(spec(n("attn_compressor_kv.weight"), &[h, c.head_dim], V41_DENSE));
             v.push(spec(n("attn_compressor_norm.weight"), &[c.head_dim], F32));

@@ -645,9 +645,8 @@ fn parse_dsml_inner(
     let mut calls = Vec::new();
     let mut cursor = block.trim();
     while !cursor.is_empty() {
-        let rest = cursor
-            .strip_prefix(invoke_open)
-            .context("DSML block without an invoke")?;
+        let rest =
+            cursor.strip_prefix(invoke_open).context("DSML block without an invoke")?;
         let (name, rest) =
             rest.split_once("\">").context("unterminated invoke name")?;
         let (body, rest) =

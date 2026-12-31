@@ -298,6 +298,8 @@ fn reason(status: u16) -> &'static str {
         411 => "Length Required",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
@@ -611,9 +613,21 @@ impl Watched {
 
     /// Writes a complete response and closes the connection.
     pub fn respond(self, status: u16, content_type: &str, body: &[u8]) -> Result<()> {
+        self.respond_with(status, content_type, body, &[])
+    }
+
+    pub(crate) fn respond_with(
+        self,
+        status: u16,
+        content_type: &str,
+        body: &[u8],
+        extra: &[(&str, &str)],
+    ) -> Result<()> {
         let mut phase = self.conn.phase();
         let length = body.len().to_string();
-        let head = head(status, content_type, &[("Content-Length", &length)]);
+        let mut headers = extra.to_vec();
+        headers.push(("Content-Length", &length));
+        let head = head(status, content_type, &headers);
         let result = self
             .conn
             .write_head(&mut phase, &head)

@@ -562,10 +562,7 @@ fn dsml_v41_spaced_calls_block_parses_multiple_invokes() {
         (calls[1].name.as_str(), calls[1].arguments.as_str()),
         ("g", r#"{"s":"pwd"}"#)
     );
-    assert_eq!(
-        (calls[2].name.as_str(), calls[2].arguments.as_str()),
-        ("noop", "{}")
-    );
+    assert_eq!((calls[2].name.as_str(), calls[2].arguments.as_str()), ("noop", "{}"));
     assert_eq!(p.tool_calls_emitted(), 3);
 }
 

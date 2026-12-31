@@ -1210,7 +1210,9 @@ impl GgufExpertStore {
     fn open_shard_files(g: &Gguf) -> Result<(Vec<PathBuf>, Vec<File>)> {
         let mut files = Vec::with_capacity(g.shard_paths.len());
         for p in &g.shard_paths {
-            files.push(File::open(p).with_context(|| format!("opening {}", p.display()))?);
+            files.push(
+                File::open(p).with_context(|| format!("opening {}", p.display()))?,
+            );
         }
         Ok((g.shard_paths.clone(), files))
     }
@@ -1259,9 +1261,17 @@ impl GgufExpertStore {
                 "layer {layer}: expert tensor byte size mismatch"
             );
             tensors.push([
-                GgufTensorLoc { shard: gate.shard, start: gate.offset, per_expert: gate_pe },
+                GgufTensorLoc {
+                    shard: gate.shard,
+                    start: gate.offset,
+                    per_expert: gate_pe,
+                },
                 GgufTensorLoc { shard: up.shard, start: up.offset, per_expert: up_pe },
-                GgufTensorLoc { shard: down.shard, start: down.offset, per_expert: down_pe },
+                GgufTensorLoc {
+                    shard: down.shard,
+                    start: down.offset,
+                    per_expert: down_pe,
+                },
             ]);
             let b = match buckets.iter().position(|spec| {
                 spec.gate_ty == gate.ty
@@ -1352,9 +1362,17 @@ impl GgufExpertStore {
                 "layer {layer}: fused expert tensor byte size mismatch"
             );
             tensors.push([
-                GgufTensorLoc { shard: gate_up.shard, start: gate_up.offset, per_expert: gate_up_pe },
+                GgufTensorLoc {
+                    shard: gate_up.shard,
+                    start: gate_up.offset,
+                    per_expert: gate_up_pe,
+                },
                 GgufTensorLoc { shard: 0, start: 0, per_expert: 0 },
-                GgufTensorLoc { shard: down.shard, start: down.offset, per_expert: down_pe },
+                GgufTensorLoc {
+                    shard: down.shard,
+                    start: down.offset,
+                    per_expert: down_pe,
+                },
             ]);
             let b = match buckets.iter().position(|spec| {
                 spec.gate_ty == gate_up.ty

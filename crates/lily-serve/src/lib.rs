@@ -55,6 +55,7 @@ pub mod recorder;
 pub mod request;
 pub mod runtime;
 pub mod session;
+pub mod speech;
 pub mod stream;
 pub mod timings;
 pub mod tool_loop;
@@ -2857,7 +2858,7 @@ fn run_embeddings(
 fn answer_embedding(
     front: &EmbedFront,
     request: &mut http::Request,
-    held: BodyHeld<'_>,
+    held: BodyHeld,
 ) -> std::result::Result<Value, EmbedError> {
     let refused = |status, kind, why: &str| (status, kind, why.to_owned());
     let parsed = lenient_json::from_slice::<api::EmbeddingRequest>(&mut request.body)
@@ -4194,6 +4195,17 @@ fn api_guard(
     path: &str,
     gate: &ApiGate<'_>,
 ) -> Result<(), (u16, &'static str)> {
+    guard_request(request, path, gate, true)
+}
+
+/// Multipart uploads in speech mode share the entire origin, host and
+/// credential policy, but validate their own media type and boundary.
+fn guard_request(
+    request: &http::Request,
+    path: &str,
+    gate: &ApiGate<'_>,
+    require_json: bool,
+) -> Result<(), (u16, &'static str)> {
     let keyed = gate
         .api_key
         .is_some_and(|key| bearer_matches(request.header("Authorization"), key));
@@ -4206,7 +4218,8 @@ fn api_guard(
     if !keyed && !dashboard::origin_allowed(request.header("Origin"), gate.port) {
         return Err((403, "requests from other origins are refused"));
     }
-    if request.method == "POST"
+    if require_json
+        && request.method == "POST"
         && let Err(why) =
             dashboard::write_guard(request.header("Content-Type"), None, gate.port)
     {

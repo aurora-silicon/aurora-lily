@@ -1,4 +1,4 @@
-//! Companion Qwen3.5/3.6 MTP drafter input assembly, hidden-state
+//! Qwen3.5/3.6 and Nemotron Transcribe MTP input assembly, hidden-state
 //! encoding, draft head projection, and verify-block handoff.
 
 use super::experts::run_moe_block;
@@ -180,6 +180,22 @@ impl LoadedGraph {
                 p.memory_barrier()?;
             }
         }
+        // The shifted pair uses this row's actual input embedding (not the
+        // audio placeholder ID) and the preceding target hidden state.
+        if !exec.media_rows.borrow().is_empty() {
+            let p = open_pass(ctx, pass)?;
+            for (row, src) in exec.media_rows.borrow().iter() {
+                let dst = e_f32.view(row * h, &[src.numel()])?;
+                crate::kernels::dflash2::cast_bf16_to_f32(
+                    ctx,
+                    p,
+                    src,
+                    &dst,
+                    src.numel(),
+                )?;
+            }
+            p.memory_barrier()?;
+        }
         let cat_f32 = spec_sc.mtp_cat_f32.view(0, &[m * 2 * h])?;
         let cat_bf16 = spec_sc.mtp_cat_bf16.view(0, &[m, 2 * h])?;
         let p = open_pass(ctx, pass)?;
@@ -251,24 +267,29 @@ impl LoadedGraph {
                 exec,
             )?;
             let k_in = pool.get("mtp_k", m)?.view(0, &[m * w.kv_heads, w.head_dim])?;
-            let k_normed = pool
-                .alloc_out("mtp_k", kv_w, m, &["mtp_k"])?
-                .view(0, &[m * w.kv_heads, w.head_dim])?;
             let p = open_pass(ctx, pass)?;
-            norm::rmsnorm_bf16(ctx, p, &k_in, &w.k_norm, &k_normed, w.rms_eps, 0.0)?;
-            p.memory_barrier()?;
-            let k_rope = k_normed.view(0, &[m, w.kv_heads, w.head_dim])?;
-            attention::rope_neox(
-                ctx,
-                p,
-                &k_rope,
-                w.kv_heads,
-                w.rope_dim,
-                pos0,
-                w.rope_theta,
-                Rope::Delta(0),
-            )?;
-            p.memory_barrier()?;
+            let k_rope = if let MtpNorm::Qwen { k_norm } = &w.norm {
+                let k_normed = pool
+                    .alloc_out("mtp_k", kv_w, m, &["mtp_k"])?
+                    .view(0, &[m * w.kv_heads, w.head_dim])?;
+                norm::rmsnorm_bf16(ctx, p, &k_in, k_norm, &k_normed, w.rms_eps, 0.0)?;
+                p.memory_barrier()?;
+                let k_rope = k_normed.view(0, &[m, w.kv_heads, w.head_dim])?;
+                attention::rope_neox(
+                    ctx,
+                    p,
+                    &k_rope,
+                    w.kv_heads,
+                    w.rope_dim,
+                    pos0,
+                    w.rope_theta,
+                    Rope::Delta(0),
+                )?;
+                p.memory_barrier()?;
+                k_rope
+            } else {
+                k_in.view(0, &[m, w.kv_heads, w.head_dim])?
+            };
             let v_sc = v_out.view(0, &[m, w.kv_heads, w.head_dim])?;
             attention::scatter_kv(ctx, p, &ms.k, &k_rope, pos0)?;
             attention::scatter_kv(ctx, p, &ms.v, &v_sc, pos0)?;
@@ -671,7 +692,10 @@ impl LoadedGraph {
                                 op_idx += 2;
                                 fused_handled = true;
                             }
-                        } else if op_idx + 1 == w.layer.ops.len() && output == "mtp_x" {
+                        } else if op_idx + 1 == w.layer.ops.len()
+                            && output == "mtp_x"
+                            && matches!(w.norm, MtpNorm::Qwen { .. })
+                        {
                             let x_t = pool.get(x_name, m)?;
                             let add_t = pool.get(addend_name, m)?;
                             let width = x_t.shape()[1];
@@ -735,6 +759,7 @@ impl LoadedGraph {
                         &exec.dequant_scratch,
                         &exec.f32_gemm_scratch,
                         exec.moe.as_ref().context("MoE scratch missing")?,
+                        false,
                     )?;
                 }
                 _ => bail!("unsupported op inside companion MTP layer"),
@@ -746,7 +771,26 @@ impl LoadedGraph {
         if !head_norm_done {
             let x_final = pool.get("mtp_x", m)?;
             let x_tail = x_final.view((m - keep) * h, &[keep, h])?;
-            norm::rmsnorm_bf16(ctx, p, &x_tail, &w.head_norm, &hn_bf, w.rms_eps, 0.0)?;
+            match &w.norm {
+                MtpNorm::Qwen { .. } => norm::rmsnorm_bf16(
+                    ctx,
+                    p,
+                    &x_tail,
+                    &w.head_norm,
+                    &hn_bf,
+                    w.rms_eps,
+                    0.0,
+                )?,
+                MtpNorm::Nemotron { zero_bias, eps } => norm::layernorm_bf16(
+                    ctx,
+                    p,
+                    &x_tail,
+                    &w.head_norm,
+                    zero_bias,
+                    &hn_bf,
+                    *eps,
+                )?,
+            }
             p.memory_barrier()?;
         }
         crate::kernels::dflash2::cast_bf16_to_f32(ctx, p, &hn_bf, &hn_dst, keep * h)?;
@@ -929,13 +973,18 @@ impl LoadedGraph {
             m,
             exec,
         )?;
-        let k_in = k_out.view(0, &[m * w.kv_heads, w.head_dim])?;
-        let k_normed = pool
-            .alloc_out("mtp_k", kv_w, m, &["mtp_k"])?
-            .view(0, &[m * w.kv_heads, w.head_dim])?;
-        let p = open_pass(ctx, pass)?;
-        norm::rmsnorm_bf16(ctx, p, &k_in, &w.k_norm, &k_normed, w.rms_eps, 0.0)?;
-        p.memory_barrier()?;
+        let k_normed = if let MtpNorm::Qwen { k_norm } = &w.norm {
+            let k_in = k_out.view(0, &[m * w.kv_heads, w.head_dim])?;
+            let k_normed = pool
+                .alloc_out("mtp_k", kv_w, m, &["mtp_k"])?
+                .view(0, &[m * w.kv_heads, w.head_dim])?;
+            let p = open_pass(ctx, pass)?;
+            norm::rmsnorm_bf16(ctx, p, &k_in, k_norm, &k_normed, w.rms_eps, 0.0)?;
+            p.memory_barrier()?;
+            k_normed
+        } else {
+            k_out
+        };
         // Stage 1: RoPE on every session that will append new KV rows.
         let mut run_off = 0usize;
         let mut any_kv = false;
@@ -943,7 +992,7 @@ impl LoadedGraph {
         for (run, ms_opt) in runs.iter().zip(mtp_states.iter()) {
             let ms = ms_opt.as_ref().context("missing MTP state in batch")?;
             let skip = usize::from(ms.pos > run.pos);
-            if run.len > skip {
+            if run.len > skip && matches!(w.norm, MtpNorm::Qwen { .. }) {
                 let k_view = k_normed
                     .view(run_off * kv_w, &[run.len, w.kv_heads, w.head_dim])?;
                 attention::rope_neox(

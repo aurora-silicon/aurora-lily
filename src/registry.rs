@@ -50,6 +50,8 @@ macro_rules! generation_backends {
                 $crate::mistral5::ARCH,
             glimmer, $crate::graph_ir::GraphModel, "LILY_GLIMMER_GGUF", true,
                 $crate::glimmer::ARCH,
+            nemotron_h, $crate::graph_ir::GraphModel, "LILY_NEMOTRON_GGUF", false,
+                $crate::nemotron_h::ARCH,
             graph_ir, $crate::graph_ir::GraphModel, "LILY_GRAPH_IR_DIR", true,
                 $crate::graph_ir::ARCH,
         }
@@ -194,6 +196,7 @@ pub fn checkpoint_model_type(model_dir: &std::path::Path) -> anyhow::Result<Stri
                 | "qwen4exp"
                 | "inkling2_loop"
                 | "inkling2"
+                | "nemotron_h_moe"
         ) {
             return Ok(crate::graph_ir::ARCH.to_string());
         }

@@ -1213,20 +1213,20 @@ fn v41_kernels_match_cpu_reference() {
 
         run(&ctx, |p| {
             hc41_split_collapse_norm(
-                &ctx, p, &tmix0, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit, &txn0, m,
-                hidden, iters, 1e-6, 1e-20, false, true,
+                &ctx, p, &tmix0, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit, &txn0,
+                m, hidden, iters, 1e-6, 1e-20, false, true,
             )
             .unwrap();
             p.memory_barrier().unwrap();
             hc41_split_collapse_norm(
-                &ctx, p, &tmix1, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit, &txn1, m,
-                hidden, iters, 1e-6, 1e-20, true, true,
+                &ctx, p, &tmix1, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit, &txn1,
+                m, hidden, iters, 1e-6, 1e-20, true, true,
             )
             .unwrap();
             p.memory_barrier().unwrap();
             hc41_split_collapse_norm(
-                &ctx, p, &tmix1, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit, &txn_head,
-                m, hidden, iters, 1e-6, 1e-20, true, false,
+                &ctx, p, &tmix1, &tscale, &tbase, &th, &tpre, &tnorm, &tsplit,
+                &txn_head, m, hidden, iters, 1e-6, 1e-20, true, false,
             )
             .unwrap();
         });
@@ -1269,7 +1269,12 @@ fn v41_kernels_match_cpu_reference() {
             );
             assert_close(&got_xn0[i * hidden..(i + 1) * hidden], &want0, 1e-5, 1e-5);
             assert_close(&got_xn1[i * hidden..(i + 1) * hidden], &want1, 1e-5, 1e-5);
-            assert_close(&got_head[i * hidden..(i + 1) * hidden], &want_head, 1e-5, 1e-5);
+            assert_close(
+                &got_head[i * hidden..(i + 1) * hidden],
+                &want_head,
+                1e-5,
+                1e-5,
+            );
             let mut want_sp = Vec::with_capacity(24);
             want_sp.extend_from_slice(&pre1);
             want_sp.extend_from_slice(&post1);
@@ -1290,7 +1295,8 @@ fn v41_kernels_match_cpu_reference() {
                     &f16::from_f32(rng.gen_range(0.005..0.05)).to_bits().to_le_bytes(),
                 );
             }
-            let t_raw = Tensor::from_bytes(&ctx, &raw, &[raw.len()], DType::I8).unwrap();
+            let t_raw =
+                Tensor::from_bytes(&ctx, &raw, &[raw.len()], DType::I8).unwrap();
             let t_out = zeros(&ctx, m * n_cols * hd, DType::F32);
             run(&ctx, |p| {
                 engram_dequant(&ctx, p, &t_raw, &t_out, m, n_cols, hd, row_bytes, ty)
@@ -1308,7 +1314,9 @@ fn v41_kernels_match_cpu_reference() {
         let th = tensor(&ctx, &h);
         let tkv = tensor(&ctx, &kv);
         let tgw = tensor(&ctx, &gw);
-        run(&ctx, |p| engram_apply(&ctx, p, &th, &tkv, &tgw, m, hidden, 1e-20).unwrap());
+        run(&ctx, |p| {
+            engram_apply(&ctx, p, &th, &tkv, &tgw, m, hidden, 1e-20).unwrap()
+        });
         for i in 0..m {
             r::engram_apply_cpu(
                 &mut h[i * 4 * hidden..(i + 1) * 4 * hidden],
@@ -1332,8 +1340,21 @@ fn v41_kernels_match_cpu_reference() {
         let t_sel = zeros(&ctx, m * k, DType::U32);
         let t_w = zeros(&ctx, m * k, DType::F32);
         run(&ctx, |p| {
-            router(&ctx, p, &t_l, Some(&t_b), None, &t_tok, &t_sel, &t_w, m, e, k, scale)
-                .unwrap();
+            router(
+                &ctx,
+                p,
+                &t_l,
+                Some(&t_b),
+                None,
+                &t_tok,
+                &t_sel,
+                &t_w,
+                m,
+                e,
+                k,
+                scale,
+            )
+            .unwrap();
         });
         let got_sel = t_sel.to_u32().unwrap();
         let got_w = t_w.to_f32().unwrap();
@@ -1348,7 +1369,8 @@ fn v41_kernels_match_cpu_reference() {
 
     // 4. V4.1 indexer (heads=32, ratio=1) + candidate block selection + masking.
     {
-        let (m, heads, dim, ratio, bs, k_blk, top_k) = (16usize, 32usize, 128usize, 1usize, 8usize, 4usize, 12usize);
+        let (m, heads, dim, ratio, bs, k_blk, top_k) =
+            (16usize, 32usize, 128usize, 1usize, 8usize, 4usize, 12usize);
         let pos0 = 40usize; // n_vis ranges 41..56, n_blk ranges 6..7 (> k_blk=4)
         let cap = pos0 + m;
         let blk_cap = cap.div_ceil(bs);
@@ -1377,8 +1399,10 @@ fn v41_kernels_match_cpu_reference() {
             cand_block_max(&ctx, p, &tsc, &tbsc, m, cap, blk_cap, pos0, ratio, bs)
                 .unwrap();
             p.memory_barrier().unwrap();
-            topk_ratio(&ctx, p, &tbsc, &tcsel, &tccnt, m, blk_cap, pos0, k_blk, ratio, bs)
-                .unwrap();
+            topk_ratio(
+                &ctx, p, &tbsc, &tcsel, &tccnt, m, blk_cap, pos0, k_blk, ratio, bs,
+            )
+            .unwrap();
             p.memory_barrier().unwrap();
             cand_mask(&ctx, p, &tsc, &tcsel, &tccnt, m, cap, k_blk, pos0, ratio, bs)
                 .unwrap();
@@ -1391,10 +1415,8 @@ fn v41_kernels_match_cpu_reference() {
         for i in 0..m {
             let nv = (pos0 + i + 1) / ratio;
             assert_eq!(got_cnt[i] as usize, top_k.min(nv));
-            let w_scaled: Vec<f32> = w[i * heads..(i + 1) * heads]
-                .iter()
-                .map(|&v| v * scale)
-                .collect();
+            let w_scaled: Vec<f32> =
+                w[i * heads..(i + 1) * heads].iter().map(|&v| v * scale).collect();
             let mut sc_cpu = r::indexer_scores(
                 &q[i * heads * dim..(i + 1) * heads * dim],
                 &w_scaled,
@@ -1432,8 +1454,10 @@ fn v41_kernels_match_cpu_reference() {
         let (heads, m, pos0) = (16usize, 2usize, 4usize);
         let q = f32s(&mut rng, m * heads * 512, -0.5, 0.5);
         let sinks = f32s(&mut rng, heads, -1.0, 1.0);
-        let ring_f: Vec<f32> =
-            f32s(&mut rng, WINDOW * 512, -0.5, 0.5).into_iter().map(round_f16).collect();
+        let ring_f: Vec<f32> = f32s(&mut rng, WINDOW * 512, -0.5, 0.5)
+            .into_iter()
+            .map(round_f16)
+            .collect();
         let run_f: Vec<f32> = want.iter().map(|&v| round_f16(v)).collect();
         let tq = tensor(&ctx, &q);
         let tring = f16_tensor(&ctx, &ring_f);
@@ -1491,15 +1515,11 @@ fn v41_kernels_match_cpu_reference() {
             let pre_init = f32s(&mut rng, m * 4, 0.1, 0.9);
             let th = tensor(&ctx, &h_data);
             let tw_bytes: Vec<u8> = bytemuck::cast_slice(&w_data).to_vec();
-            let tw_t = Tensor::from_bytes(&ctx, &tw_bytes, &[tw_bytes.len()], DType::I8)
-                .unwrap();
-            let qw = QWeight::new(
-                tw_t,
-                crate::gguf::GgmlType::F32,
-                hc_dim,
-                24,
-            )
-            .unwrap();
+            let tw_t =
+                Tensor::from_bytes(&ctx, &tw_bytes, &[tw_bytes.len()], DType::I8)
+                    .unwrap();
+            let qw =
+                QWeight::new(tw_t, crate::gguf::GgmlType::F32, hc_dim, 24).unwrap();
             let tscale = tensor(&ctx, &scale_data);
             let tbase = tensor(&ctx, &base_data);
             let tnorm = tensor(&ctx, &norm_data);
@@ -1509,7 +1529,8 @@ fn v41_kernels_match_cpu_reference() {
             let mut want_split = vec![0f32; m * 24];
             let mut want_pre = vec![0f32; m * 4];
             let mut want_xn = vec![0f32; m * hidden];
-            let w_mat = crate::refops::Mat { rows: 24, cols: hc_dim, w: w_data.clone() };
+            let w_mat =
+                crate::refops::Mat { rows: 24, cols: hc_dim, w: w_data.clone() };
             for i in 0..m {
                 let hi = &h_data[i * hc_dim..(i + 1) * hc_dim];
                 let hn = crate::refops::rmsnorm(hi, None, rms_eps);
@@ -1529,7 +1550,8 @@ fn v41_kernels_match_cpu_reference() {
                 want_split[i * 24..i * 24 + 4].copy_from_slice(&apre);
                 want_split[i * 24 + 4..i * 24 + 8].copy_from_slice(&apost);
                 want_split[i * 24 + 8..i * 24 + 24].copy_from_slice(&acomb);
-                let x_in = r::hc_pre_apply_cpu(hi, Some(&pre_init[i * 4..(i + 1) * 4]), 4);
+                let x_in =
+                    r::hc_pre_apply_cpu(hi, Some(&pre_init[i * 4..(i + 1) * 4]), 4);
                 let xn = crate::refops::rmsnorm(&x_in, Some(&norm_data), rms_eps);
                 want_xn[i * hidden..(i + 1) * hidden].copy_from_slice(&xn);
             }
@@ -1541,8 +1563,17 @@ fn v41_kernels_match_cpu_reference() {
             let tsplit = zeros(&ctx, m_dec * 24, DType::F32);
             let txn = zeros(&ctx, m_dec * hidden, DType::F32);
             run(&ctx, |p| {
-                hc41_pre_mix_f32(&ctx, p, &th, &qw, &tpart, m_dec, hc_dim, HC41_PRE_MIX_SPLITS)
-                    .unwrap();
+                hc41_pre_mix_f32(
+                    &ctx,
+                    p,
+                    &th,
+                    &qw,
+                    &tpart,
+                    m_dec,
+                    hc_dim,
+                    HC41_PRE_MIX_SPLITS,
+                )
+                .unwrap();
                 p.memory_barrier().unwrap();
                 hc41_split_collapse_norm_with_splits(
                     &ctx,
@@ -1566,9 +1597,19 @@ fn v41_kernels_match_cpu_reference() {
                 )
                 .unwrap();
             });
-            assert_close(&tsplit.to_f32().unwrap(), &want_split[..m_dec * 24], 1e-4, 1e-4);
+            assert_close(
+                &tsplit.to_f32().unwrap(),
+                &want_split[..m_dec * 24],
+                1e-4,
+                1e-4,
+            );
             assert_close(&tpre.to_f32().unwrap(), &want_pre[..m_dec * 4], 1e-4, 1e-4);
-            assert_close(&txn.to_f32().unwrap(), &want_xn[..m_dec * hidden], 1e-4, 1e-4);
+            assert_close(
+                &txn.to_f32().unwrap(),
+                &want_xn[..m_dec * hidden],
+                1e-4,
+                1e-4,
+            );
 
             // 2) Prefill fused NAX coopmat (ragged m=19).
             if ctx.matrix_units() {
@@ -1586,7 +1627,8 @@ fn v41_kernels_match_cpu_reference() {
                 for i in 0..m {
                     let hi = &h_data[i * hc_dim..(i + 1) * hc_dim];
                     let ss: f64 = hi.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
-                    let inv = (ss / hc_dim as f64 + f64::from(rms_eps)).sqrt().recip() as f32;
+                    let inv =
+                        (ss / hc_dim as f64 + f64::from(rms_eps)).sqrt().recip() as f32;
                     let hb: Vec<f32> = hi.iter().map(|&v| rbf16(v)).collect();
                     let mx = w_bf16.mv(&hb);
                     for o in 0..24 {

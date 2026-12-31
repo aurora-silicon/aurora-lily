@@ -339,10 +339,7 @@ fn read_snapshot_for_cfg(
             )
         })
         .collect::<Result<_>>()?;
-    let hist_len = cfg
-        .engram
-        .as_ref()
-        .map_or(0, |e| e.ngram_size.saturating_sub(1));
+    let hist_len = cfg.engram.as_ref().map_or(0, |e| e.ngram_size.saturating_sub(1));
     let mut engram_hist = Vec::with_capacity(hist_len);
     for _ in 0..hist_len {
         let mut buf = [0u8; 4];
@@ -4004,7 +4001,8 @@ impl Ds4GraphExec {
         let run_selected = |erun: &ExecRun<'_>| {
             ratio != 0 && (erun.state.pos + erun.len) / ratio > TOP_K
         };
-        let run_indexer = l.indexer_v41.is_some() && layout.runs.iter().any(run_selected);
+        let run_indexer =
+            l.indexer_v41.is_some() && layout.runs.iter().any(run_selected);
         let mut q_sets = vec![(&l.q_b, &sc.q)];
         if let (true, Some(iv)) = (run_indexer, &l.indexer_v41) {
             q_sets.push((&iv.q_b, &sc.iq));
@@ -4069,8 +4067,8 @@ impl Ds4GraphExec {
 
                 for (c0, cm) in row_chunks(rm, V41_SCORE_CHUNK) {
                     let iq_c = run_iq.view(c0 * iq_width, &[cm * iq_width])?;
-                    let iw_c =
-                        run_iw.view(c0 * cfg.indexer_heads, &[cm * cfg.indexer_heads])?;
+                    let iw_c = run_iw
+                        .view(c0 * cfg.indexer_heads, &[cm * cfg.indexer_heads])?;
                     let sc_c = st.scores.view(0, &[cm * st.score_cap])?;
                     let sel_c = run_isel.view(c0 * TOP_K, &[cm * TOP_K])?;
                     let cnt_c = run_icount.view(c0, &[cm])?;
@@ -4095,9 +4093,11 @@ impl Ds4GraphExec {
                         let bscores = st.bscores.as_ref().expect("v41 bscores");
                         let blk_cap = st.score_cap.div_ceil(cfg.cand_block_size);
                         let bs_c = bscores.view(0, &[cm * blk_cap])?;
-                        let csel_c = run
-                            .packed(&sc.cand_sel, cfg.cand_topk_blocks)?
-                            .view(c0 * cfg.cand_topk_blocks, &[cm * cfg.cand_topk_blocks])?;
+                        let csel_c =
+                            run.packed(&sc.cand_sel, cfg.cand_topk_blocks)?.view(
+                                c0 * cfg.cand_topk_blocks,
+                                &[cm * cfg.cand_topk_blocks],
+                            )?;
                         let ccnt_c = run.packed(&sc.cand_count, 1)?.view(c0, &[cm])?;
                         d::cand_block_max(
                             ctx,
@@ -4127,9 +4127,11 @@ impl Ds4GraphExec {
                         )?;
                         pass.memory_barrier()?;
                     } else if cand_active && use_cand {
-                        let csel_c = run
-                            .packed(&sc.cand_sel, cfg.cand_topk_blocks)?
-                            .view(c0 * cfg.cand_topk_blocks, &[cm * cfg.cand_topk_blocks])?;
+                        let csel_c =
+                            run.packed(&sc.cand_sel, cfg.cand_topk_blocks)?.view(
+                                c0 * cfg.cand_topk_blocks,
+                                &[cm * cfg.cand_topk_blocks],
+                            )?;
                         let ccnt_c = run.packed(&sc.cand_count, 1)?.view(c0, &[cm])?;
                         d::cand_mask(
                             ctx,
@@ -4177,7 +4179,8 @@ impl Ds4GraphExec {
             let sel;
             let count;
             let rows = if let Some(ks) = cfg.kv_source(il) {
-                let comp_cache = &st.layers[ks].comp.as_ref().expect("v41 comp cache").cache;
+                let comp_cache =
+                    &st.layers[ks].comp.as_ref().expect("v41 comp cache").cache;
                 if run_selected(erun) {
                     sel = run.packed(&sc.isel, TOP_K)?;
                     count = run.packed(&sc.icount, 1)?;
@@ -4921,7 +4924,14 @@ impl Ds4GraphExec {
                 false,
             )?;
             pass.memory_barrier()?;
-            self.proj(ctx, pass, &[(&self.output, target)], &sc.hidden_norm, rows, exact)?;
+            self.proj(
+                ctx,
+                pass,
+                &[(&self.output, target)],
+                &sc.hidden_norm,
+                rows,
+                exact,
+            )?;
             return pass.memory_barrier();
         }
         let out_hc = self.out_hc.as_ref().context("missing output_hc")?;
@@ -5054,16 +5064,22 @@ impl Ds4GraphState {
                     let is_kv = cfg.is_kv_source(il);
                     (
                         is_kv
-                            .then(|| CompState::new(ctx, cfg.head_dim, r, capacity, r > 1))
+                            .then(|| {
+                                CompState::new(ctx, cfg.head_dim, r, capacity, r > 1)
+                            })
                             .transpose()?,
                         is_kv
-                            .then(|| CompState::new(ctx, cfg.indexer_dim, r, capacity, false))
+                            .then(|| {
+                                CompState::new(ctx, cfg.indexer_dim, r, capacity, false)
+                            })
                             .transpose()?,
                     )
                 } else {
                     (
                         (r != 0)
-                            .then(|| CompState::new(ctx, cfg.head_dim, r, capacity, true))
+                            .then(|| {
+                                CompState::new(ctx, cfg.head_dim, r, capacity, true)
+                            })
                             .transpose()?,
                         cfg.has_indexer(il)
                             .then(|| {
@@ -5084,12 +5100,13 @@ impl Ds4GraphState {
         } else {
             (capacity / 4 + 1, PREFILL_CHUNK)
         };
-        let bscores = if is_v41 && cfg.cand_source_layer.is_some() && cfg.cand_block_size > 0 {
-            let blk_cap = score_cap.div_ceil(cfg.cand_block_size);
-            Some(Tensor::zeros(ctx, &[V41_SCORE_CHUNK * blk_cap], DType::F32)?)
-        } else {
-            None
-        };
+        let bscores =
+            if is_v41 && cfg.cand_source_layer.is_some() && cfg.cand_block_size > 0 {
+                let blk_cap = score_cap.div_ceil(cfg.cand_block_size);
+                Some(Tensor::zeros(ctx, &[V41_SCORE_CHUNK * blk_cap], DType::F32)?)
+            } else {
+                None
+            };
         let (rope_plain, rope_yarn) = rope_tables(ctx, cfg, capacity)?;
         let hist_len =
             cfg.engram.as_ref().map_or(0, |e| e.ngram_size.saturating_sub(1));
@@ -5561,12 +5578,7 @@ impl Ds4GraphScratch {
                     .map(|_| Tensor::zeros(ctx, &[raw_bytes], DType::I8))
                     .collect::<Result<Vec<_>>>()?;
                 let rw = eg_cfg.row_width();
-                (
-                    raw_bufs,
-                    f(m * rw)?,
-                    b(m * rw)?,
-                    f(m * (cfg.n_hc + 1) * cfg.hidden)?,
-                )
+                (raw_bufs, f(m * rw)?, b(m * rw)?, f(m * (cfg.n_hc + 1) * cfg.hidden)?)
             } else {
                 (Vec::new(), f(1)?, b(1)?, f(1)?)
             };

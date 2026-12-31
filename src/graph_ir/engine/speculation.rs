@@ -48,6 +48,92 @@ pub(in crate::graph_ir) trait DraftPolicy {
     }
 }
 
+impl GraphModel {
+    /// Verify the last (not yet fed) prompt token and then up to `budget`
+    /// greedy speech tokens. This uses the same device-side script guard for
+    /// both verifier rows. The returned tokens include the stop ID, but the
+    /// callback sees only non-stop tokens and returns false to end early.
+    ///
+    /// Call after `prefill_until_media` of all but the last prompt token.
+    /// Temperature sampling still belongs to the normal SALM sampler.
+    #[allow(clippy::too_many_arguments)]
+    pub fn speculate_transcribe(
+        &self,
+        ctx: &MetalContext,
+        state: &mut GraphState,
+        scratch: &mut GraphScratch,
+        last: u32,
+        budget: usize,
+        stop: u32,
+        banned: &[usize],
+        on_token: &mut dyn FnMut(u32) -> Result<bool>,
+    ) -> Result<(Vec<u32>, crate::generate::Speculated)> {
+        let GraphBackend::Generic(graph) = &self.backend else {
+            bail!("Transcribe requires the generic decoder");
+        };
+        let GraphScratchInner::Generic(sc) = &mut scratch.inner else {
+            bail!("Transcribe scratch mismatch");
+        };
+        anyhow::ensure!(
+            graph.has_nemotron_mtp() && graph.max_drafts() == 1,
+            "load Transcribe with native single-token MTP first"
+        );
+        anyhow::ensure!(
+            budget > 0 && budget <= self.max_seq.saturating_sub(state.pos()),
+            "Transcribe budget does not fit the remaining context"
+        );
+        let vocab = graph.spec.dims.vocab_size;
+        anyhow::ensure!(
+            (stop as usize) < vocab && !banned.contains(&(stop as usize)),
+            "invalid or banned Transcribe stop token"
+        );
+        sc.spec.get_mut().transcribe_mask = if banned.is_empty() {
+            None
+        } else {
+            let mut mask = vec![0.0; vocab];
+            for &id in banned {
+                anyhow::ensure!(id < vocab, "invalid banned token {id}");
+                mask[id] = f32::NEG_INFINITY;
+            }
+            Some(crate::tensor::Tensor::from_f32(ctx, &mask, &[vocab])?)
+        };
+        // Treat the unfed suffix ID as the first pending draw. It is not
+        // speech output; the first verifier row predicts the first such ID.
+        let mut tokens = vec![last];
+        // A callback error would escape the generic loop before it finishes
+        // the in-flight verification. Stop normally so it rolls back rejected
+        // rows and catches up the draft cache, then propagate the error.
+        let mut callback_error = None;
+        let result = crate::generate::speculate(
+            ctx,
+            self,
+            state,
+            scratch,
+            &SamplingParams::greedy(),
+            1,
+            budget + 1,
+            &mut tokens,
+            &|id| id == stop,
+            &mut |id| match on_token(id) {
+                Ok(keep_going) => Ok(keep_going),
+                Err(err) => {
+                    callback_error = Some(err);
+                    Ok(false)
+                }
+            },
+        );
+        if let GraphScratchInner::Generic(sc) = &mut scratch.inner {
+            sc.spec.get_mut().transcribe_mask = None;
+        }
+        let stats = result?;
+        if let Some(err) = callback_error {
+            return Err(err);
+        }
+        tokens.remove(0);
+        Ok((tokens, stats))
+    }
+}
+
 impl Speculation for GraphModel {
     #[cfg(target_os = "linux")]
     fn calibration_head(&mut self) -> Option<&mut crate::dflash2::DFlash2Weights> {

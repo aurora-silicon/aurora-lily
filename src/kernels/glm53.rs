@@ -4752,7 +4752,11 @@ pub fn moe_gate_up(
     } else {
         moe_name(true, gate.ty)?
     };
-    let r = if matches!(gate.ty, GgmlType::Q1_0 | GgmlType::Iq1S) { 2usize } else { 1usize };
+    let r = if matches!(gate.ty, GgmlType::Q1_0 | GgmlType::Iq1S) {
+        2usize
+    } else {
+        1usize
+    };
     let pipeline = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -4926,11 +4930,12 @@ pub fn moe_down(
         (moe_name(false, down.ty)?, 1usize)
     };
     #[cfg(not(target_os = "linux"))]
-    let (name, r) = if matches!(down.ty, GgmlType::Q1_0 | GgmlType::Iq1S | GgmlType::Iq1M) {
-        (moe_name(false, down.ty)?, 2usize)
-    } else {
-        (moe_name(false, down.ty)?, 1usize)
-    };
+    let (name, r) =
+        if matches!(down.ty, GgmlType::Q1_0 | GgmlType::Iq1S | GgmlType::Iq1M) {
+            (moe_name(false, down.ty)?, 2usize)
+        } else {
+            (moe_name(false, down.ty)?, 1usize)
+        };
     moe_down_dispatch(ctx, pass, name, r, down, hidden, mid, sel, add, out, m, used)
 }
 

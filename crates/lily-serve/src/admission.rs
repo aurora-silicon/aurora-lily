@@ -99,14 +99,16 @@ impl RefusalLog {
 /// arrived, counted as they arrive ([`read_body`]) and held until the
 /// request is parsed and tokenized ([`release_body`]) or refused. A length
 /// that is only declared takes nothing.
+#[derive(Clone)]
 pub(super) struct BodyBudget {
-    used: AtomicUsize,
+    used: Arc<AtomicUsize>,
     limit: usize,
 }
 
-/// One request's bytes in a [`BodyBudget`], given back on drop.
-pub(super) struct BodyHeld<'a> {
-    budget: &'a BodyBudget,
+/// One request's bytes in a [`BodyBudget`], given back on drop. Own a
+/// handle to the counter so speech jobs can take the hold across threads.
+pub(super) struct BodyHeld {
+    budget: BodyBudget,
     bytes: usize,
 }
 
@@ -116,16 +118,16 @@ impl BodyBudget {
         self.used.load(Ordering::Acquire)
     }
     pub(super) fn new(limit: usize) -> Self {
-        Self { used: AtomicUsize::new(0), limit }
+        Self { used: Arc::new(AtomicUsize::new(0)), limit }
     }
 
     /// A request's hold on the budget, empty until it [`BodyHeld::grow`]s.
-    pub(super) fn hold(&self) -> BodyHeld<'_> {
-        BodyHeld { budget: self, bytes: 0 }
+    pub(super) fn hold(&self) -> BodyHeld {
+        BodyHeld { budget: self.clone(), bytes: 0 }
     }
 }
 
-impl BodyHeld<'_> {
+impl BodyHeld {
     /// Takes `bytes` more; false (and nothing taken) when that would take
     /// the budget past its limit.
     pub(super) fn grow(&mut self, bytes: usize) -> bool {
@@ -144,7 +146,7 @@ impl BodyHeld<'_> {
     }
 }
 
-impl Drop for BodyHeld<'_> {
+impl Drop for BodyHeld {
     fn drop(&mut self) {
         self.budget.used.fetch_sub(self.bytes, Ordering::AcqRel);
     }
@@ -153,11 +155,11 @@ impl Drop for BodyHeld<'_> {
 /// Reads the body of `request`, taking its bytes from `budget` as they
 /// arrive; the status and message to refuse it with otherwise (503 when the
 /// budget has no room for the next bytes, 408 past the request's deadline).
-pub(super) fn read_body<'a>(
-    budget: &'a BodyBudget,
+pub(super) fn read_body(
+    budget: &BodyBudget,
     request: &mut http::Request,
     body: http::Body,
-) -> Result<BodyHeld<'a>, (u16, &'static str, String)> {
+) -> Result<BodyHeld, (u16, &'static str, String)> {
     let mut held = budget.hold();
     let read = body.read_with(request, &mut |bytes| held.grow(bytes));
     match read {
@@ -177,7 +179,7 @@ pub(super) fn read_body<'a>(
 /// the request is parsed and tokenized nothing reads the body again, and
 /// its wait in the queue and its generation must not count against the
 /// bodies other requests may send.
-pub(super) fn release_body(request: &mut http::Request, held: BodyHeld<'_>) {
+pub(super) fn release_body(request: &mut http::Request, held: BodyHeld) {
     request.body = Vec::new();
     drop(held);
 }

@@ -1796,9 +1796,10 @@ pub(crate) fn sdpa_prefill_with(
     );
     ensure!(v_cache.shape() == k_cache.shape(), "k/v cache shape mismatch");
     // Prefill requires the Metal 4 tensor-ops path.
+    let fa_d = if kernel == SDPA_PREFILL_D128_KERNEL { 128 } else { FA_D };
     ensure!(
-        d == FA_D,
-        "head dim {d} is not the compiled flash-attention head dim {FA_D}"
+        d == fa_d,
+        "head dim {d} is not the compiled flash-attention head dim {fa_d} of {kernel}"
     );
     if kernel == SDPA_PREFILL_ROWS_KERNEL {
         let group = nq / kvh;
@@ -1863,8 +1864,12 @@ pub(crate) fn sdpa_prefill_with(
         );
     }
     let pipeline = ctx.pipeline(kernel, SOURCE, MslVersion::V4_0)?;
-    let head_fast_desc =
-        kernel == SDPA_PREFILL_KERNEL || kernel == SDPA_PREFILL_K64_KERNEL;
+    let head_fast_desc = kernel == SDPA_PREFILL_KERNEL
+        || kernel == SDPA_PREFILL_K64_KERNEL
+        || kernel == SDPA_PREFILL_D128_KERNEL;
+    // The head-dim-128 tile is two subgroups (attention.comp).
+    let threads =
+        if kernel == SDPA_PREFILL_D128_KERNEL { 64 } else { SDPA_PREFILL_THREADS };
     let groups = if head_fast_desc {
         (nq, m.div_ceil(SDPA_PREFILL_BQ), 1)
     } else {
@@ -1886,7 +1891,7 @@ pub(crate) fn sdpa_prefill_with(
         Grid::Threadgroups {
             // Geometry must match the selected query tile and simdgroup count.
             groups,
-            threadgroup: (SDPA_PREFILL_THREADS, 1, 1),
+            threadgroup: (threads, 1, 1),
         },
     )
 }
@@ -1894,6 +1899,49 @@ pub(crate) fn sdpa_prefill_with(
 const SDPA_PREFILL_KERNEL: &str = "sdpa_prefill_nax_qdev128";
 /// MAT_K64 16-byte K-load prefill flash-attention kernel on 16x16x16 matrix units.
 pub(crate) const SDPA_PREFILL_K64_KERNEL: &str = "sdpa_prefill_nax_k64";
+/// [`SDPA_PREFILL_K64_KERNEL`] for head dim 128 (two subgroups, 64-key tiles).
+pub(crate) const SDPA_PREFILL_D128_KERNEL: &str = "sdpa_prefill_nax_k64_d128";
+
+/// Whether [`sdpa_prefill_d128`] runs on this device (16x16x16 matrix units).
+/// `LILY_FA_D128=0` keeps head-dim-128 prompts on one decode kernel per row
+/// (A/B).
+pub fn sdpa_prefill_d128_supported(ctx: &MetalContext) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::kernels::linear::env_flag_default_on("LILY_FA_D128"))
+        && ctx.matrix_units()
+        && ctx.has_kernel(SDPA_PREFILL_D128_KERNEL)
+}
+
+/// [`sdpa_prefill`] for head dim 128 over bf16 caches, on the matrix units
+/// (Nemotron-H's attention layers, which otherwise run one decode kernel per
+/// prompt row). Check [`sdpa_prefill_d128_supported`] first.
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_prefill_d128<'t>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+) -> Result<()> {
+    ensure!(
+        sdpa_prefill_d128_supported(ctx),
+        "head-dim-128 prefill needs matrix units"
+    );
+    sdpa_prefill_with(
+        ctx,
+        pass,
+        SDPA_PREFILL_D128_KERNEL,
+        q,
+        k_cache,
+        v_cache,
+        out,
+        base_len.into(),
+        scale,
+    )
+}
 /// Prompt attention without matrix units (attention.comp's
 /// `sdpa_prefill_rows`): its own geometry, the same arguments.
 pub(crate) const SDPA_PREFILL_ROWS_KERNEL: &str = "sdpa_prefill_rows";

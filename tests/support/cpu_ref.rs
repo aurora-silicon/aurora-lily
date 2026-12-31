@@ -4,6 +4,9 @@
 
 use half::bf16;
 
+#[path = "cpu_ref/pee.rs"]
+pub mod pee;
+
 /// The scalar argmax starts with (-infinity, 0) and keeps the first tie.
 #[cfg(target_os = "linux")]
 pub fn argmax_first(logits: &[f32]) -> u32 {
@@ -1103,4 +1106,211 @@ pub fn lora_add_ref(
         }
     }
     out
+}
+
+/// Causal grouped-query attention for a chunk after `base_len` cached rows.
+/// Keys and values use head-major storage with `max_seq` rows per head.
+pub fn causal_prefill(
+    rq: &[f32],
+    rk: &[f32],
+    rv: &[f32],
+    (m, nq, kvh, d, max_seq): (usize, usize, usize, usize, usize),
+    base_len: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let group = nq / kvh;
+    let mut expected = vec![0.0f32; m * nq * d];
+    for t in 0..m {
+        let len = base_len + t + 1;
+        for hq in 0..nq {
+            let h = hq / group;
+            let qv = &rq[(t * nq + hq) * d..(t * nq + hq + 1) * d];
+            let mut scores = vec![0.0f32; len];
+            for (pos, score) in scores.iter_mut().enumerate() {
+                let mut dot = 0.0f32;
+                for i in 0..d {
+                    dot += qv[i] * rk[(h * max_seq + pos) * d + i];
+                }
+                *score = dot * scale;
+            }
+            let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for s in scores.iter_mut() {
+                *s = (*s - max).exp();
+                sum += *s;
+            }
+            for i in 0..d {
+                let mut acc = 0.0f32;
+                for (pos, s) in scores.iter().enumerate() {
+                    acc += s * rv[(h * max_seq + pos) * d + i];
+                }
+                expected[(t * nq + hq) * d + i] = acc / sum;
+            }
+        }
+    }
+    expected
+}
+
+/// Ungated routed experts over decoded row-major weights, including the
+/// down projection and weighted reduction. The caller supplies the weights
+/// at the operand precision and a pre-gated shared contribution. INT8
+/// matrices quantize the ReLU square directly from f32, not via bfloat.
+#[allow(clippy::too_many_arguments)]
+pub fn relu2_experts(
+    x: &[f32],
+    up: &[f32],
+    down: &[f32],
+    sel: &[u32],
+    scores: &[f32],
+    shared: &[f32],
+    (h, ff, used): (usize, usize, usize),
+    int8: bool,
+) -> (Vec<f32>, Vec<f32>) {
+    fn dot(a: &[f32], b: &[f32]) -> f32 {
+        a.iter().zip(b).map(|(x, y)| x * y).sum()
+    }
+    let quantized;
+    let x = if int8 {
+        quantized = quant_dequant_i8_g32_splash(x, h);
+        &quantized[..]
+    } else {
+        x
+    };
+    let mut acts = vec![0.0; sel.len() * ff];
+    let mut out = vec![0.0; shared.len()];
+    for (p, &expert) in sel.iter().enumerate() {
+        let i = p / used;
+        let base = expert as usize * h * ff;
+        let act = &mut acts[p * ff..(p + 1) * ff];
+        for (v, row) in act.iter_mut().zip(up[base..].chunks_exact(h)) {
+            let u = dot(row, &x[i * h..(i + 1) * h]).max(0.0);
+            *v = if int8 {
+                u * u
+            } else {
+                let rounded = bf16::from_f32(u).to_f32();
+                bf16::from_f32(rounded * rounded).to_f32()
+            };
+        }
+        if int8 {
+            for group in act.chunks_exact_mut(32) {
+                let peak = group.iter().copied().fold(0.0f32, f32::max);
+                if peak <= INT8_ACT_MIN_AMAX {
+                    group.fill(0.0);
+                } else {
+                    for v in group {
+                        *v = (*v * (127.0 / peak)).round_ties_even() * (peak / 127.0);
+                    }
+                }
+            }
+        }
+        for (v, row) in
+            out[i * h..(i + 1) * h].iter_mut().zip(down[base..].chunks_exact(ff))
+        {
+            *v += scores[p] * bf16::from_f32(dot(row, act)).to_f32();
+        }
+    }
+    for (v, s) in out.iter_mut().zip(shared) {
+        *v = bf16::from_f32(*v + s).to_f32();
+    }
+    (acts, out)
+}
+
+/// Select by biased score, preserving expert order for ties. The bias
+/// affects selection only, not the normalized weights.
+pub fn sigmoid_router(
+    logits: &[f32],
+    bias: &[f32],
+    k: usize,
+    norm: bool,
+    scale: f32,
+) -> (Vec<u32>, Vec<f32>) {
+    let scores: Vec<_> = logits.iter().copied().map(sigmoid).collect();
+    let mut ids: Vec<_> = (0..scores.len()).collect();
+    ids.sort_by(|&a, &b| (scores[b] + bias[b]).total_cmp(&(scores[a] + bias[a])));
+    ids.truncate(k);
+    let sum =
+        if norm { ids.iter().map(|&i| scores[i]).sum::<f32>() + 1e-20 } else { 1.0 };
+    let weights = ids.iter().map(|&i| scores[i] / sum * scale).collect();
+    (ids.into_iter().map(|i| i as u32).collect(), weights)
+}
+
+/// Mamba-2 (Nemotron-H) mixer core for `m` tokens of one session, the order
+/// `crate::kernels::mamba2` computes it in: conv over the xBC columns of
+/// `proj` (`[m, stride]`, xBC at column `inner`, dt at `inner + conv_dim`)
+/// advancing `win` (`[conv_dim, k - 1]`), the selective scan advancing
+/// `state` (`[heads, head_dim, n]`) and the gated group RMSNorm. Returns
+/// `(xbc [m, conv_dim], y [m, inner], out [m, inner])`, `out` unrounded.
+#[allow(clippy::too_many_arguments)]
+pub fn mamba2(
+    proj: &[f32],
+    stride: usize,
+    conv_w: &[f32],
+    conv_b: &[f32],
+    win: &mut [f32],
+    a: &[f32],
+    d: &[f32],
+    dt_bias: &[f32],
+    norm_w: &[f32],
+    state: &mut [f32],
+    m: usize,
+    (heads, head_dim, groups, n, k): (usize, usize, usize, usize, usize),
+    eps: f32,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let inner = heads * head_dim;
+    let conv_dim = inner + 2 * groups * n;
+    let taps = k - 1;
+    let mut xbc = vec![0.0f32; m * conv_dim];
+    for c in 0..conv_dim {
+        for t in 0..m {
+            let x = proj[t * stride + inner + c];
+            let mut acc = conv_b[c];
+            for j in 0..taps {
+                acc += win[c * taps + j] * conv_w[c * k + j];
+            }
+            acc += x * conv_w[c * k + taps];
+            win.copy_within(c * taps + 1..(c + 1) * taps, c * taps);
+            win[(c + 1) * taps - 1] = x;
+            xbc[t * conv_dim + c] = silu(acc);
+        }
+    }
+    let mut y = vec![0.0f32; m * inner];
+    let hpg = heads / groups;
+    for t in 0..m {
+        let row = &xbc[t * conv_dim..(t + 1) * conv_dim];
+        for h in 0..heads {
+            let g = h / hpg;
+            let dr = proj[t * stride + inner + conv_dim + h] + dt_bias[h];
+            let dt = if dr > 20.0 { dr } else { (1.0 + dr.exp()).ln() };
+            let da = (dt * a[h]).exp();
+            for p in 0..head_dim {
+                let x = row[h * head_dim + p];
+                let s = &mut state[(h * head_dim + p) * n..(h * head_dim + p + 1) * n];
+                let mut acc = 0.0f32;
+                for (i, sv) in s.iter_mut().enumerate() {
+                    *sv = *sv * da + dt * x * row[inner + g * n + i];
+                    acc += *sv * row[inner + groups * n + g * n + i];
+                }
+                y[t * inner + h * head_dim + p] = acc + d[h] * x;
+            }
+        }
+    }
+    let gs = inner / groups;
+    let mut out = vec![0.0f32; m * inner];
+    for t in 0..m {
+        for g in 0..groups {
+            let v: Vec<f32> = (0..gs)
+                .map(|i| {
+                    let c = g * gs + i;
+                    y[t * inner + c] * silu(proj[t * stride + c])
+                })
+                .collect();
+            let ms = v.iter().map(|x| x * x).sum::<f32>() / gs as f32;
+            let r = 1.0 / (ms + eps).sqrt();
+            for (i, &value) in v.iter().enumerate() {
+                let c = g * gs + i;
+                out[t * inner + c] = norm_w[c] * value * r;
+            }
+        }
+    }
+    (xbc, y, out)
 }

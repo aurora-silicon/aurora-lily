@@ -41,7 +41,9 @@
     defined(KERNEL_qg_moe_down_q5_k) || defined(KERNEL_qg_moe_down_q6_k) || \
     defined(KERNEL_qg_moe_down_iq4_nl) || defined(KERNEL_qg_moe_down_iq2_s) || \
     defined(KERNEL_qg_moe_down2_q6_k) || \
-    defined(KERNEL_qg_moe_down2_iq4_nl) || defined(KERNEL_qg_moe_down2_iq2_s)
+    defined(KERNEL_qg_moe_down2_iq4_nl) || defined(KERNEL_qg_moe_down2_iq2_s) || \
+    defined(KERNEL_qg_moe_up_relu2_q5_k) || defined(KERNEL_qg_moe_up_relu2_q6_k) || \
+    defined(KERNEL_qg_moe_up_relu2_iq4_nl)
 #define GLM53_EXT_TYPES
 #endif
 
@@ -1097,6 +1099,57 @@ void main() {
         precise float sv = g / (1.0 + exp(-g));
         precise float act = sv * u;
         BF16_STORE(arg(4) + 2u * (uint64_t(slot) * F), r, act);
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
+// qg_moe_up_relu2_*: routed experts without a gate (Nemotron-H): for slot s
+// of row i (expert sel[i * used + s]), act[i * used + s][r] = bf16(relu(u)^2)
+// with u, row r of the expert's up projection, rounded to bfloat16 first.
+// One subgroup per row r. Grid (ceil(F / 8), m * used), 256 threads.
+// Buffers: 0 up experts, 1 x bf16 [m][K], 2 sel u32 [m * used],
+// 3 act bf16 [m * used][F]. Params: 4 K, 5 F, 6 row_bytes, 7 used, 8 E.
+// ---------------------------------------------------------------------------
+#if defined(KERNEL_qg_moe_up_relu2_q4_k)
+#define QG_UR_TYPE GLM53_Q4_K
+#elif defined(KERNEL_qg_moe_up_relu2_q8_0)
+#define QG_UR_TYPE GLM53_Q8_0
+#elif defined(KERNEL_qg_moe_up_relu2_q6_k)
+#define QG_UR_TYPE GLM53_Q6_K
+#elif defined(KERNEL_qg_moe_up_relu2_q5_k)
+#define QG_UR_TYPE GLM53_Q5_K
+#elif defined(KERNEL_qg_moe_up_relu2_iq4_nl)
+#define QG_UR_TYPE GLM53_IQ4_NL
+#elif defined(KERNEL_qg_moe_up_relu2_bf16)
+#define QG_UR_TYPE GLM53_BF16
+#endif
+#ifdef QG_UR_TYPE
+void main() {
+    const uint K = arg_u32(4);
+    const uint F = arg_u32(5);
+    const uint row_bytes = arg_u32(6);
+    const uint used = arg_u32(7);
+    const uint slot = gl_WorkGroupID.y;
+    const uint i = slot / used;
+    const uint r = gl_WorkGroupID.x * 8u + gl_SubgroupID;
+    if (r >= F) return;
+    const uint e = min(U32(arg(2)).v[slot], arg_u32(8) - 1u);
+    const uint64_t up = arg(0) + (uint64_t(e) * F + r) * row_bytes;
+    const uint64_t X = arg(1) + 2u * uint64_t(i) * K;
+    const uint tasks = K / GLM53_TASK;
+    float au = 0.0;
+    for (uint t = gl_SubgroupInvocationID; t < tasks; t += 32u) {
+        vec4 xv[8];
+        qg_load_x(X, t, xv);
+        float w[32];
+        glm53_decode(QG_UR_TYPE, up, t, w);
+        au += qg_dot32(w, xv);
+    }
+    au = subgroupAdd(au);
+    if (gl_SubgroupInvocationID == 0u) {
+        const float u = max(qg_round_bf16(au), 0.0);
+        BF16_STORE(arg(3) + 2u * (uint64_t(slot) * F), r, u * u);
     }
 }
 #endif

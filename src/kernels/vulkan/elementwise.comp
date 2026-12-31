@@ -575,6 +575,21 @@ void main() {
 }
 #endif
 
+// In-place round of F32 values to the nearest bfloat16 (ties to even);
+// infinities and NaN pass unchanged. Buffers: 0 x (F32).
+#ifdef KERNEL_round_bf16_f32
+void main() {
+    if (!LILY_THREAD_IN_GRID) return;
+    uint gid = thread_position_in_grid.x;
+    U32 x = U32(arg(0));
+    uint bits = x.v[gid];
+    if ((bits & 0x7f800000u) != 0x7f800000u) {
+        bits = (bits + 0x7fffu + ((bits >> 16) & 1u)) & 0xffff0000u;
+    }
+    x.v[gid] = bits;
+}
+#endif
+
 // In-place F32 scaling and optional tanh softcap:
 // v = logits[i] * scale; if (cap > 0) v = cap * tanh(clamp(v / cap, -20.0, 20.0)).
 // Buffers: 0 logits (F32). Params: 1 scale (f32), 2 cap (f32).

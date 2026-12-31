@@ -132,6 +132,12 @@ pub struct EmbeddingsSpec {
     /// lookup (and optional `embed_scale`), used by Muse Glimmer (`1e-5`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embed_norm_eps: Option<f32>,
+    /// Round the final logits to bfloat16 (round to nearest even) before
+    /// sampling, so a greedy draw takes the lowest id among logits equal in
+    /// bfloat16: NeMo-Speech.cpp's `greedy_pick` for Nemotron Transcribe,
+    /// whose transcripts follow the BF16 reference model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logits_bf16: bool,
 }
 
 /// One typed compute operation inside a layer template.
@@ -370,6 +376,21 @@ pub enum GraphOp {
         /// Optional multiplier applied to routed expert outputs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         routed_scaling_factor: Option<f32>,
+        /// When `true`, routed and shared experts are ungated MLPs
+        /// `down(relu(up(x))^2)` (Nemotron-H); `gate_weight` and
+        /// `shared_gate_weight` are then empty / `None`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relu2: bool,
+        /// When `true`, the router scores experts with `sigmoid(logit)`, picks
+        /// the top-k of `sigmoid(logit) + router_bias` and weights the chosen
+        /// experts by their unbiased sigmoid scores (DeepSeek-V3 style, as in
+        /// Nemotron-H); `false` selects softmax routing.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sigmoid_router: bool,
+        /// Optional `[num_experts]` expert-selection correction bias for
+        /// `sigmoid_router` (`blk.{layer}.exp_probs_b.bias`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        router_bias: Option<String>,
     },
     /// Multi-stream hyper-connection or wide-residual operation (Qwen4, GLM 5.3,
     /// DeepSeek 4, and Mistral 5).
@@ -560,6 +581,37 @@ pub enum GraphOp {
         indexer_heads: usize,
         indexer_dim: usize,
         top_k: usize,
+        eps: f32,
+    },
+    /// Mamba-2 selective state-space mixer (Nemotron-H hybrid GGUF layers).
+    ///
+    /// `in_weight` projects to `[z (heads * head_dim) | xBC | dt (heads)]`,
+    /// where `xBC = [x (heads * head_dim) | B (groups * state_size) |
+    /// C (groups * state_size)]` runs through a causal depthwise conv
+    /// (`conv_kernel` taps, bias) and SiLU. Head `h` reads group
+    /// `h / (heads / groups)`. Per head, `dt = softplus(dt + dt_bias)`, the state
+    /// `[head_dim, state_size]` decays by `exp(dt * ssm_a)` and accumulates
+    /// `dt * x ⊗ B`; the output is `state · C + ssm_d * x`, gated by `silu(z)`,
+    /// RMS-normalized over groups of `heads * head_dim / groups` channels,
+    /// scaled by `norm_weight` and projected by `out_weight`. Owns one FP32
+    /// recurrent state and one causal conv window per layer instance.
+    Mamba2Block {
+        input: String,
+        output: String,
+        in_weight: String,
+        conv_weight: String,
+        conv_bias: String,
+        /// Per-head `-exp(A_log)` (llama.cpp GGUF `ssm_a`).
+        ssm_a: String,
+        ssm_d: String,
+        dt_bias: String,
+        norm_weight: String,
+        out_weight: String,
+        heads: usize,
+        head_dim: usize,
+        groups: usize,
+        state_size: usize,
+        conv_kernel: usize,
         eps: f32,
     },
     /// Causal short depthwise convolution (Inkling 2 `sconv_l_cache = 4`).
@@ -778,6 +830,7 @@ pub fn example_llama_spec() -> ModelGraphSpec {
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         skip_prefixes: vec![],
         stream_topology: StreamTopology::SingleStream,
@@ -906,6 +959,9 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             situ: false,
             concurrent_shortcut: false,
             routed_scaling_factor: None,
+            relu2: false,
+            sigmoid_router: false,
+            router_bias: None,
         },
         GraphOp::Add { a: "x".into(), b: "moe_out".into(), output: "x".into() },
     ];
@@ -942,6 +998,7 @@ pub fn example_qwen_moe_spec() -> ModelGraphSpec {
             logit_softcap: None,
             embed_scale: None,
             embed_norm_eps: None,
+            logits_bf16: false,
         },
         skip_prefixes: vec!["vision_tower.".into(), "mtp.".into()],
         stream_topology: StreamTopology::SingleStream,

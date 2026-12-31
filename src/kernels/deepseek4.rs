@@ -570,8 +570,8 @@ pub fn attend_with(
     matrix: bool,
 ) -> Result<()> {
     attend_inner(
-        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, matrix, None,
-        true,
+        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, raw, matrix,
+        None, true,
     )
 }
 
@@ -669,7 +669,8 @@ pub fn attend_fused_with(
     matrix: bool,
 ) -> Result<()> {
     attend_fused_with_qnorm(
-        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, fuse, matrix, true,
+        ctx, pass, q, kv_run, ring, comp, sinks, out, m, heads, pos0, fuse, matrix,
+        true,
     )
 }
 
@@ -1050,8 +1051,14 @@ pub fn hc41_pre_mix_f32(
         w.ty == crate::gguf::GgmlType::F32 && w.rows == 24 && w.cols == k,
         "hc41_pre_mix_f32 weight"
     );
-    ensure!(k.is_multiple_of(4) && (1..=255).contains(&splits), "hc41_pre_mix_f32 shape");
-    ensure!(streams.numel() >= m * k && partial.numel() >= m * splits * 25, "hc41_pre_mix_f32 bufs");
+    ensure!(
+        k.is_multiple_of(4) && (1..=255).contains(&splits),
+        "hc41_pre_mix_f32 shape"
+    );
+    ensure!(
+        streams.numel() >= m * k && partial.numel() >= m * splits * 25,
+        "hc41_pre_mix_f32 bufs"
+    );
     let pipeline = ctx.pipeline("ds41_hc_pre_mix_f32", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -1080,7 +1087,10 @@ pub fn hc41_pre_mix_f32_mu(
         "hc41_pre_mix_f32_mu weight"
     );
     ensure!(k.is_multiple_of(64), "hc41_pre_mix_f32_mu k {k} must be multiple of 64");
-    ensure!(streams.numel() >= m * k && out_mix.numel() >= m * 24, "hc41_pre_mix_f32_mu bufs");
+    ensure!(
+        streams.numel() >= m * k && out_mix.numel() >= m * 24,
+        "hc41_pre_mix_f32_mu bufs"
+    );
     let pipeline = ctx.pipeline("ds41_hc_pre_mix_f32_mu", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
@@ -1111,8 +1121,8 @@ pub fn hc41_split_collapse_norm(
     do_split: bool,
 ) -> Result<()> {
     hc41_split_collapse_norm_with_splits(
-        ctx, pass, mix, scale, base, streams, pre_prev, norm, split_out, xn_out, m, hidden,
-        iters, hc_eps, rms_eps, use_pre, do_split, 0,
+        ctx, pass, mix, scale, base, streams, pre_prev, norm, split_out, xn_out, m,
+        hidden, iters, hc_eps, rms_eps, use_pre, do_split, 0,
     )
 }
 
@@ -1140,14 +1150,21 @@ pub fn hc41_split_collapse_norm_with_splits(
     check(&[mix, scale, base, streams, pre_prev, norm, split_out, xn_out], DType::F32)?;
     ensure!(hidden.is_multiple_of(4), "hc41 hidden {hidden} must be multiple of 4");
     ensure!(splits <= 255, "hc41 splits {splits} > 255");
-    ensure!(streams.numel() >= m * 4 * hidden && xn_out.numel() >= m * hidden, "hc41 shapes");
+    ensure!(
+        streams.numel() >= m * 4 * hidden && xn_out.numel() >= m * hidden,
+        "hc41 shapes"
+    );
     ensure!(pre_prev.numel() >= m * 4, "hc41 pre_prev");
     if do_split {
         let need_mix = if splits > 0 { m * splits * 25 } else { m * 24 };
-        ensure!(mix.numel() >= need_mix && split_out.numel() >= m * 24, "hc41 split shapes");
+        ensure!(
+            mix.numel() >= need_mix && split_out.numel() >= m * 24,
+            "hc41 split shapes"
+        );
     }
     let flags = usize::from(use_pre) | (usize::from(do_split) << 1) | (splits << 8);
-    let pipeline = ctx.pipeline("ds41_hc_split_collapse_norm", SOURCE, MslVersion::V3_1)?;
+    let pipeline =
+        ctx.pipeline("ds41_hc_split_collapse_norm", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
         &pipeline,
         &[
@@ -1188,11 +1205,19 @@ pub fn engram_dequant(
     use crate::gguf::GgmlType;
     check(&[out], DType::F32)?;
     ensure!(
-        matches!(ty, GgmlType::Iq4Nl | GgmlType::Q8_0 | GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16),
+        matches!(
+            ty,
+            GgmlType::Iq4Nl
+                | GgmlType::Q8_0
+                | GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::Bf16
+        ),
         "unsupported Engram table type {ty:?}"
     );
     ensure!(
-        raw.byte_len() >= m * n_cols * row_bytes && out.numel() >= m * n_cols * head_dim,
+        raw.byte_len() >= m * n_cols * row_bytes
+            && out.numel() >= m * n_cols * head_dim,
         "engram_dequant buffer too small"
     );
     let pipeline = ctx.pipeline("ds41_dequant_engram", SOURCE, MslVersion::V3_1)?;
@@ -1282,7 +1307,7 @@ pub fn comp_pool_r2(
     if n == 0 {
         return Ok((0, 0));
     }
-    let b0 = (e0 + 1) / 2 - 1;
+    let b0 = e0.div_ceil(2) - 1;
     ensure!(latent_out.numel() >= n * KV_DIM, "comp_pool_r2 latent_out");
     let pipeline = ctx.pipeline("ds41_comp_pool_r2", SOURCE, MslVersion::V3_1)?;
     pass.dispatch_at(
@@ -1322,7 +1347,9 @@ pub fn rope_store_f16(
     }
     check(&[comp_latent, ik_buf, table], DType::F32)?;
     check(&[comp_cache, ik_cache], DType::F16)?;
-    ensure!(comp_latent.numel() >= n_blocks * KV_DIM && ik_buf.numel() >= n_blocks * 128);
+    ensure!(
+        comp_latent.numel() >= n_blocks * KV_DIM && ik_buf.numel() >= n_blocks * 128
+    );
     ensure!(
         comp_cache.numel() >= (b0 + n_blocks) * KV_DIM
             && ik_cache.numel() >= (b0 + n_blocks) * 128,

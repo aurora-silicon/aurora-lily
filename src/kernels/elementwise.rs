@@ -592,6 +592,24 @@ pub fn squared_relu_bf16(
     )
 }
 
+/// Rounds F32 values in place to the nearest bfloat16 (ties to even),
+/// leaving infinities and NaN unchanged.
+pub fn round_bf16_f32(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    x: &Tensor,
+) -> Result<()> {
+    let n = x.numel();
+    ensure!(n > 0 && x.dtype() == DType::F32, "round_bf16_f32 expects non-empty F32");
+    let pipeline = ctx.pipeline("round_bf16_f32", SOURCE, MslVersion::V3_1)?;
+    pass.dispatch_at(
+        &pipeline,
+        &[x.binding()],
+        &[],
+        Grid::Threads { grid: (n, 1, 1), threadgroup: (256.min(n), 1, 1) },
+    )
+}
+
 /// In-place row-wise bias add over the first `rows * cols` elements of `x`:
 /// `x[r * cols + c] = bf16(f32(x[r * cols + c]) + f32(bias[c]))`.
 pub fn add_bias_rows_bf16(

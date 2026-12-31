@@ -471,8 +471,10 @@ fn check_sdpa_prefill_with(
 
     let pass = ctx.begin().expect("pass");
     #[cfg(target_os = "linux")]
+    let scratch;
+    #[cfg(target_os = "linux")]
     if kernel == SDPA_ROWS_SPLIT {
-        let scratch = Tensor::zeros(
+        scratch = Tensor::zeros(
             &ctx,
             &[sdpa_rows_split_scratch_numel(m, nq, d, base_len + m)],
             DType::F32,
@@ -480,6 +482,9 @@ fn check_sdpa_prefill_with(
         .expect("scratch");
         sdpa_rows_split(&ctx, &pass, &tq, &tk, &tv, &out, base_len, scale, &scratch)
             .expect("sdpa");
+    } else if kernel == SDPA_PREFILL_D128_KERNEL {
+        sdpa_prefill_d128(&ctx, &pass, &tq, &tk, &tv, &out, base_len, scale)
+            .expect("d128");
     } else {
         sdpa_prefill_with(
             &ctx,
@@ -501,36 +506,14 @@ fn check_sdpa_prefill_with(
 
     let (rq, rk, rv) =
         (cpu_ref::round_bf16(&q), cpu_ref::round_bf16(&k), cpu_ref::round_bf16(&v));
-    let group = nq / kvh;
-    let mut expected = vec![0.0f32; m * nq * d];
-    for t in 0..m {
-        let len = base_len + t + 1;
-        for hq in 0..nq {
-            let h = hq / group;
-            let qv = &rq[(t * nq + hq) * d..(t * nq + hq + 1) * d];
-            let mut scores = vec![0.0f32; len];
-            for (pos, score) in scores.iter_mut().enumerate() {
-                let mut dot = 0.0f32;
-                for i in 0..d {
-                    dot += qv[i] * rk[(h * max_seq + pos) * d + i];
-                }
-                *score = dot * scale;
-            }
-            let max = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-            let mut sum = 0.0f32;
-            for s in scores.iter_mut() {
-                *s = (*s - max).exp();
-                sum += *s;
-            }
-            for i in 0..d {
-                let mut acc = 0.0f32;
-                for (pos, s) in scores.iter().enumerate() {
-                    acc += s * rv[(h * max_seq + pos) * d + i];
-                }
-                expected[(t * nq + hq) * d + i] = acc / sum;
-            }
-        }
-    }
+    let expected = cpu_ref::causal_prefill(
+        &rq,
+        &rk,
+        &rv,
+        (m, nq, kvh, d, max_seq),
+        base_len,
+        scale,
+    );
     cpu_ref::assert_close(&out.to_f32().expect("read"), &expected, 2e-2, 2e-2);
 }
 
@@ -545,6 +528,47 @@ fn sdpa_prefill_matches_cpu_causal() {
     check_sdpa_prefill(16, 8, 2, 256, 64, 0, 23);
     check_sdpa_prefill(40, 4, 2, 256, 128, 9, 24);
     check_sdpa_prefill(33, 8, 2, 256, 96, 47, 25);
+}
+
+/// The runner decodes one row at a time for non-D128 heads, single
+/// tokens and devices without the matrix kernel.
+#[test]
+fn sdpa_prefill_d128_decode_fallback_matches_cpu() {
+    for d in [127, 128, 129] {
+        for len in [64, 65] {
+            check_sdpa_decode(
+                8,
+                2,
+                d,
+                96,
+                len,
+                None,
+                GQA_FOLD_MIN_CONTEXT,
+                SDPA_FIXED_BLOCK_CROSSOVER,
+            );
+        }
+    }
+}
+
+/// The head-dim-128 prefill kernel (Nemotron-H: 32 query heads on 2 key
+/// heads) against the CPU: one key, tile-edge rows, a base misaligning its
+/// 64-key tiles, a chunk crossing many tiles after a long base.
+#[test]
+fn sdpa_prefill_d128_matches_cpu_causal() {
+    if !sdpa_prefill_d128_supported(&MetalContext::new().expect("metal context")) {
+        eprintln!("skipping head-dim-128 prefill without matrix units");
+        return;
+    }
+    let k = SDPA_PREFILL_D128_KERNEL;
+    check_sdpa_prefill_with(k, 1, 32, 2, 128, 64, 0, 61);
+    check_sdpa_prefill_with(k, 2, 8, 2, 128, 96, 63, 67);
+    check_sdpa_prefill_with(k, 6, 4, 2, 128, 64, 9, 62);
+    check_sdpa_prefill_with(k, 15, 8, 2, 128, 64, 0, 68);
+    check_sdpa_prefill_with(k, 17, 8, 2, 128, 64, 0, 69);
+    check_sdpa_prefill_with(k, 16, 8, 2, 128, 64, 0, 63);
+    check_sdpa_prefill_with(k, 40, 32, 2, 128, 128, 9, 64);
+    check_sdpa_prefill_with(k, 33, 8, 1, 128, 160, 47, 65);
+    check_sdpa_prefill_with(k, 200, 32, 2, 128, 1024, 700, 66);
 }
 
 /// The name [`check_sdpa_prefill_with`] takes for [`sdpa_rows_split`].

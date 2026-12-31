@@ -23,9 +23,8 @@ pub const BOS: &str = "<｜begin▁of▁sentence｜>";
 
 fn gguf_vocab(g: &Gguf) -> Result<usize> {
     let arch = g.architecture()?;
-    if let Some(v) = g
-        .get(&format!("{arch}.vocab_size"))
-        .and_then(crate::gguf::Value::as_u64)
+    if let Some(v) =
+        g.get(&format!("{arch}.vocab_size")).and_then(crate::gguf::Value::as_u64)
     {
         return Ok(v as usize);
     }

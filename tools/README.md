@@ -112,6 +112,31 @@ cargo run --release --bin lily-probe -- --model <dir>-l4 \
 .venv/bin/python tools/reference/compare.py lily.json golden.json
 ```
 
+## reference/nemotron_h_reference.py
+
+Compare the first four Nemotron-H speech decoder blocks with Hugging Face
+Transformers on CPU. This uses the **same GGUF weights**, not the original
+BF16 checkpoint. The two Mamba-2/MoE pairs exercise neither attention nor
+audio. Use an isolated environment with CPU torch 2.16.0, transformers
+5.27.1 and gguf 0.19.0. Allow roughly 16 GiB RAM and 3 GiB scratch space.
+
+```sh
+cargo build --release --locked --bin lily-probe
+curl -fL https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B/raw/c889ab03f31f12d73b74227bc56f3d3b22ac1fa6/config.json -o "$WORK/config.json"
+HF_HUB_OFFLINE=1 .venv/bin/python tools/reference/nemotron_h_reference.py \
+  --model "$DECODER" --config "$WORK/config.json" \
+  --probe target/release/lily-probe --out "$WORK/nemotron-l4"
+```
+
+Set `DECODER` to the IQ4_NL file and `WORK` to an existing directory
+outside the checkout. The output subdirectory must not exist. The script
+compares 11 teacher-forced positions, reports margins for any argmax
+disagreement and retains `follow.json`, `hf.json` and `lily.json` for inspection.
+Repeat with a fresh output directory and `--long --require-int8` on M5
+to check a 38-token prompt above the grouped INT8 threshold. The probe
+reports the kernel routes it took; missing INT8 fails this second check.
+The short model is a numerical test, not a transcription benchmark.
+
 ## reference/mlx_parity.sh
 
 Shell driver for full-model logit parity between `lily-probe` and an external
@@ -156,6 +181,12 @@ python3 tools/reference/mistral_embed_reference.py \
     --image image_00.jpg --image image_01.jpg --video video_02.mp4 \
     --out pytorch_golden.json
 ```
+
+## bench/nemotron_transcribe/bench.py
+
+The [speech harness](bench/nemotron_transcribe/README.md) compares lily
+with NeMo-Speech.cpp or human references. Use `--compare` for same-binary
+alternating pairs with a discarded warmup, stage timings and output checks.
 
 ## bench/hillclimb.py
 
@@ -323,6 +354,12 @@ hidden-state expert predictor for `lily-cache-replay --prefetch`
 Keep traces, hidden states, and outputs outside the repository.
 
 ## e2e/
+
+`speech.py --port PORT [--api-key-file FILE] /path/to/jfk.wav` checks a
+running [speech server](../docs/speech-server.md) on loopback. Use the WAV
+from NeMo-Speech.cpp's `test_files/asr/wav/test/` and start the server with
+`--stats-db off`. The test exercises the multipart routes and compares chat
+streaming with the complete response. It needs Python 3 and no extra packages.
 
 End-to-end server test scripts (`e2e.sh`, `disk.py`, `durable.py`,
 `longctx.py`, `vision.py`) exercising HTTP chat/completions, session

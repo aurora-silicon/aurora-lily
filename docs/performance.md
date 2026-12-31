@@ -260,6 +260,41 @@ cache UUID, and shader bundle. Setting `LILY_VK_SHADER_DIR` disables profile
 loading; unset both `LILY_GEMV_PROFILE` and `LILY_CALIBRATION_DIR` to revert
 to built-in defaults.
 
+## Nemotron-H speech prefill
+
+Nemotron Transcribe feeds about 12.5 projected rows per second of audio
+into the decoder. Measure prompt ingestion separately from encoder time
+and autoregressive generation. `lily-transcribe --format json` reports
+`encode_s`, `prefill_s`, `decode_s` and `inference_s` under `timings`;
+`load_s` is separate. The [speech benchmark](../tools/bench/nemotron_transcribe/README.md)
+compares transcripts as well as timings.
+
+For an interleaved comparison on the same binary and input, start a new
+process with one of these overrides, leaving the others unset:
+
+- `LILY_RELU2_GROUPED=0`: use per-slot expert products instead of grouping
+  prompt rows by expert on matrix units.
+- `LILY_INT8_MOE=0`: keep grouped products in BF16 instead of using INT8
+  matrix units on eligible IQ4_NL and Q8_0 experts from 16 rows.
+- `LILY_FA_D128=0`: use row-wise attention for 128-wide heads.
+- `LILY_MAMBA2_STAGED=0`: use the unstaged Mamba2 scan.
+
+The grouped and staged paths can change accumulation order, and INT8
+also quantizes activations. Compare text, speaker labels and timestamps
+before attributing a speed difference to a numerically equivalent run.
+Use `lily-probe --follow` for a fixed-token decoder comparison. It does
+not exercise the audio encoder.
+
+Use the speech harness's `--compare` modes on a short utterance, a meeting
+and a multi-window recording. The native MTP verifier always takes per-slot
+expert reductions, even if the prompt is grouped: a rounding change at a
+tie can change an accepted token. Check both draft counts and exact output.
+The graph tests `runner_relu2_boundary` and `runner_d128_boundary` cover
+routing; kernel tests compare against scalar references at tile edges.
+Revisit the thresholds when matrix capabilities, quantization or verifier
+batch sizes change. For the encoder, `LILY_PEE_GEMM_REF=1` forces the scalar
+GEMM route; compare against the default with identical filterbank inputs.
+
 ## Reproducing this
 
 ### Measuring repeated edits

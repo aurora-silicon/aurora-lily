@@ -10445,7 +10445,8 @@ fn moe_v41_quant_types_match_cpu_and_grouped() {
                     gemm(&ctx, p, &w, &tx, &ty, m).unwrap();
                 }
             });
-            let want: Vec<f32> = x.chunks_exact(cols).flat_map(|xr| cpu.mv(xr)).collect();
+            let want: Vec<f32> =
+                x.chunks_exact(cols).flat_map(|xr| cpu.mv(xr)).collect();
             let got = ty.to_f32().unwrap();
             let tol = if m <= 4 { 1e-4 } else { 2e-2 };
             assert_close(&got, &want, tol, tol);
@@ -10490,10 +10491,13 @@ fn moe_v41_quant_types_match_cpu_and_grouped() {
         let mid = zeros(&ctx, m_dec * used * ff);
         let out = zeros(&ctx, m_dec * hidden);
         run(&ctx, |p| {
-            moe_gate_up(&ctx, p, &gw, &uw, ff, &tx, &tsel, &tw, &mid, m_dec, used, 10.0)
-                .unwrap();
+            moe_gate_up(
+                &ctx, p, &gw, &uw, ff, &tx, &tsel, &tw, &mid, m_dec, used, 10.0,
+            )
+            .unwrap();
             p.memory_barrier().unwrap();
-            moe_down(&ctx, p, &dw, hidden, &mid, &tsel, None, &out, m_dec, used).unwrap();
+            moe_down(&ctx, p, &dw, hidden, &mid, &tsel, None, &out, m_dec, used)
+                .unwrap();
         });
         let mut cpu_out = vec![0f32; m_dec * hidden];
         for i in 0..m_dec {
@@ -10502,10 +10506,10 @@ fn moe_v41_quant_types_match_cpu_and_grouped() {
                 let e = sel_dec[i * used + s] as usize;
                 let we = w_dec[i * used + s];
                 let mut mvec = vec![0f32; ff];
-                for r in 0..ff {
+                for (r, value) in mvec.iter_mut().enumerate() {
                     let gv = crate::refops::dot(g_cpu.row(e * ff + r), xr);
                     let uv = crate::refops::dot(u_cpu.row(e * ff + r), xr);
-                    mvec[r] = crate::refops::swiglu(gv, uv, 10.0) * we;
+                    *value = crate::refops::swiglu(gv, uv, 10.0) * we;
                 }
                 for r in 0..hidden {
                     cpu_out[i * hidden + r] +=
@@ -10522,20 +10526,28 @@ fn moe_v41_quant_types_match_cpu_and_grouped() {
         let m = 70usize;
         let x = f32s(&mut rng, m * hidden, -1.5, 1.5);
         let sel: Vec<u32> = (0..m)
-            .flat_map(|i| (0..used).map(move |s| ((i * (s + 1) + s * s) % experts) as u32))
+            .flat_map(|i| {
+                (0..used).map(move |s| ((i * (s + 1) + s * s) % experts) as u32)
+            })
             .collect();
         let wts = f32s(&mut rng, m * used, 0.1, 0.5);
         let shared = f32s(&mut rng, m * hidden, -0.5, 0.5);
         let tx = tensor(&ctx, &x);
-        let tsel =
-            Tensor::from_bytes(&ctx, bytemuck::cast_slice(&sel), &[sel.len()], DType::U32)
-                .unwrap();
+        let tsel = Tensor::from_bytes(
+            &ctx,
+            bytemuck::cast_slice(&sel),
+            &[sel.len()],
+            DType::U32,
+        )
+        .unwrap();
         let tw = tensor(&ctx, &wts);
         let reference = tensor(&ctx, &shared);
         let mid_ref = zeros(&ctx, m * used * ff);
         run(&ctx, |p| {
-            moe_gate_up(&ctx, p, &gw, &uw, ff, &tx, &tsel, &tw, &mid_ref, m, used, 10.0)
-                .unwrap();
+            moe_gate_up(
+                &ctx, p, &gw, &uw, ff, &tx, &tsel, &tw, &mid_ref, m, used, 10.0,
+            )
+            .unwrap();
             p.memory_barrier().unwrap();
             moe_down(
                 &ctx,

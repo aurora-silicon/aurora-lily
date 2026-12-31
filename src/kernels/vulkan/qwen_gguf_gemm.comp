@@ -19,7 +19,10 @@
     defined(KERNEL_qg_gemm_moe_down_q5_k) || defined(KERNEL_qg_gemm_moe_down_q5_k_r128) || \
     defined(KERNEL_qg_gemm_moe_down_q6_k) || defined(KERNEL_qg_gemm_moe_down_q6_k_r128) || \
     defined(KERNEL_qg_gemm_moe_down_iq4_nl) || defined(KERNEL_qg_gemm_moe_down_iq4_nl_r128) || \
-    defined(KERNEL_qg_gemm_moe_down_iq2_s) || defined(KERNEL_qg_gemm_moe_down_iq2_s_r128)
+    defined(KERNEL_qg_gemm_moe_down_iq2_s) || defined(KERNEL_qg_gemm_moe_down_iq2_s_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_q5_k) || defined(KERNEL_qg_gemm_moe_up_relu2_q5_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_q6_k) || defined(KERNEL_qg_gemm_moe_up_relu2_q6_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_iq4_nl) || defined(KERNEL_qg_gemm_moe_up_relu2_iq4_nl_r128)
 #define GLM53_EXT_TYPES
 #endif
 
@@ -106,6 +109,38 @@ float qgg_silu_mul(float g, float u) {
 #define GM_FAST_DECODE8 1
 #define GM_DIRECT_BF16 1
 // Down kernels (r64 and r128).
+// Ungated up projections with a ReLU² epilogue (Nemotron-H): the down
+// form's one-matrix tiles over the token rows.
+#elif defined(KERNEL_qg_gemm_moe_up_relu2_q8_0) || defined(KERNEL_qg_gemm_moe_up_relu2_q8_0_r128)
+#define GM_TYPE GLM53_Q8_0
+#define GM_RELU2 1
+#define GM_FAST_DECODE8 1
+#define GM_FAST_Q8_0 1
+#elif defined(KERNEL_qg_gemm_moe_up_relu2_q6_k) || defined(KERNEL_qg_gemm_moe_up_relu2_q6_k_r128)
+#define GM_TYPE GLM53_Q6_K
+#define GM_RELU2 1
+#define GM_FAST_DECODE8 1
+#define GM_FAST_Q6_K 1
+#elif defined(KERNEL_qg_gemm_moe_up_relu2_q5_k) || defined(KERNEL_qg_gemm_moe_up_relu2_q5_k_r128)
+#define GM_TYPE GLM53_Q5_K
+#define GM_RELU2 1
+#define GM_FAST_DECODE8 1
+#define GM_FAST_Q5_K 1
+#elif defined(KERNEL_qg_gemm_moe_up_relu2_q4_k) || defined(KERNEL_qg_gemm_moe_up_relu2_q4_k_r128)
+#define GM_TYPE GLM53_Q4_K
+#define GM_RELU2 1
+#define GM_FAST_DECODE8 1
+#define GM_FAST_Q4_K 1
+#elif defined(KERNEL_qg_gemm_moe_up_relu2_iq4_nl) || defined(KERNEL_qg_gemm_moe_up_relu2_iq4_nl_r128)
+#define GM_TYPE GLM53_IQ4_NL
+#define GM_RELU2 1
+#define GM_FAST_DECODE8 1
+#define GM_FAST_IQ4_NL 1
+#elif defined(KERNEL_qg_gemm_moe_up_relu2_bf16) || defined(KERNEL_qg_gemm_moe_up_relu2_bf16_r128)
+#define GM_TYPE GLM53_BF16
+#define GM_RELU2 1
+#define GM_FAST_DECODE8 1
+#define GM_DIRECT_BF16 1
 #elif defined(KERNEL_qg_gemm_moe_down_q2_k) || defined(KERNEL_qg_gemm_moe_down_q2_k_r128)
 #define GM_TYPE GLM53_Q2_K
 #define GM_FAST_DECODE8 1
@@ -164,6 +199,12 @@ float qgg_silu_mul(float g, float u) {
     defined(KERNEL_qg_gemm_moe_gate_up_iq1_m_r128) || \
     defined(KERNEL_qg_gemm_moe_gate_up_iq1_s_r128) || \
     defined(KERNEL_qg_gemm_moe_gate_up_bf16_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_q8_0_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_q6_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_q5_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_q4_k_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_iq4_nl_r128) || \
+    defined(KERNEL_qg_gemm_moe_up_relu2_bf16_r128) || \
     defined(KERNEL_qg_gemm_moe_down_q2_k_r128) || \
     defined(KERNEL_qg_gemm_moe_down_q8_0_r128) || \
     defined(KERNEL_qg_gemm_moe_down_q6_k_r128) || \
@@ -188,6 +229,17 @@ float qgg_silu_mul(float g, float u) {
 #define GM_P 6u
 #endif
 #define GM_STEP 64u
+
+#ifdef GM_RELU2
+// bf16(relu(bf16 u)^2): the per-slot qg_moe_up_relu2_* rounding.
+float gm_relu2(float a) {
+    const float u = max(uintBitsToFloat(qgg_bf16_bits(a) << 16u), 0.0);
+    return u * u;
+}
+#define GM_OUT(a) gm_relu2(float(a))
+#else
+#define GM_OUT(a) (a)
+#endif
 
 uint gm_pair(uint lo, uint hi) { return (lo >> 16u) | (hi & 0xffff0000u); }
 uint gm_pair_f(float lo, float hi) {
@@ -631,8 +683,8 @@ void main() {
 #else
             const uint64_t y = arg(2) + 2u * uint64_t(p) * ldy;
             [[unroll]] for (uint c = 0u; c < 4u; c++) {
-                const uvec2 v = uvec2(qgg_bf16_bits(acc[i][c][4u * h]) | (qgg_bf16_bits(acc[i][c][4u * h + 1u]) << 16u),
-                                      qgg_bf16_bits(acc[i][c][4u * h + 2u]) | (qgg_bf16_bits(acc[i][c][4u * h + 3u]) << 16u));
+                const uvec2 v = uvec2(qgg_bf16_bits(GM_OUT(acc[i][c][4u * h])) | (qgg_bf16_bits(GM_OUT(acc[i][c][4u * h + 1u])) << 16u),
+                                      qgg_bf16_bits(GM_OUT(acc[i][c][4u * h + 2u])) | (qgg_bf16_bits(GM_OUT(acc[i][c][4u * h + 3u])) << 16u));
                 U32x2(y + 2u * (col + 16u * c)).v[0] = v;
             }
 #endif

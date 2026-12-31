@@ -11,6 +11,40 @@ Without a memory limit, both configurations support [continuous
 batching](#batching). Sessions with the assistant remain in memory.
 The target alone also supports the disk cache.
 
+## Offline speech CLI (in development)
+
+See the [speech guide](nemotron-transcribe.md) for setup and the
+[speech API](speech-server.md) for `--speech-encoder` and HTTP requests.
+
+`lily-transcribe` targets the matching IQ4_NL decoder and Encoder-F16 files
+from [Nemotron 3.5 Transcribe](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF).
+The CLI defaults to the NeMo-Speech.cpp speech context of 73,728 tokens.
+One hour reserves 45,000 audio tokens, 128 instruction tokens and 21,624
+output tokens for admission. A smaller context can reject a recording before
+decoding. For dense speech Lily can spend spare context up to 12 tokens per
+second plus 24, instead of stopping at NeMo's six-per-second admission
+budget. `--max-tokens` can lower that limit, not bypass admission. If JSON
+reports `finish_reason: "length"`, split the recording or increase context
+when context is the limiting factor. Aligned words do not guarantee that the
+decoder reached the end of the audio.
+
+```sh
+lily-transcribe --model "$DECODER" --encoder "$ENCODER" --diarize --format json meeting.wav
+lily-transcribe --model "$DECODER" --encoder "$ENCODER" --language it --format srt talk.flac
+lily-transcribe --model "$DECODER" --encoder "$ENCODER" --task translate --target-language en talk.mp3
+```
+
+The CLI takes one regular WAV, FLAC or MP3 file (up to 512 MiB and one hour).
+If alignment is incomplete, subtitle output uses a single cue containing the
+full transcript. JSON retains available word times and reports `unaligned_words`. It writes
+text, JSON, SRT or VTT to stdout and diagnostics to stderr. JSON includes
+usage, duration and stage timings in seconds. Use `--timestamps` for word
+rows or `--diarize` for words and speaker segments. Word speaker tags are
+zero-based; `speaker_slot` refers to the corresponding encoder stream.
+Translation defaults to English and does not support source-word alignment,
+diarization or subtitle formats. The CLI shares the server's model lock;
+exit status 75 means another instance holds it.
+
 ## The API
 
 [Mistral 5 Nano Preview](mistral5.md) serves text chat and completions on

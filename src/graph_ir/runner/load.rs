@@ -149,7 +149,17 @@ impl LoadedGraph {
                     | GraphOp::GqaAttention { log_tau: true, .. }
                     | GraphOp::MoeBlock { situ: true, .. }
                     | GraphOp::MoeBlock { concurrent_shortcut: true, .. }
-                    | GraphOp::MoeBlock { routed_scaling_factor: Some(_), .. } => {
+                    | GraphOp::MoeBlock {
+                        routed_scaling_factor: Some(_),
+                        sigmoid_router: false,
+                        ..
+                    }
+                    | GraphOp::MoeBlock {
+                        relu2: true, sigmoid_router: false, ..
+                    }
+                    | GraphOp::MoeBlock {
+                        relu2: false, sigmoid_router: true, ..
+                    } => {
                         bail!(
                             "template {tpl_name:?}: specialized op flag requires a \
                          specialized GraphIR executor and is not yet supported by the \
@@ -752,6 +762,12 @@ impl LoadedGraph {
                         output: output.clone(),
                         factor: *factor,
                     },
+                    GraphOp::Mamba2Block { .. }
+                    | GraphOp::MoeBlock { relu2: true, .. } => {
+                        bail!(
+                            "layer {layer_idx}: Mamba-2 and ReLU² MoE layers load from GGUF only"
+                        )
+                    }
                     GraphOp::MoeBlock {
                         input,
                         output,
@@ -901,6 +917,9 @@ impl LoadedGraph {
                             shared_up,
                             shared_down,
                             shared_expert_gate,
+                            relu2: false,
+                            router_bias: None,
+                            routed_scale: 1.0,
                         };
                         has_moe = true;
                         moe_scratch_cfg.record(&loaded_moe, h);
@@ -1480,6 +1499,9 @@ impl LoadedGraph {
                 shared_up: Some(shared_up),
                 shared_down: Some(shared_down),
                 shared_expert_gate: Some(shared_expert_gate),
+                relu2: false,
+                router_bias: None,
+                routed_scale: 1.0,
             };
             self.moe_scratch_cfg
                 .get_or_insert_with(MoeScratchCfg::default)
@@ -1535,7 +1557,7 @@ impl LoadedGraph {
             layer: mtp_layer,
             attn_norm,
             kv_weight,
-            k_norm,
+            norm: MtpNorm::Qwen { k_norm },
             eh_proj: LinearWeights::Gguf(GgufLinear { parts: vec![eh_proj_q] }),
             enorm,
             hnorm,
@@ -1655,9 +1677,36 @@ impl LoadedGraph {
             None
         };
         let draft_prefix = format!("blk.{}.", spec.dims.num_layers);
-        let mapped =
-            gguf::Mapped::map_only(ctx, gguf, |t| !t.name.starts_with(&draft_prefix))?
-                .with_lora(lora_set.clone());
+        let nt_ops = if spec.arch_family == crate::nemotron_h::ARCH
+            && gguf.get("nemo_speech.speech_model").is_some()
+            && options.mtp_drafts > 0
+            && options.transcribe_mtp
+        {
+            ensure!(
+                options.mtp_drafts == 1
+                    && options.dflash2.is_none()
+                    && crate::dflash2::dflash2_dir_from_env().is_none()
+                    && options.lora.is_none(),
+                "Transcribe MTP supports one native draft without DFlash2 or LoRA"
+            );
+            let cfg = crate::nemotron_h::Config::from_gguf(gguf)?;
+            ensure!(
+                cfg.n_mtp == 1
+                    && cfg.n_layer == spec.dims.num_layers
+                    && cfg.hidden == spec.dims.hidden_size
+                    && cfg.n_head_kv == spec.dims.num_key_value_heads
+                    && cfg.head_dim == spec.dims.head_dim
+                    && cfg.n_head == spec.dims.num_attention_heads,
+                "Transcribe MTP requires a matching native single-block head"
+            );
+            Some(nemotron_mtp_ops(&cfg)?)
+        } else {
+            None
+        };
+        let mapped = gguf::Mapped::map_only(ctx, gguf, |t| {
+            nt_ops.is_some() || !t.name.starts_with(&draft_prefix)
+        })?
+        .with_lora(lora_set.clone());
         let h = spec.dims.hidden_size;
         let vocab = spec.dims.vocab_size;
         let mut max_dequant_elems = h * h;
@@ -1693,10 +1742,22 @@ impl LoadedGraph {
         let mut has_gdn = false;
         let mut has_moe = false;
 
-        for (layer_idx, tpl_name) in spec.layer_schedule.iter().enumerate() {
-            let ops_spec = spec.layer_templates.get(tpl_name).with_context(|| {
-                format!("layer {layer_idx}: unknown template {tpl_name:?}")
-            })?;
+        // Load the optional NoPE + ReLU² block through the exact same GGUF
+        // paths and scratch planning as the trunk. Detach it before computing
+        // the target's activation slots and state layout.
+        let schedule = spec
+            .layer_schedule
+            .iter()
+            .map(String::as_str)
+            .chain(nt_ops.iter().map(|_| "nextn"));
+        for (layer_idx, tpl_name) in schedule.enumerate() {
+            let ops_spec = if layer_idx == spec.layer_schedule.len() {
+                nt_ops.as_ref().context("missing Transcribe MTP ops")?
+            } else {
+                spec.layer_templates.get(tpl_name).with_context(|| {
+                    format!("layer {layer_idx}: unknown template {tpl_name:?}")
+                })?
+            };
             let mut ops = Vec::with_capacity(ops_spec.len());
             for op in ops_spec {
                 let loaded = match op {
@@ -2116,6 +2177,10 @@ impl LoadedGraph {
                         shared_up_weight,
                         shared_down_weight,
                         shared_expert_gate,
+                        relu2,
+                        sigmoid_router,
+                        router_bias,
+                        routed_scaling_factor,
                         ..
                     } => {
                         let router = LinearWeights::Gguf(GgufLinear {
@@ -2128,15 +2193,6 @@ impl LoadedGraph {
                             )?],
                         });
                         max_out_features = max_out_features.max(*num_experts);
-                        let expert_gate = LinearWeights::Gguf(GgufLinear {
-                            parts: vec![load_gguf_qweight(
-                                gguf,
-                                &mapped,
-                                &expand_layer_template(gate_weight, layer_idx),
-                                num_experts * intermediate_size,
-                                h,
-                            )?],
-                        });
                         let expert_up = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
                                 gguf,
@@ -2146,6 +2202,31 @@ impl LoadedGraph {
                                 h,
                             )?],
                         });
+                        let expert_gate = if *relu2 {
+                            ensure!(
+                                gate_weight.is_empty() && shared_gate_weight.is_none(),
+                                "layer {layer_idx}: ReLU² experts take no gate"
+                            );
+                            // The GPU path never reads the gate of ReLU² experts.
+                            match &expert_up {
+                                LinearWeights::Gguf(g) => {
+                                    LinearWeights::Gguf(g.clone())
+                                }
+                                LinearWeights::Affine(_) => {
+                                    bail!("GGUF experts loaded as affine weights")
+                                }
+                            }
+                        } else {
+                            LinearWeights::Gguf(GgufLinear {
+                                parts: vec![load_gguf_qweight(
+                                    gguf,
+                                    &mapped,
+                                    &expand_layer_template(gate_weight, layer_idx),
+                                    num_experts * intermediate_size,
+                                    h,
+                                )?],
+                            })
+                        };
                         let expert_down = LinearWeights::Gguf(GgufLinear {
                             parts: vec![load_gguf_qweight(
                                 gguf,
@@ -2198,7 +2279,52 @@ impl LoadedGraph {
                                     })),
                                 )
                             }
+                            (None, Some(su), Some(sd)) if *relu2 => {
+                                let su_f = expand_layer_template(su, layer_idx);
+                                let su_r = resolve_gguf_name(gguf, &su_f);
+                                let s_inter = gguf
+                                    .tensor(&su_r)
+                                    .map_or(*intermediate_size, |t| t.rows());
+                                max_linear_k = max_linear_k.max(s_inter);
+                                max_out_features = max_out_features.max(s_inter).max(h);
+                                max_dequant_elems =
+                                    max_dequant_elems.max(s_inter * h).max(h * s_inter);
+                                (
+                                    None,
+                                    Some(LinearWeights::Gguf(GgufLinear {
+                                        parts: vec![load_gguf_qweight(
+                                            gguf, &mapped, &su_f, s_inter, h,
+                                        )?],
+                                    })),
+                                    Some(LinearWeights::Gguf(GgufLinear {
+                                        parts: vec![load_gguf_qweight(
+                                            gguf,
+                                            &mapped,
+                                            &expand_layer_template(sd, layer_idx),
+                                            h,
+                                            s_inter,
+                                        )?],
+                                    })),
+                                )
+                            }
                             _ => (None, None, None),
+                        };
+                        let router_bias = if *sigmoid_router {
+                            let b = match router_bias.as_deref() {
+                                Some(b) => load_gguf_f32_vec(
+                                    gguf,
+                                    &expand_layer_template(b, layer_idx),
+                                )?,
+                                None => vec![0.0; *num_experts],
+                            };
+                            ensure!(
+                                b.len() == *num_experts,
+                                "layer {layer_idx}: router bias of {} for {num_experts} experts",
+                                b.len()
+                            );
+                            Some(Tensor::from_f32(ctx, &b, &[*num_experts])?)
+                        } else {
+                            None
                         };
                         let shared_expert_gate = match shared_expert_gate {
                             Some(seg) => {
@@ -2228,6 +2354,9 @@ impl LoadedGraph {
                             shared_up,
                             shared_down,
                             shared_expert_gate,
+                            relu2: *relu2,
+                            router_bias,
+                            routed_scale: routed_scaling_factor.unwrap_or(1.0),
                         };
                         has_moe = true;
                         moe_scratch_cfg.record(&loaded_moe, h);
@@ -2235,6 +2364,111 @@ impl LoadedGraph {
                             input: input.clone(),
                             output: output.clone(),
                             moe: Box::new(loaded_moe),
+                        }
+                    }
+                    GraphOp::Mamba2Block {
+                        input,
+                        output,
+                        in_weight,
+                        conv_weight,
+                        conv_bias,
+                        ssm_a,
+                        ssm_d,
+                        dt_bias,
+                        norm_weight,
+                        out_weight,
+                        heads,
+                        head_dim,
+                        groups,
+                        state_size,
+                        conv_kernel,
+                        eps,
+                    } => {
+                        let dims = crate::kernels::mamba2::ScanDims {
+                            heads: *heads,
+                            head_dim: *head_dim,
+                            groups: *groups,
+                            state: *state_size,
+                        };
+                        ensure!(
+                            crate::graph_ir::validate::supports_mamba2_block(
+                                dims,
+                                *conv_kernel
+                            ),
+                            "layer {layer_idx}: unsupported Mamba-2 geometry {dims:?}, \
+                             conv {conv_kernel}"
+                        );
+                        let inner = dims.inner();
+                        let conv_dim = dims.conv_dim();
+                        let proj_dim = inner + conv_dim + *heads;
+                        let in_proj = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                gguf,
+                                &mapped,
+                                &expand_layer_template(in_weight, layer_idx),
+                                proj_dim,
+                                h,
+                            )?],
+                        });
+                        let out_proj = LinearWeights::Gguf(GgufLinear {
+                            parts: vec![load_gguf_qweight(
+                                gguf,
+                                &mapped,
+                                &expand_layer_template(out_weight, layer_idx),
+                                h,
+                                inner,
+                            )?],
+                        });
+                        max_linear_k = max_linear_k.max(inner);
+                        max_out_features = max_out_features.max(proj_dim).max(h);
+                        max_dequant_elems =
+                            max_dequant_elems.max(proj_dim * h).max(h * inner);
+                        let f32_tensor = |tpl: &str,
+                                          len: usize,
+                                          what: &str|
+                         -> Result<Tensor> {
+                            let v = load_gguf_f32_vec(
+                                gguf,
+                                &expand_layer_template(tpl, layer_idx),
+                            )?;
+                            ensure!(
+                                v.len() == len,
+                                "layer {layer_idx}: Mamba-2 {what} has {} values, expected {len}",
+                                v.len()
+                            );
+                            Tensor::from_f32(ctx, &v, &[len])
+                        };
+                        let mamba = LoadedMamba {
+                            in_proj,
+                            out_proj,
+                            conv_w: f32_tensor(
+                                conv_weight,
+                                conv_dim * conv_kernel,
+                                "conv",
+                            )?,
+                            conv_b: f32_tensor(conv_bias, conv_dim, "conv bias")?,
+                            a: f32_tensor(ssm_a, *heads, "A")?,
+                            d: f32_tensor(ssm_d, *heads, "D")?,
+                            dt_bias: f32_tensor(dt_bias, *heads, "dt bias")?,
+                            norm_w: f32_tensor(norm_weight, inner, "norm")?,
+                            dims,
+                            conv_kernel: *conv_kernel,
+                            eps: *eps,
+                        };
+                        // The state `[heads, head_dim, state]` rides in a GDN
+                        // slot of `[inner / state, state, state]` (equal size).
+                        let gdn_index = gdn_shapes.len();
+                        gdn_shapes.push((
+                            conv_dim,
+                            *conv_kernel,
+                            inner / dims.state,
+                            dims.state,
+                        ));
+                        LoadedOp::Mamba2Block {
+                            gdn_index,
+                            input: input.clone(),
+                            output: output.clone(),
+                            mamba: Box::new(mamba),
                         }
                     }
                     GraphOp::HyperConnect { .. }
@@ -2258,6 +2492,16 @@ impl LoadedGraph {
             layers.push(LoadedLayer { ops });
         }
 
+        let nt_layer = if nt_ops.is_some() {
+            kv_shapes.pop().context("missing Transcribe MTP KV layout")?;
+            max_linear_k = max_linear_k.max(2 * h);
+            max_fused_out = max_fused_out
+                .max(2 * spec.dims.num_key_value_heads * spec.dims.head_dim);
+            max_dequant_elems = max_dequant_elems.max(2 * h * h);
+            Some(layers.pop().context("missing Transcribe MTP block")?)
+        } else {
+            None
+        };
         let mut checkpoint_id = path_checkpoint_id(&gguf.path, &spec.name);
         let spec_hash = compute_spec_hash(spec)?;
         let act_slots = collect_act_slots(spec, &layers);
@@ -2315,6 +2559,9 @@ impl LoadedGraph {
             #[cfg(target_os = "linux")]
             ane_attn_norms: Vec::new(),
         };
+        if let Some(layer) = nt_layer {
+            graph.load_nemotron_mtp(ctx, gguf, mapped, layer)?;
+        }
         graph.attach_dflash2(ctx, h, vocab, options)?;
         let requested_drafts = if options.mtp_drafts > 0 {
             options.mtp_drafts
@@ -2364,6 +2611,12 @@ impl LoadedGraph {
             graph.max_dequant_elems = 0;
         }
         graph.plan_drafts(ctx, options);
+        if nt_ops.is_some() {
+            ensure!(
+                graph.draft_depth == 1,
+                "Transcribe MTP requires a GPU-capable two-row verifier"
+            );
+        }
         #[cfg(target_os = "linux")]
         let (ane_ffn, ane_gpu_ffn, ane_attn_norms) = if dense_ane
             && !has_moe
@@ -2744,6 +2997,10 @@ impl LoadedGraph {
                         let experts_ok = moe_experts_use_gpu(ctx, moe, moe_cfg, m, h);
                         linear_ok(&moe.router, DType::F32) && shared_ok && experts_ok
                     }
+                    LoadedOp::Mamba2Block { mamba, .. } => {
+                        linear_ok(&mamba.in_proj, DType::BF16)
+                            && linear_ok(&mamba.out_proj, DType::BF16)
+                    }
                     LoadedOp::RmsNorm { .. }
                     | LoadedOp::Rope { .. }
                     | LoadedOp::QkNorm { .. }
@@ -2881,6 +3138,20 @@ impl LoadedGraph {
                         push_tensor(&mut seen, &mut out, q_weight);
                         push_tensor(&mut seen, &mut out, k_weight);
                     }
+                    LoadedOp::Mamba2Block { mamba, .. } => {
+                        push_linear(&mut seen, &mut out, &mamba.in_proj);
+                        push_linear(&mut seen, &mut out, &mamba.out_proj);
+                        for t in [
+                            &mamba.conv_w,
+                            &mamba.conv_b,
+                            &mamba.a,
+                            &mamba.d,
+                            &mamba.dt_bias,
+                            &mamba.norm_w,
+                        ] {
+                            push_tensor(&mut seen, &mut out, t);
+                        }
+                    }
                     LoadedOp::GdnBlock { gdn, .. } => {
                         push_linear(&mut seen, &mut out, &gdn.qkv);
                         push_linear(&mut seen, &mut out, &gdn.gate);
@@ -2900,6 +3171,9 @@ impl LoadedGraph {
                         push_linear(&mut seen, &mut out, &moe.expert_gate);
                         push_linear(&mut seen, &mut out, &moe.expert_up);
                         push_linear(&mut seen, &mut out, &moe.expert_down);
+                        if let Some(b) = &moe.router_bias {
+                            push_tensor(&mut seen, &mut out, b);
+                        }
                         if let Some(w) = &moe.shared_gate {
                             push_linear(&mut seen, &mut out, w);
                         }
@@ -2933,7 +3207,12 @@ impl LoadedGraph {
                 }
             }
             push_tensor(&mut seen, &mut out, &m.attn_norm);
-            push_tensor(&mut seen, &mut out, &m.k_norm);
+            match &m.norm {
+                MtpNorm::Qwen { k_norm } => push_tensor(&mut seen, &mut out, k_norm),
+                MtpNorm::Nemotron { zero_bias, .. } => {
+                    push_tensor(&mut seen, &mut out, zero_bias)
+                }
+            }
             push_tensor(&mut seen, &mut out, &m.head_norm);
             push_tensor(&mut seen, &mut out, &m.enorm);
             push_tensor(&mut seen, &mut out, &m.hnorm);
@@ -3237,6 +3516,103 @@ fn resolve_gguf_name(gguf: &Gguf, name: &str) -> String {
     } else {
         let with_w = format!("{name}.weight");
         if gguf.tensor(&with_w).is_some() { with_w } else { name.to_string() }
+    }
+}
+
+/// The inline Nemotron draft block combines two ordinary trunk mixers at
+/// the same layer index. Only the second norm has a different tensor name.
+fn nemotron_mtp_ops(cfg: &crate::nemotron_h::Config) -> Result<Vec<GraphOp>> {
+    let mut preset = crate::graph_ir::presets::nemotron_h_spec_from_config(cfg);
+    let mut ops =
+        preset.layer_templates.remove("attn").context("missing Nemotron attention")?;
+    let mut moe =
+        preset.layer_templates.remove("moe").context("missing Nemotron MoE")?;
+    let Some(GraphOp::RmsNorm { weight, .. }) = moe.first_mut() else {
+        bail!("missing Nemotron MoE norm");
+    };
+    *weight = "blk.{layer}.post_attention_norm.weight".into();
+    ops.extend(moe);
+    for op in &mut ops {
+        match op {
+            GraphOp::RmsNorm { input, .. } => *input = "mtp_x".into(),
+            GraphOp::Add { a, output, .. } => {
+                *a = "mtp_x".into();
+                *output = "mtp_x".into();
+            }
+            _ => {}
+        }
+    }
+    Ok(ops)
+}
+
+impl LoadedGraph {
+    fn load_nemotron_mtp(
+        &mut self,
+        ctx: &MetalContext,
+        g: &Gguf,
+        mapped: gguf::Mapped,
+        layer: LoadedLayer,
+    ) -> Result<()> {
+        let d = &self.spec.dims;
+        let h = d.hidden_size;
+        let kv = d.num_key_value_heads * d.head_dim;
+        let name = |s: &str| format!("blk.{}.{s}.weight", d.num_layers);
+        let norm_weight = |s: &str| -> Result<Tensor> {
+            let t = mapped.f32(&name(s))?;
+            ensure!(t.numel() == h, "wrong width for {s}");
+            Ok(t)
+        };
+        let enorm = norm_weight("nextn.enorm")?;
+        let hnorm = norm_weight("nextn.hnorm")?;
+        let head_norm = load_gguf_norm_bf16(ctx, g, &name("nextn.shared_head_norm"))?;
+        ensure!(head_norm.numel() == h, "wrong Transcribe MTP head norm width");
+        let eps = g.f32("nemotron_h_moe.attention.layer_norm_epsilon")?;
+        ensure!(eps.is_finite() && eps > 0.0, "invalid MTP LayerNorm epsilon");
+        let Some(LoadedOp::RmsNorm { weight: attn_norm, .. }) = layer.ops.first()
+        else {
+            bail!("missing MTP attention norm");
+        };
+        let kv_weight = LinearWeights::Gguf(GgufLinear {
+            parts: vec![
+                load_gguf_qweight(g, &mapped, &name("attn_k"), kv, h)?,
+                load_gguf_qweight(g, &mapped, &name("attn_v"), kv, h)?,
+            ],
+        });
+        let eh_proj = LinearWeights::Gguf(GgufLinear {
+            parts: vec![load_gguf_qweight(
+                g,
+                &mapped,
+                &name("nextn.eh_proj"),
+                h,
+                2 * h,
+            )?],
+        });
+        add_mtp_slots(&mut self.act_slots, collect_layer_act_slots(h, &layer));
+        add_mtp_slots(
+            &mut self.act_slots,
+            vec![("mtp_xn".into(), h), ("mtp_k".into(), kv), ("mtp_v".into(), kv)],
+        );
+        self.mtp = Some(Box::new(MtpW {
+            attn_norm: attn_norm.clone(),
+            layer,
+            kv_weight,
+            norm: MtpNorm::Nemotron {
+                zero_bias: Tensor::zeros(ctx, &[h], DType::BF16)?,
+                eps,
+            },
+            eh_proj,
+            enorm,
+            hnorm,
+            head_norm,
+            kv_heads: d.num_key_value_heads,
+            head_dim: d.head_dim,
+            rope_dim: 0,
+            rope_theta: 0.0,
+            rms_eps: d.rms_norm_eps,
+            mapped,
+            checkpoint_id: format!("{}:nextn-nope-v1", self.checkpoint_id),
+        }));
+        Ok(())
     }
 }
 
@@ -4065,6 +4441,10 @@ impl crate::graph_ir::engine::ExecutorMemory for LoadedGraph {
         self.ane_non_vulkan_bytes()
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/runner_nemotron_mtp.rs"]
+mod nemotron_mtp_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../../../tests/unit/graph_ir/runner_load.rs"]

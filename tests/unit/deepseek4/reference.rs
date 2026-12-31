@@ -382,13 +382,11 @@ fn engram_apply_and_cand_blocks_match_formula() {
     for c in 0..n_hc {
         let xn = rmsnorm(&h0[c * hidden..(c + 1) * hidden], None, 1e-20);
         let kn = rmsnorm(&kv[c * hidden..(c + 1) * hidden], None, 1e-20);
-        let d: f32 = (0..hidden)
-            .map(|i| xn[i] * kn[i] * gw[c * hidden + i])
-            .sum::<f32>()
-            / (hidden as f32).sqrt();
-        let g = sigmoid(
-            d.abs().max(1e-6).sqrt().copysign(if d == 0.0 { 1.0 } else { d }),
-        );
+        let d: f32 =
+            (0..hidden).map(|i| xn[i] * kn[i] * gw[c * hidden + i]).sum::<f32>()
+                / (hidden as f32).sqrt();
+        let g =
+            sigmoid(d.abs().max(1e-6).sqrt().copysign(if d == 0.0 { 1.0 } else { d }));
         for i in 0..hidden {
             let want = h0[c * hidden + i] + kv[n_hc * hidden + i] * g;
             assert!((h[c * hidden + i] - want).abs() < 1e-6);
@@ -430,7 +428,10 @@ fn deepseek41_config_and_schema_shape() {
         4
     );
     assert_eq!(
-        specs.iter().filter(|s| s.name.ends_with("attn_compressor_gate.weight")).count(),
+        specs
+            .iter()
+            .filter(|s| s.name.ends_with("attn_compressor_gate.weight"))
+            .count(),
         3
     );
     assert_eq!(

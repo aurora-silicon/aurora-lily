@@ -3,6 +3,24 @@
 
 use super::*;
 
+// Argmax can return its initial index if no finite candidate wins.
+// Inspect only the selected entries after synchronization, before streaming.
+pub(super) fn check_transcribe_draws(
+    logits: &[f32],
+    mask: &[f32],
+    draws: &[u32],
+) -> Result<()> {
+    for (row, &draw) in draws.iter().enumerate() {
+        let id = draw as usize;
+        ensure!(
+            mask.get(id) == Some(&0.0)
+                && logits.get(row * mask.len() + id).is_some_and(|x| x.is_finite()),
+            "no valid masked SALM winner"
+        );
+    }
+    Ok(())
+}
+
 impl crate::graph_ir::engine::DraftPolicy for LoadedGraph {
     fn max_copy_drafts(&self) -> usize {
         self.verify_max_drafts
@@ -139,16 +157,15 @@ impl LoadedGraph {
     }
 
     /// Returns `true` iff speculative verification rollback is supported up to
-    /// `max_rows`: either the graph has no GDN layers, or every GDN layer uses
-    /// the tiled replay-capable layout and executes fully on the GPU for all
-    /// packed row counts `1..=max_rows`.
+    /// `max_rows`: recurrent layers must run on-device and support either
+    /// tiled GDN replay or a single-draft Mamba-2 snapshot.
     pub(crate) fn supports_spec_rollback(
         &self,
         ctx: &MetalContext,
         max_rows: usize,
     ) -> bool {
         self.gdn_shapes.is_empty()
-            || (self.all_gdn_tiled_for_replay()
+            || (self.recurrent_rollback_supported(max_rows)
                 && self.is_fully_gpu_for_rows(ctx, max_rows))
     }
 
@@ -159,9 +176,20 @@ impl LoadedGraph {
             .unwrap_or(0)
     }
 
-    fn all_gdn_tiled_for_replay(&self) -> bool {
+    pub(crate) fn has_nemotron_mtp(&self) -> bool {
+        self.mtp.as_ref().is_some_and(|w| matches!(w.norm, MtpNorm::Nemotron { .. }))
+    }
+
+    fn recurrent_rollback_supported(&self, rows: usize) -> bool {
         for layer in &self.layers {
             for op in &layer.ops {
+                // A post-row-0 snapshot suffices for one draft; wider
+                // windows would require replay of a partially kept prefix.
+                if matches!(op, LoadedOp::Mamba2Block { .. })
+                    && (rows > 2 || !self.has_nemotron_mtp())
+                {
+                    return false;
+                }
                 if let LoadedOp::GdnBlock { gdn, .. } = op
                     && (!gdn.tiled_key_heads
                         || gdn.head_dim != qwen36::GDN_DIM
@@ -477,7 +505,7 @@ impl LoadedGraph {
     /// Runs speculative verification over `[pending, drafts...]` using
     /// [`LogitsMode::All`] and [`crate::kernels::sample::VerifySampling`].
     /// Captures post-row-0 GDN rollback snapshots when `rows > 1` and the model
-    /// has tiled GDN layers, and folds companion MTP hidden catch-up when
+    /// has recurrent layers, and folds companion MTP hidden catch-up when
     /// drafting with MTP.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn verify<'a>(
@@ -524,8 +552,8 @@ impl LoadedGraph {
         }
         let had_gdn_snapshot = if rows > 1 && !self.gdn_shapes.is_empty() {
             ensure!(
-                self.all_gdn_tiled_for_replay(),
-                "speculative verify rollback requires tiled GDN layers"
+                self.recurrent_rollback_supported(rows),
+                "unsupported recurrent verify width {rows}"
             );
             let kv_count = self.kv_shapes.len();
             for g in 0..self.gdn_shapes.len() {
@@ -584,6 +612,19 @@ impl LoadedGraph {
         let p = open_pass(ctx, &mut pass)?;
         #[cfg(target_os = "linux")]
         p.set_short();
+        // Apply SALM's script guard before either row can confirm a draft.
+        // Draft logits can remain unmasked: a banned proposal never wins.
+        if let Some(mask) = &spec_sc.transcribe_mask {
+            ensure!(
+                self.has_nemotron_mtp() && mask.numel() == vocab,
+                "invalid Transcribe verifier mask"
+            );
+            for i in 0..rows {
+                let row = logits_buf.view(i * vocab, &[vocab])?;
+                glm53::add(ctx, p, &row, mask, &row, vocab)?;
+            }
+            p.memory_barrier()?;
+        }
         crate::kernels::sample::VerifySampling {
             logits: logits_buf,
             tokens: &spec_sc.spec_tokens,
@@ -630,6 +671,14 @@ impl LoadedGraph {
         flush_pass(&mut pass)?;
         let (draws, done) =
             crate::generate::completed_verification(ctx, &spec_sc.draws, rows)?;
+        if let Some(mask) = &spec_sc.transcribe_mask {
+            ensure!(logits_buf.dtype() == DType::F32, "invalid SALM logits type");
+            check_transcribe_draws(
+                bytemuck::cast_slice(logits_buf.contents()),
+                bytemuck::cast_slice(mask.contents()),
+                &draws,
+            )?;
+        }
         spec_state.pending = Some(VerifiedGraphRows {
             pos,
             pending,
@@ -1159,8 +1208,10 @@ impl LoadedGraph {
         let any_multi = runs.iter().any(|r| r.len > 1);
         if any_multi && !self.gdn_shapes.is_empty() {
             ensure!(
-                self.all_gdn_tiled_for_replay(),
-                "verify_batch_runs rollback requires tiled GDN layers"
+                self.recurrent_rollback_supported(
+                    runs.iter().map(|r| r.len).max().unwrap_or(0)
+                ),
+                "unsupported packed recurrent verify width"
             );
             let kv_count = self.kv_shapes.len();
             for run in runs {

@@ -28,7 +28,7 @@
 #include "nvfp4_common.glsl"
 #include "q4_common.glsl"
 #if defined(KERNEL_sdpa_prefill_nax_qdev128) || defined(KERNEL_sdpa_prefill_nax_k64) || \
-    defined(KERNEL_sdpa_rows_split_nax) || defined(KERNEL_sdpa_rows_split_combine) || \
+    defined(KERNEL_sdpa_prefill_nax_k64_d128) || defined(KERNEL_sdpa_rows_split_nax) || defined(KERNEL_sdpa_rows_split_combine) || \
     defined(KERNEL_sdpa_rows_split_combine_bf16_gate)
 #include "matmul.glsl"
 #endif
@@ -629,6 +629,19 @@ void main() {
 #define FA_K64
 #endif
 
+// sdpa_prefill_nax_k64_d128: sdpa_prefill_nax_k64 for head dim 128
+// (Nemotron-H's attention layers). The tile keeps a subgroup's 64 head dims
+// of P V and its 32 keys of Q K^T, so half the head dim takes half the
+// subgroups: two, over 64-key tiles (the softmax still gives each lane one
+// 16-key block of a row).
+#ifdef KERNEL_sdpa_prefill_nax_k64_d128
+#define FA_BQ 16
+#define FA_BK 64
+#define FA_SG 2
+#define FA_K64
+#define FA_HEAD_DIM 128
+#endif
+
 // sdpa_rows_split_nax: the same tile for a chunk of at most FA_BQ rows (the
 // verify pass of speculative decode), its keys split across threadgroups,
 // one key tile each, as the split decode kernels do (no Metal counterpart:
@@ -653,7 +666,10 @@ void main() {
 #endif
 
 #ifdef FA_BQ
-const uint FA_D = 256; // head dim (the model's, fixed)
+#ifndef FA_HEAD_DIM
+#define FA_HEAD_DIM 256
+#endif
+const uint FA_D = FA_HEAD_DIM; // head dim (the model's, fixed per kernel)
 const uint FA_LANES = 32 * FA_SG / FA_BQ;
 
 // The scores, row-major, four keys to a vector.

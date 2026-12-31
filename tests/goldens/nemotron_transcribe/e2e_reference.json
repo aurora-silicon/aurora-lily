@@ -1,0 +1,2163 @@
+{
+ "provenance": "NeMo-Speech.cpp 0ebf18b, CPU build, `nemo-speech transcribe <audio> --model NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-IQ4_NL.gguf --format {json,srt} --word-times [--diarize] --device cpu` (encoder NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-Encoder-F16.gguf next to it); recorded 2026-12-31",
+ "audio": {
+  "jfk": "test_files/asr/wav/test/jfk.wav",
+  "ami": "test_files/diar/ami_en2002d_2132.wav"
+ },
+ "cases": [
+  {
+   "audio": "jfk",
+   "diarize": false,
+   "json": {
+    "text": "And so my fellow Americans, ask not what your country can do for you, ask what you can do for your country.",
+    "confidence": 0,
+    "duration": 11,
+    "languages": [],
+    "words": [
+     {
+      "word": "And",
+      "start": 0.29,
+      "end": 0.638,
+      "confidence": 0
+     },
+     {
+      "word": "so",
+      "start": 0.638,
+      "end": 1.036,
+      "confidence": 0
+     },
+     {
+      "word": "my",
+      "start": 1.036,
+      "end": 1.355,
+      "confidence": 0
+     },
+     {
+      "word": "fellow",
+      "start": 1.355,
+      "end": 1.674,
+      "confidence": 0
+     },
+     {
+      "word": "Americans,",
+      "start": 1.674,
+      "end": 2.28,
+      "confidence": 0
+     },
+     {
+      "word": "ask",
+      "start": 3.28,
+      "end": 4.065,
+      "confidence": 0
+     },
+     {
+      "word": "not",
+      "start": 4.065,
+      "end": 4.57,
+      "confidence": 0
+     },
+     {
+      "word": "what",
+      "start": 5.37,
+      "end": 5.659,
+      "confidence": 0
+     },
+     {
+      "word": "your",
+      "start": 5.659,
+      "end": 5.978,
+      "confidence": 0
+     },
+     {
+      "word": "country",
+      "start": 5.978,
+      "end": 6.457,
+      "confidence": 0
+     },
+     {
+      "word": "can",
+      "start": 6.457,
+      "end": 6.696,
+      "confidence": 0
+     },
+     {
+      "word": "do",
+      "start": 6.696,
+      "end": 6.935,
+      "confidence": 0
+     },
+     {
+      "word": "for",
+      "start": 6.935,
+      "end": 7.174,
+      "confidence": 0
+     },
+     {
+      "word": "you,",
+      "start": 7.174,
+      "end": 8.13,
+      "confidence": 0
+     },
+     {
+      "word": "ask",
+      "start": 8.21,
+      "end": 8.688,
+      "confidence": 0
+     },
+     {
+      "word": "what",
+      "start": 8.688,
+      "end": 8.928,
+      "confidence": 0
+     },
+     {
+      "word": "you",
+      "start": 8.928,
+      "end": 9.167,
+      "confidence": 0
+     },
+     {
+      "word": "can",
+      "start": 9.167,
+      "end": 9.406,
+      "confidence": 0
+     },
+     {
+      "word": "do",
+      "start": 9.406,
+      "end": 9.645,
+      "confidence": 0
+     },
+     {
+      "word": "for",
+      "start": 9.645,
+      "end": 9.804,
+      "confidence": 0
+     },
+     {
+      "word": "your",
+      "start": 9.804,
+      "end": 10.043,
+      "confidence": 0
+     },
+     {
+      "word": "country.",
+      "start": 10.043,
+      "end": 10.66,
+      "confidence": 0
+     }
+    ]
+   },
+   "srt": "1\n00:00:00,290 --> 00:00:02,280\nAnd so my fellow Americans,\n\n2\n00:00:03,280 --> 00:00:08,130\nask not what your\ncountry can do for you,\n\n3\n00:00:08,210 --> 00:00:10,877\nask what you can do for your country.\n\n"
+  },
+  {
+   "audio": "jfk",
+   "diarize": true,
+   "json": {
+    "text": "and so my fellow americans ask not what your country can do for you ask what you can do for your country",
+    "confidence": 0,
+    "duration": 11,
+    "languages": [],
+    "words": [
+     {
+      "word": "and",
+      "start": 0.29,
+      "end": 0.638,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "so",
+      "start": 0.638,
+      "end": 1.036,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "my",
+      "start": 1.036,
+      "end": 1.355,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "fellow",
+      "start": 1.355,
+      "end": 1.674,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "americans",
+      "start": 1.674,
+      "end": 2.28,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "ask",
+      "start": 3.28,
+      "end": 4.065,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "not",
+      "start": 4.065,
+      "end": 4.57,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "what",
+      "start": 5.37,
+      "end": 5.659,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "your",
+      "start": 5.659,
+      "end": 5.978,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "country",
+      "start": 5.978,
+      "end": 6.457,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "can",
+      "start": 6.457,
+      "end": 6.696,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "do",
+      "start": 6.696,
+      "end": 6.935,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "for",
+      "start": 6.935,
+      "end": 7.174,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "you",
+      "start": 7.174,
+      "end": 8.13,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "ask",
+      "start": 8.21,
+      "end": 8.688,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "what",
+      "start": 8.688,
+      "end": 8.928,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "you",
+      "start": 8.928,
+      "end": 9.167,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "can",
+      "start": 9.167,
+      "end": 9.406,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "do",
+      "start": 9.406,
+      "end": 9.645,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "for",
+      "start": 9.645,
+      "end": 9.804,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "your",
+      "start": 9.804,
+      "end": 10.043,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "country",
+      "start": 10.043,
+      "end": 10.66,
+      "confidence": 0,
+      "speaker": 1
+     }
+    ]
+   },
+   "srt": "1\n00:00:00,290 --> 00:00:02,280\nSpeaker 1: and so my fellow americans\n\n2\n00:00:03,280 --> 00:00:09,645\nSpeaker 1: ask not what your country\ncan do for you ask what you can do\n\n3\n00:00:09,645 --> 00:00:10,660\nSpeaker 1: for your country\n\n"
+  },
+  {
+   "audio": "ami",
+   "diarize": false,
+   "json": {
+    "text": "From a plain text file back into organized by who which speaker speaks what and how doing the segment, I think that was the stupidest way they could have ever organized the whole thing if you ask me, but organize it by time, not by speaker. But but so I don't know really what we're gonna do about that. Okay, yeah, are we done? Yeah, I guess we just see what Steve says about the evaluation and then like we'll keep in touch by email if we need anything. I guess we'll see you on Thursday and Monday. Yeah, we don't do we need another meeting this week? Probably not. I mean, just get work done. I think that's what I've gotta do. We can just email if we need.",
+    "confidence": 0,
+    "duration": 60,
+    "languages": [],
+    "words": [
+     {
+      "word": "From",
+      "start": 0.8,
+      "end": 0.959,
+      "confidence": 0
+     },
+     {
+      "word": "a",
+      "start": 0.959,
+      "end": 1.119,
+      "confidence": 0
+     },
+     {
+      "word": "plain",
+      "start": 1.119,
+      "end": 1.358,
+      "confidence": 0
+     },
+     {
+      "word": "text",
+      "start": 1.358,
+      "end": 1.678,
+      "confidence": 0
+     },
+     {
+      "word": "file",
+      "start": 1.678,
+      "end": 1.98,
+      "confidence": 0
+     },
+     {
+      "word": "back",
+      "start": 3.116,
+      "end": 3.12,
+      "confidence": 0
+     },
+     {
+      "word": "into",
+      "start": 3.12,
+      "end": 3.675,
+      "confidence": 0
+     },
+     {
+      "word": "organized",
+      "start": 3.675,
+      "end": 4.154,
+      "confidence": 0
+     },
+     {
+      "word": "by",
+      "start": 4.154,
+      "end": 4.314,
+      "confidence": 0
+     },
+     {
+      "word": "who",
+      "start": 4.314,
+      "end": 4.474,
+      "confidence": 0
+     },
+     {
+      "word": "which",
+      "start": 4.474,
+      "end": 4.714,
+      "confidence": 0
+     },
+     {
+      "word": "speaker",
+      "start": 4.714,
+      "end": 5.033,
+      "confidence": 0
+     },
+     {
+      "word": "speaks",
+      "start": 5.033,
+      "end": 5.353,
+      "confidence": 0
+     },
+     {
+      "word": "what",
+      "start": 5.353,
+      "end": 5.672,
+      "confidence": 0
+     },
+     {
+      "word": "and",
+      "start": 5.672,
+      "end": 5.832,
+      "confidence": 0
+     },
+     {
+      "word": "how",
+      "start": 5.832,
+      "end": 6.07,
+      "confidence": 0
+     },
+     {
+      "word": "doing",
+      "start": 6.312,
+      "end": 6.36,
+      "confidence": 0
+     },
+     {
+      "word": "the",
+      "start": 6.36,
+      "end": 6.631,
+      "confidence": 0
+     },
+     {
+      "word": "segment,",
+      "start": 6.631,
+      "end": 6.89,
+      "confidence": 0
+     },
+     {
+      "word": "I",
+      "start": 7.35,
+      "end": 7.39,
+      "confidence": 0
+     },
+     {
+      "word": "think",
+      "start": 7.39,
+      "end": 7.59,
+      "confidence": 0
+     },
+     {
+      "word": "that",
+      "start": 7.59,
+      "end": 7.67,
+      "confidence": 0
+     },
+     {
+      "word": "was",
+      "start": 7.67,
+      "end": 7.83,
+      "confidence": 0
+     },
+     {
+      "word": "the",
+      "start": 7.83,
+      "end": 7.909,
+      "confidence": 0
+     },
+     {
+      "word": "stupidest",
+      "start": 7.909,
+      "end": 8.309,
+      "confidence": 0
+     },
+     {
+      "word": "way",
+      "start": 8.309,
+      "end": 8.469,
+      "confidence": 0
+     },
+     {
+      "word": "they",
+      "start": 8.469,
+      "end": 8.549,
+      "confidence": 0
+     },
+     {
+      "word": "could",
+      "start": 8.549,
+      "end": 8.628,
+      "confidence": 0
+     },
+     {
+      "word": "have",
+      "start": 8.628,
+      "end": 8.708,
+      "confidence": 0
+     },
+     {
+      "word": "ever",
+      "start": 8.708,
+      "end": 8.948,
+      "confidence": 0
+     },
+     {
+      "word": "organized",
+      "start": 8.948,
+      "end": 9.348,
+      "confidence": 0
+     },
+     {
+      "word": "the",
+      "start": 9.348,
+      "end": 9.427,
+      "confidence": 0
+     },
+     {
+      "word": "whole",
+      "start": 9.427,
+      "end": 9.587,
+      "confidence": 0
+     },
+     {
+      "word": "thing",
+      "start": 9.587,
+      "end": 9.747,
+      "confidence": 0
+     },
+     {
+      "word": "if",
+      "start": 9.747,
+      "end": 9.827,
+      "confidence": 0
+     },
+     {
+      "word": "you",
+      "start": 9.827,
+      "end": 9.987,
+      "confidence": 0
+     },
+     {
+      "word": "ask",
+      "start": 9.987,
+      "end": 10.146,
+      "confidence": 0
+     },
+     {
+      "word": "me,",
+      "start": 10.146,
+      "end": 10.386,
+      "confidence": 0
+     },
+     {
+      "word": "but",
+      "start": 10.386,
+      "end": 10.84,
+      "confidence": 0
+     },
+     {
+      "word": "organize",
+      "start": 11.65,
+      "end": 11.984,
+      "confidence": 0
+     },
+     {
+      "word": "it",
+      "start": 11.984,
+      "end": 12.064,
+      "confidence": 0
+     },
+     {
+      "word": "by",
+      "start": 12.064,
+      "end": 12.304,
+      "confidence": 0
+     },
+     {
+      "word": "time,",
+      "start": 12.304,
+      "end": 12.543,
+      "confidence": 0
+     },
+     {
+      "word": "not",
+      "start": 12.543,
+      "end": 12.703,
+      "confidence": 0
+     },
+     {
+      "word": "by",
+      "start": 12.703,
+      "end": 12.863,
+      "confidence": 0
+     },
+     {
+      "word": "speaker.",
+      "start": 12.863,
+      "end": 13.142,
+      "confidence": 0
+     },
+     {
+      "word": "But",
+      "start": 13.142,
+      "end": 13.182,
+      "confidence": 0
+     },
+     {
+      "word": "but",
+      "start": 13.182,
+      "end": 13.222,
+      "confidence": 0
+     },
+     {
+      "word": "so",
+      "start": 13.222,
+      "end": 13.262,
+      "confidence": 0
+     },
+     {
+      "word": "I",
+      "start": 13.262,
+      "end": 13.302,
+      "confidence": 0
+     },
+     {
+      "word": "don't",
+      "start": 13.302,
+      "end": 13.422,
+      "confidence": 0
+     },
+     {
+      "word": "know",
+      "start": 13.422,
+      "end": 13.502,
+      "confidence": 0
+     },
+     {
+      "word": "really",
+      "start": 13.502,
+      "end": 13.582,
+      "confidence": 0
+     },
+     {
+      "word": "what",
+      "start": 13.582,
+      "end": 13.61,
+      "confidence": 0
+     },
+     {
+      "word": "we're",
+      "start": 13.662,
+      "end": 13.782,
+      "confidence": 0
+     },
+     {
+      "word": "gonna",
+      "start": 13.782,
+      "end": 14.74,
+      "confidence": 0
+     },
+     {
+      "word": "do",
+      "start": 15.14,
+      "end": 15.18,
+      "confidence": 0
+     },
+     {
+      "word": "about",
+      "start": 15.18,
+      "end": 15.22,
+      "confidence": 0
+     },
+     {
+      "word": "that.",
+      "start": 15.22,
+      "end": 15.379,
+      "confidence": 0
+     },
+     {
+      "word": "Okay,",
+      "start": 15.379,
+      "end": 15.499,
+      "confidence": 0
+     },
+     {
+      "word": "yeah,",
+      "start": 15.499,
+      "end": 15.56,
+      "confidence": 0
+     },
+     {
+      "word": "are",
+      "start": 15.619,
+      "end": 16.578,
+      "confidence": 0
+     },
+     {
+      "word": "we",
+      "start": 16.977,
+      "end": 17.017,
+      "confidence": 0
+     },
+     {
+      "word": "done?",
+      "start": 17.017,
+      "end": 17.09,
+      "confidence": 0
+     },
+     {
+      "word": "Yeah,",
+      "start": 17.09,
+      "end": 17.257,
+      "confidence": 0
+     },
+     {
+      "word": "I",
+      "start": 17.257,
+      "end": 17.297,
+      "confidence": 0
+     },
+     {
+      "word": "guess",
+      "start": 17.297,
+      "end": 17.417,
+      "confidence": 0
+     },
+     {
+      "word": "we",
+      "start": 17.417,
+      "end": 17.457,
+      "confidence": 0
+     },
+     {
+      "word": "just",
+      "start": 17.457,
+      "end": 17.537,
+      "confidence": 0
+     },
+     {
+      "word": "see",
+      "start": 17.537,
+      "end": 17.577,
+      "confidence": 0
+     },
+     {
+      "word": "what",
+      "start": 17.577,
+      "end": 17.656,
+      "confidence": 0
+     },
+     {
+      "word": "Steve",
+      "start": 17.656,
+      "end": 17.66,
+      "confidence": 0
+     },
+     {
+      "word": "says",
+      "start": 17.736,
+      "end": 18.056,
+      "confidence": 0
+     },
+     {
+      "word": "about",
+      "start": 18.056,
+      "end": 18.14,
+      "confidence": 0
+     },
+     {
+      "word": "the",
+      "start": 18.14,
+      "end": 18.216,
+      "confidence": 0
+     },
+     {
+      "word": "evaluation",
+      "start": 18.216,
+      "end": 18.336,
+      "confidence": 0
+     },
+     {
+      "word": "and",
+      "start": 18.336,
+      "end": 18.375,
+      "confidence": 0
+     },
+     {
+      "word": "then",
+      "start": 18.375,
+      "end": 18.455,
+      "confidence": 0
+     },
+     {
+      "word": "like",
+      "start": 18.455,
+      "end": 18.535,
+      "confidence": 0
+     },
+     {
+      "word": "we'll",
+      "start": 18.535,
+      "end": 18.56,
+      "confidence": 0
+     },
+     {
+      "word": "keep",
+      "start": 18.695,
+      "end": 18.775,
+      "confidence": 0
+     },
+     {
+      "word": "in",
+      "start": 18.775,
+      "end": 18.81,
+      "confidence": 0
+     },
+     {
+      "word": "touch",
+      "start": 18.81,
+      "end": 18.895,
+      "confidence": 0
+     },
+     {
+      "word": "by",
+      "start": 18.895,
+      "end": 18.935,
+      "confidence": 0
+     },
+     {
+      "word": "email",
+      "start": 18.935,
+      "end": 19.015,
+      "confidence": 0
+     },
+     {
+      "word": "if",
+      "start": 19.015,
+      "end": 19.055,
+      "confidence": 0
+     },
+     {
+      "word": "we",
+      "start": 19.055,
+      "end": 19.095,
+      "confidence": 0
+     },
+     {
+      "word": "need",
+      "start": 19.095,
+      "end": 19.174,
+      "confidence": 0
+     },
+     {
+      "word": "anything.",
+      "start": 19.174,
+      "end": 19.334,
+      "confidence": 0
+     },
+     {
+      "word": "I",
+      "start": 19.334,
+      "end": 19.374,
+      "confidence": 0
+     },
+     {
+      "word": "guess",
+      "start": 19.374,
+      "end": 19.494,
+      "confidence": 0
+     },
+     {
+      "word": "we'll",
+      "start": 19.494,
+      "end": 19.51,
+      "confidence": 0
+     },
+     {
+      "word": "see",
+      "start": 48.415,
+      "end": 48.455,
+      "confidence": 0
+     },
+     {
+      "word": "you",
+      "start": 48.455,
+      "end": 48.495,
+      "confidence": 0
+     },
+     {
+      "word": "on",
+      "start": 48.495,
+      "end": 48.535,
+      "confidence": 0
+     },
+     {
+      "word": "Thursday",
+      "start": 48.535,
+      "end": 48.54,
+      "confidence": 0
+     },
+     {
+      "word": "and",
+      "start": 48.54,
+      "end": 48.695,
+      "confidence": 0
+     },
+     {
+      "word": "Monday.",
+      "start": 48.695,
+      "end": 48.815,
+      "confidence": 0
+     },
+     {
+      "word": "Yeah,",
+      "start": 48.815,
+      "end": 48.935,
+      "confidence": 0
+     },
+     {
+      "word": "we",
+      "start": 48.935,
+      "end": 48.975,
+      "confidence": 0
+     },
+     {
+      "word": "don't",
+      "start": 48.975,
+      "end": 49.134,
+      "confidence": 0
+     },
+     {
+      "word": "do",
+      "start": 49.134,
+      "end": 49.214,
+      "confidence": 0
+     },
+     {
+      "word": "we",
+      "start": 49.214,
+      "end": 49.294,
+      "confidence": 0
+     },
+     {
+      "word": "need",
+      "start": 49.294,
+      "end": 49.454,
+      "confidence": 0
+     },
+     {
+      "word": "another",
+      "start": 49.454,
+      "end": 49.534,
+      "confidence": 0
+     },
+     {
+      "word": "meeting",
+      "start": 49.534,
+      "end": 49.614,
+      "confidence": 0
+     },
+     {
+      "word": "this",
+      "start": 49.614,
+      "end": 49.694,
+      "confidence": 0
+     },
+     {
+      "word": "week?",
+      "start": 49.694,
+      "end": 49.814,
+      "confidence": 0
+     },
+     {
+      "word": "Probably",
+      "start": 49.814,
+      "end": 49.973,
+      "confidence": 0
+     },
+     {
+      "word": "not.",
+      "start": 49.973,
+      "end": 50.053,
+      "confidence": 0
+     },
+     {
+      "word": "I",
+      "start": 50.053,
+      "end": 50.093,
+      "confidence": 0
+     },
+     {
+      "word": "mean,",
+      "start": 50.093,
+      "end": 50.213,
+      "confidence": 0
+     },
+     {
+      "word": "just",
+      "start": 50.213,
+      "end": 50.293,
+      "confidence": 0
+     },
+     {
+      "word": "get",
+      "start": 50.293,
+      "end": 50.333,
+      "confidence": 0
+     },
+     {
+      "word": "work",
+      "start": 50.333,
+      "end": 50.413,
+      "confidence": 0
+     },
+     {
+      "word": "done.",
+      "start": 50.413,
+      "end": 50.533,
+      "confidence": 0
+     },
+     {
+      "word": "I",
+      "start": 50.533,
+      "end": 50.573,
+      "confidence": 0
+     },
+     {
+      "word": "think",
+      "start": 50.573,
+      "end": 50.652,
+      "confidence": 0
+     },
+     {
+      "word": "that's",
+      "start": 50.652,
+      "end": 50.812,
+      "confidence": 0
+     },
+     {
+      "word": "what",
+      "start": 50.812,
+      "end": 50.892,
+      "confidence": 0
+     },
+     {
+      "word": "I've",
+      "start": 50.892,
+      "end": 50.9,
+      "confidence": 0
+     },
+     {
+      "word": "gotta",
+      "start": 57.683,
+      "end": 57.763,
+      "confidence": 0
+     },
+     {
+      "word": "do.",
+      "start": 57.763,
+      "end": 57.84,
+      "confidence": 0
+     },
+     {
+      "word": "We",
+      "start": 57.84,
+      "end": 57.883,
+      "confidence": 0
+     },
+     {
+      "word": "can",
+      "start": 57.883,
+      "end": 57.923,
+      "confidence": 0
+     },
+     {
+      "word": "just",
+      "start": 57.923,
+      "end": 58.003,
+      "confidence": 0
+     },
+     {
+      "word": "email",
+      "start": 58.003,
+      "end": 58.083,
+      "confidence": 0
+     },
+     {
+      "word": "if",
+      "start": 58.083,
+      "end": 58.123,
+      "confidence": 0
+     },
+     {
+      "word": "we",
+      "start": 58.123,
+      "end": 58.162,
+      "confidence": 0
+     },
+     {
+      "word": "need.",
+      "start": 58.162,
+      "end": 58.19,
+      "confidence": 0
+     }
+    ]
+   },
+   "srt": "1\n00:00:00,800 --> 00:00:02,467\nFrom a plain text file\n\n2\n00:00:03,116 --> 00:00:06,631\nback into organized by who which\nspeaker speaks what and how doing the\n\n3\n00:00:06,631 --> 00:00:07,350\nsegment,\n\n4\n00:00:07,350 --> 00:00:09,427\nI think that was the stupidest way\nthey could have ever organized the\n\n5\n00:00:09,427 --> 00:00:11,650\nwhole thing if you ask me, but\n\n6\n00:00:11,650 --> 00:00:13,142\norganize it by time, not by speaker.\n\n7\n00:00:13,142 --> 00:00:15,379\nBut but so I don't know really\nwhat we're gonna do about that.\n\n8\n00:00:15,379 --> 00:00:17,090\nOkay, yeah, are we done?\n\n9\n00:00:17,090 --> 00:00:17,257\nYeah,\n\n10\n00:00:17,257 --> 00:00:18,535\nI guess we just see what Steve says\nabout the evaluation and then like\n\n11\n00:00:18,535 --> 00:00:22,869\nwe'll keep in touch by email if\nwe need anything. I guess we'll\n\n12\n00:00:48,415 --> 00:00:48,935\nsee you on Thursday and Monday. Yeah,\n\n13\n00:00:48,935 --> 00:00:49,814\nwe don't do we need\nanother meeting this week?\n\n14\n00:00:49,814 --> 00:00:54,148\nProbably not. I mean, just get\nwork done. I think that's what I've\n\n15\n00:00:57,683 --> 00:01:00,000\ngotta do.\nWe can just email if we need.\n\n"
+  },
+  {
+   "audio": "ami",
+   "diarize": true,
+   "json": {
+    "text": "mm from a plain text file yeah hm back into organise it by who which speaker speaks what and how n doing the segment i think that was the stupidest way they could ever have organised the whole thing if you ask me but organise it by time not by speaker but yeah hm but so i don't know really what we're gonna do about that okay yeah are we done yeah i guess we just see what steve says about yeah the reevaluation and then like yep we'll keep in touch by email if we need right anything i guess we will see you on thursday mm and monday mmhmm d yeah we don't do we need another meeting this week hm probably not i mean just get work done i think that's what i've gotta do we can just mm email if we need other yeah",
+    "confidence": 0,
+    "duration": 60,
+    "languages": [],
+    "words": [
+     {
+      "word": "mm",
+      "start": 0,
+      "end": 0.32,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "from",
+      "start": 0.8,
+      "end": 0.959,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "a",
+      "start": 0.959,
+      "end": 1.119,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "plain",
+      "start": 1.119,
+      "end": 1.358,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "text",
+      "start": 1.358,
+      "end": 1.678,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "file",
+      "start": 1.678,
+      "end": 1.98,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "yeah",
+      "start": 2.47,
+      "end": 2.86,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "hm",
+      "start": 2.87,
+      "end": 3.14,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "back",
+      "start": 3.116,
+      "end": 3.12,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "into",
+      "start": 3.12,
+      "end": 3.675,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "organise",
+      "start": 3.675,
+      "end": 3.995,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "it",
+      "start": 3.995,
+      "end": 4.154,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "by",
+      "start": 4.154,
+      "end": 4.314,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "who",
+      "start": 4.314,
+      "end": 4.474,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "which",
+      "start": 4.474,
+      "end": 4.714,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "speaker",
+      "start": 4.714,
+      "end": 5.033,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "speaks",
+      "start": 5.033,
+      "end": 5.353,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "what",
+      "start": 5.353,
+      "end": 5.672,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "and",
+      "start": 5.672,
+      "end": 5.832,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "how",
+      "start": 5.832,
+      "end": 5.992,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "n",
+      "start": 5.992,
+      "end": 6.07,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "doing",
+      "start": 6.312,
+      "end": 6.36,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "the",
+      "start": 6.36,
+      "end": 6.631,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "segment",
+      "start": 6.631,
+      "end": 6.89,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "i",
+      "start": 7.35,
+      "end": 7.39,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "think",
+      "start": 7.39,
+      "end": 7.59,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "that",
+      "start": 7.59,
+      "end": 7.67,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "was",
+      "start": 7.67,
+      "end": 7.83,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "the",
+      "start": 7.83,
+      "end": 7.909,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "stupidest",
+      "start": 7.909,
+      "end": 8.309,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "way",
+      "start": 8.309,
+      "end": 8.469,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "they",
+      "start": 8.469,
+      "end": 8.549,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "could",
+      "start": 8.549,
+      "end": 8.628,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "ever",
+      "start": 8.628,
+      "end": 8.708,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "have",
+      "start": 8.708,
+      "end": 8.948,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "organised",
+      "start": 8.948,
+      "end": 9.348,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "the",
+      "start": 9.348,
+      "end": 9.427,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "whole",
+      "start": 9.427,
+      "end": 9.587,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "thing",
+      "start": 9.587,
+      "end": 9.747,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "if",
+      "start": 9.747,
+      "end": 9.827,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "you",
+      "start": 9.827,
+      "end": 9.987,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "ask",
+      "start": 9.987,
+      "end": 10.146,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "me",
+      "start": 10.146,
+      "end": 10.386,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "but",
+      "start": 10.386,
+      "end": 10.84,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "organise",
+      "start": 11.65,
+      "end": 11.984,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "it",
+      "start": 11.984,
+      "end": 12.064,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "by",
+      "start": 12.064,
+      "end": 12.304,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "time",
+      "start": 12.304,
+      "end": 12.543,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "not",
+      "start": 12.543,
+      "end": 12.703,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "by",
+      "start": 12.703,
+      "end": 12.863,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "speaker",
+      "start": 12.863,
+      "end": 13.422,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "but",
+      "start": 13.422,
+      "end": 13.61,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "yeah",
+      "start": 13.662,
+      "end": 14.621,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "hm",
+      "start": 14.68,
+      "end": 14.9,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "but",
+      "start": 15.18,
+      "end": 16.138,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "so",
+      "start": 17.017,
+      "end": 17.09,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "i",
+      "start": 17.09,
+      "end": 17.257,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "don't",
+      "start": 17.257,
+      "end": 17.417,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "know",
+      "start": 17.417,
+      "end": 17.66,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "really",
+      "start": 18.14,
+      "end": 18.56,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "what",
+      "start": 18.775,
+      "end": 18.81,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "we're",
+      "start": 18.81,
+      "end": 18.975,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "gonna",
+      "start": 18.975,
+      "end": 19.095,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "do",
+      "start": 19.095,
+      "end": 19.254,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "about",
+      "start": 19.254,
+      "end": 19.414,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "that",
+      "start": 19.414,
+      "end": 19.51,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "okay",
+      "start": 26.684,
+      "end": 27.643,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "yeah",
+      "start": 27.963,
+      "end": 28.282,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "are",
+      "start": 28.282,
+      "end": 28.34,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "we",
+      "start": 28.34,
+      "end": 28.522,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "done",
+      "start": 28.522,
+      "end": 28.74,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "yeah",
+      "start": 29.16,
+      "end": 29.39,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "i",
+      "start": 30.2,
+      "end": 30.26,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "guess",
+      "start": 30.26,
+      "end": 30.519,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "we",
+      "start": 30.519,
+      "end": 30.759,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "just",
+      "start": 30.759,
+      "end": 31.16,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "see",
+      "start": 32.277,
+      "end": 32.32,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "what",
+      "start": 32.32,
+      "end": 32.756,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "steve",
+      "start": 32.756,
+      "end": 33.156,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "says",
+      "start": 33.156,
+      "end": 33.5,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "about",
+      "start": 33.635,
+      "end": 33.71,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "the",
+      "start": 33.71,
+      "end": 34.035,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "yeah",
+      "start": 33.875,
+      "end": 34.834,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "reevaluation",
+      "start": 34.035,
+      "end": 34.993,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "and",
+      "start": 35.073,
+      "end": 35.313,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "then",
+      "start": 35.313,
+      "end": 35.71,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "like",
+      "start": 35.952,
+      "end": 36.911,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "yep",
+      "start": 36.911,
+      "end": 37.87,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "we'll",
+      "start": 37.23,
+      "end": 37.33,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "keep",
+      "start": 37.33,
+      "end": 37.71,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "in",
+      "start": 37.71,
+      "end": 37.87,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "touch",
+      "start": 37.87,
+      "end": 38.189,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "by",
+      "start": 38.189,
+      "end": 38.509,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "email",
+      "start": 38.509,
+      "end": 38.828,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "if",
+      "start": 38.828,
+      "end": 39.068,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "we",
+      "start": 39.068,
+      "end": 39.148,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "need",
+      "start": 39.148,
+      "end": 39.55,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "right",
+      "start": 40.426,
+      "end": 41.385,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "anything",
+      "start": 40.84,
+      "end": 41.44,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "i",
+      "start": 41.49,
+      "end": 41.585,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "guess",
+      "start": 41.585,
+      "end": 41.784,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "we",
+      "start": 41.784,
+      "end": 41.864,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "will",
+      "start": 41.864,
+      "end": 42.024,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "see",
+      "start": 42.024,
+      "end": 42.184,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "you",
+      "start": 42.184,
+      "end": 42.264,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "on",
+      "start": 42.264,
+      "end": 42.503,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "thursday",
+      "start": 42.503,
+      "end": 43.13,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "mm",
+      "start": 44.341,
+      "end": 45.3,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "and",
+      "start": 45.3,
+      "end": 45.39,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "monday",
+      "start": 45.39,
+      "end": 46.01,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "mmhmm",
+      "start": 46.738,
+      "end": 47.696,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "d",
+      "start": 47.37,
+      "end": 47.99,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "yeah",
+      "start": 48.54,
+      "end": 48.815,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "we",
+      "start": 48.815,
+      "end": 48.855,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "don't",
+      "start": 48.855,
+      "end": 49.134,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "do",
+      "start": 49.134,
+      "end": 49.214,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "we",
+      "start": 49.214,
+      "end": 49.294,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "need",
+      "start": 49.294,
+      "end": 49.534,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "another",
+      "start": 49.534,
+      "end": 49.854,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "meeting",
+      "start": 49.854,
+      "end": 50.253,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "this",
+      "start": 50.253,
+      "end": 50.413,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "week",
+      "start": 50.413,
+      "end": 50.9,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "hm",
+      "start": 51.212,
+      "end": 51.851,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "probably",
+      "start": 51.851,
+      "end": 51.86,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "not",
+      "start": 51.86,
+      "end": 52.41,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "i",
+      "start": 52.41,
+      "end": 52.45,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "mean",
+      "start": 52.45,
+      "end": 52.65,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "just",
+      "start": 52.65,
+      "end": 53.049,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "get",
+      "start": 53.049,
+      "end": 53.3,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "work",
+      "start": 53.928,
+      "end": 54.647,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "done",
+      "start": 54.647,
+      "end": 55.366,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "i",
+      "start": 55.366,
+      "end": 55.42,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "think",
+      "start": 55.42,
+      "end": 55.686,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "that's",
+      "start": 55.686,
+      "end": 56.04,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "what",
+      "start": 56.644,
+      "end": 56.724,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "i've",
+      "start": 56.724,
+      "end": 56.73,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "gotta",
+      "start": 56.73,
+      "end": 57.044,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "do",
+      "start": 57.044,
+      "end": 57.34,
+      "confidence": 0,
+      "speaker": 3
+     },
+     {
+      "word": "we",
+      "start": 57.523,
+      "end": 57.63,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "can",
+      "start": 57.63,
+      "end": 57.923,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "mm",
+      "start": 57.763,
+      "end": 57.803,
+      "confidence": 0,
+      "speaker": 1
+     },
+     {
+      "word": "just",
+      "start": 57.923,
+      "end": 58.322,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "email",
+      "start": 58.322,
+      "end": 58.642,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "if",
+      "start": 58.642,
+      "end": 58.802,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "we",
+      "start": 58.802,
+      "end": 58.881,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "need",
+      "start": 58.881,
+      "end": 59.23,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "other",
+      "start": 59.361,
+      "end": 59.561,
+      "confidence": 0,
+      "speaker": 2
+     },
+     {
+      "word": "yeah",
+      "start": 59.601,
+      "end": 59.68,
+      "confidence": 0,
+      "speaker": 3
+     }
+    ]
+   },
+   "srt": "1\n00:00:00,000 --> 00:00:02,000\nSpeaker 1: mm from a plain text file\n\n2\n00:00:02,470 --> 00:00:02,870\nSpeaker 2: yeah\n\n3\n00:00:02,870 --> 00:00:03,116\nSpeaker 3: hm\n\n4\n00:00:03,116 --> 00:00:05,992\nSpeaker 1: back into organise it by\nwho which speaker speaks what and how\n\n5\n00:00:05,992 --> 00:00:08,549\nSpeaker 1: n doing the segment i\nthink that was the stupidest way they\n\n6\n00:00:08,549 --> 00:00:11,650\nSpeaker 1: could ever have organised\nthe whole thing if you ask me but\n\n7\n00:00:11,650 --> 00:00:14,650\nSpeaker 1: organise it by\ntime not by speaker but yeah\n\n8\n00:00:14,680 --> 00:00:15,180\nSpeaker 3: hm\n\n9\n00:00:15,180 --> 00:00:16,138\nSpeaker 1: but\n\n10\n00:00:17,017 --> 00:00:20,684\nSpeaker 1: so i don't know really\nwhat we're gonna do about that\n\n11\n00:00:26,684 --> 00:00:29,390\nSpeaker 2: okay yeah are we done yeah\n\n12\n00:00:30,200 --> 00:00:31,534\nSpeaker 2: i guess we just\n\n13\n00:00:32,277 --> 00:00:33,875\nSpeaker 2: see what\nsteve says about the\n\n14\n00:00:33,875 --> 00:00:34,035\nSpeaker 3: yeah\n\n15\n00:00:34,035 --> 00:00:36,911\nSpeaker 2: reevaluation and then like\n\n16\n00:00:36,911 --> 00:00:37,230\nSpeaker 3: yep\n\n17\n00:00:37,230 --> 00:00:40,230\nSpeaker 2: we'll keep in\ntouch by email if we need\n\n18\n00:00:40,426 --> 00:00:40,840\nSpeaker 3: right\n\n19\n00:00:40,840 --> 00:00:43,840\nSpeaker 2: anything i guess\nwe will see you on thursday\n\n20\n00:00:44,341 --> 00:00:45,300\nSpeaker 3: mm\n\n21\n00:00:45,300 --> 00:00:46,134\nSpeaker 2: and monday\n\n22\n00:00:46,738 --> 00:00:47,370\nSpeaker 3: mmhmm\n\n23\n00:00:47,370 --> 00:00:48,204\nSpeaker 2: d\n\n24\n00:00:48,540 --> 00:00:51,212\nSpeaker 1: yeah we don't do we\nneed another meeting this week\n\n25\n00:00:51,212 --> 00:00:56,724\nSpeaker 3: hm probably not i mean\njust get work done i think that's what\n\n26\n00:00:56,724 --> 00:00:57,523\nSpeaker 3: i've gotta do\n\n27\n00:00:57,523 --> 00:00:57,763\nSpeaker 2: we can\n\n28\n00:00:57,763 --> 00:00:57,923\nSpeaker 1: mm\n\n29\n00:00:57,923 --> 00:00:59,601\nSpeaker 2: just email\nif we need other\n\n30\n00:00:59,601 --> 00:01:00,000\nSpeaker 3: yeah\n\n"
+  }
+ ]
+}

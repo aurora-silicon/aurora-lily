@@ -1006,7 +1006,8 @@ impl<'s> RefModel<'s> {
         let mut comp_kv: Vec<Option<Vec<Vec<f32>>>> = vec![None; cfg.n_layer];
         let mut comp_ik: Vec<Option<Vec<Vec<f32>>>> = vec![None; cfg.n_layer];
         // Shared top-k masks per token owned by topk_src layers: [il][pos] -> Option<Vec<bool>>.
-        let mut topk_masks: Vec<Option<Vec<Option<Vec<bool>>>>> = vec![None; cfg.n_layer];
+        let mut topk_masks: Vec<Option<Vec<Option<Vec<bool>>>>> =
+            vec![None; cfg.n_layer];
         // Level-1 candidate masks per token from cand_source_layer: [pos] -> Vec<bool>.
         let mut cand_masks: Option<Vec<Vec<bool>>> = None;
 
@@ -1126,7 +1127,8 @@ impl<'s> RefModel<'s> {
                         comp_ik[kv_src].as_ref().expect("kv_src ran before consumer")
                     };
                     let n_vis = (pos + 1) / ratio;
-                    let topk_src = cfg.topk_source(il).expect("topk_src for compressed");
+                    let topk_src =
+                        cfg.topk_source(il).expect("topk_src for compressed");
                     let allowed_ref: Option<&[bool]>;
                     if topk_src == il {
                         let allowed = if n_vis == 0 {
@@ -1181,8 +1183,8 @@ impl<'s> RefModel<'s> {
                         owned_topk.push(allowed);
                         allowed_ref = owned_topk.last().unwrap().as_deref();
                     } else {
-                        allowed_ref = topk_masks[topk_src].as_ref().unwrap()[pos]
-                            .as_deref();
+                        allowed_ref =
+                            topk_masks[topk_src].as_ref().unwrap()[pos].as_deref();
                     }
                     for (c, r) in ckv_pool[..n_vis].iter().enumerate() {
                         if allowed_ref.is_none_or(|m| m[c]) {

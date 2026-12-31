@@ -43,6 +43,12 @@ struct Cli {
     #[arg(long)]
     model: PathBuf,
 
+    /// Serve Nemotron Transcribe instead of text generation. Pass the PEE
+    /// encoder GGUF here and the SALM decoder GGUF as --model. In speech
+    /// mode --max-seq defaults to 73728 to fit an hour of audio.
+    #[arg(long, value_name = "PATH", conflicts_with = "auto_wire")]
+    speech_encoder: Option<PathBuf>,
+
     /// HTTP listen address. An address that is not loopback needs
     /// `--api-key-file`.
     #[arg(long, default_value = "127.0.0.1:8000")]
@@ -67,7 +73,15 @@ struct Cli {
     /// it also sizes the session reserve the plan keeps free: one full
     /// session with q8 K/V caches, 2.7 GB at 131072 and 4.9 GB at 262144,
     /// taken from the expert slots. 131072 is the sensible choice on 64 GB.
-    #[arg(long, default_value_t = 131072)]
+    #[arg(
+        long,
+        default_value_t = 131072,
+        default_value_if(
+            "speech_encoder",
+            clap::builder::ArgPredicate::IsPresent,
+            "73728"
+        )
+    )]
     max_seq: usize,
 
     /// GPU memory for cached sessions (KV caches and recurrent checkpoints),
@@ -696,6 +710,16 @@ fn run() -> Result<()> {
     let matches = Cli::command().get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
     lily::env_tuning::log_active_overrides();
+    if let Some(encoder) = cli.speech_encoder {
+        return lily_serve::speech::run(
+            &cli.model,
+            &encoder,
+            &cli.bind,
+            cli.max_seq,
+            cli.queue,
+            api_key(cli.api_key_file.as_deref(), cli.api_key)?,
+        );
+    }
     let options = ServeOptions {
         bind: cli.bind,
         max_seq: cli.max_seq,
@@ -814,6 +838,26 @@ fn run() -> Result<()> {
 mod tests {
     use super::*;
     use lily::kernels::attention::KvFormat;
+
+    #[test]
+    fn speech_encoder_selects_the_speech_context_default() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from([&["lily", "--model", "decoder"][..], extra].concat())
+                .expect("parse")
+        };
+        assert_eq!(parse(&[]).max_seq, 131072);
+        let speech = parse(&["--speech-encoder", "encoder"]);
+        assert_eq!(speech.speech_encoder.as_deref(), Some(Path::new("encoder")));
+        assert_eq!(speech.max_seq, 73728);
+        use lily::nemotron_transcribe::policy::{BudgetLimits, output_budget};
+        let hour = |context| output_budget(3600.0, BudgetLimits::new(context));
+        assert_eq!(hour(speech.max_seq as i64).expect("one hour"), 21624);
+        assert!(hour(65536).is_err());
+        assert_eq!(
+            parse(&["--speech-encoder", "encoder", "--max-seq", "8192"]).max_seq,
+            8192
+        );
+    }
 
     #[test]
     fn mtp_drafts_distinguishes_auto_from_an_explicit_cap() {

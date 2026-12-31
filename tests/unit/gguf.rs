@@ -625,8 +625,8 @@ fn multi_shard_gguf_merges_shards_and_reads_rows() {
         out
     }
 
-    let dir = std::env::temp_dir()
-        .join(format!("lily-multi-shard-{}", std::process::id()));
+    let dir =
+        std::env::temp_dir().join(format!("lily-multi-shard-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let f1 = dir.join("model-00001-of-00002.gguf");
     let f2 = dir.join("model-00002-of-00002.gguf");
