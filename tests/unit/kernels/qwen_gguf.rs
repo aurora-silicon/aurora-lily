@@ -1550,7 +1550,13 @@ fn qwen4_tier_types_gemv_dequant_embed_and_moe_match_cpu() {
         GgmlType::Q5_1,
     ] {
         let (rows, cols) = (7usize, 256usize);
-        let raw = random_blocks(&mut rng, ty, rows * cols);
+        // Keep the existing embedding and MoE fixtures stable when adding
+        // the independent Q4_0 engram case.
+        let raw = if ty == GgmlType::Q4_0 {
+            random_blocks(&mut rng.clone(), ty, rows * cols)
+        } else {
+            random_blocks(&mut rng, ty, rows * cols)
+        };
         let cw = decode(ty, &raw);
         let qw = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
         let out = Tensor::zeros(&ctx, &[rows * cols], DType::BF16).unwrap();
