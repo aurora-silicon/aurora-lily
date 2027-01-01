@@ -468,9 +468,13 @@ impl PagedTable {
         ensure!(
             matches!(
                 t.ty,
-                GgmlType::Bf16 | GgmlType::Q8_0 | GgmlType::Q5_1 | GgmlType::Iq4Nl
+                GgmlType::Bf16
+                    | GgmlType::Q8_0
+                    | GgmlType::Q5_1
+                    | GgmlType::Q4_0
+                    | GgmlType::Iq4Nl
             ),
-            "{tensor_name} in {} is {:?}; lily pages BF16, Q8_0, Q5_1 or IQ4_NL engram tables",
+            "{tensor_name} in {} is {:?}; lily pages BF16, Q8_0, Q5_1, Q4_0 or IQ4_NL engram tables",
             path.display(),
             t.ty
         );

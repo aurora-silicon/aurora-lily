@@ -1840,6 +1840,7 @@ pub fn dequant_bf16(
         GgmlType::F16 => "qg_dequant_f16",
         GgmlType::F32 => "qg_dequant_f32",
         GgmlType::Bf16 => "qg_dequant_bf16",
+        GgmlType::Q4_0 => "qg_dequant_q4_0",
         GgmlType::Q4K => "qg_dequant_q4_k",
         GgmlType::Q5K => "qg_dequant_q5_k",
         GgmlType::Q6K => "qg_dequant_q6_k",

@@ -41,7 +41,9 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
             GgmlType::F32 => {
                 blk.copy_from_slice(&rng.gen_range(-0.1f32..0.1).to_le_bytes())
             }
-            GgmlType::Q5_0 => put_f16(blk, 0, rng.gen_range(0.001..0.02)),
+            GgmlType::Q4_0 | GgmlType::Q5_0 => {
+                put_f16(blk, 0, rng.gen_range(0.001..0.02))
+            }
             GgmlType::Q5_1 => {
                 put_f16(blk, 0, rng.gen_range(0.001..0.02));
                 put_f16(blk, 2, rng.gen_range(-0.02..0.02));
@@ -65,11 +67,7 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
                     blk[48 + 2 * s + 1] = (blk[48 + 2 * s + 1] & 0x0f) | (nib << 4);
                 }
             }
-            GgmlType::I32
-            | GgmlType::Q4_0
-            | GgmlType::Nvfp4
-            | GgmlType::Q1_0
-            | GgmlType::Q2_0 => {
+            GgmlType::I32 | GgmlType::Nvfp4 | GgmlType::Q1_0 | GgmlType::Q2_0 => {
                 unreachable!()
             }
         }
@@ -1543,6 +1541,7 @@ fn qwen4_tier_types_gemv_dequant_embed_and_moe_match_cpu() {
 
     // 2. New dequant types (bit-exact BF16 round-trip against CPU dequantize).
     for ty in [
+        GgmlType::Q4_0,
         GgmlType::Q4K,
         GgmlType::Q5K,
         GgmlType::Q6K,
@@ -1551,7 +1550,13 @@ fn qwen4_tier_types_gemv_dequant_embed_and_moe_match_cpu() {
         GgmlType::Q5_1,
     ] {
         let (rows, cols) = (7usize, 256usize);
-        let raw = random_blocks(&mut rng, ty, rows * cols);
+        // Keep the existing embedding and MoE fixtures stable when adding
+        // the independent Q4_0 engram case.
+        let raw = if ty == GgmlType::Q4_0 {
+            random_blocks(&mut rng.clone(), ty, rows * cols)
+        } else {
+            random_blocks(&mut rng, ty, rows * cols)
+        };
         let cw = decode(ty, &raw);
         let qw = QWeight::from_bytes(&ctx, &raw, ty, cols, rows).unwrap();
         let out = Tensor::zeros(&ctx, &[rows * cols], DType::BF16).unwrap();
@@ -1938,6 +1943,7 @@ fn non_matrix_unit_qwen4_spirv_has_no_matrix_capabilities() {
         "qg_dequant_q6_k",
         "qg_dequant_q5_k",
         "qg_dequant_q4_k",
+        "qg_dequant_q4_0",
         "qg_dequant_iq4_nl",
         "qg_dequant_iq4_xs",
         "qg_dequant_q5_1",

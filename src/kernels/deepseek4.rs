@@ -1171,6 +1171,25 @@ pub fn hc41_split_collapse_norm_with_splits(
     )
 }
 
+/// The shared pager also handles formats only Qwen can decode. Reject
+/// those at load time using the same check as the DeepSeek dispatch.
+#[inline]
+pub(crate) fn check_engram_type(ty: crate::gguf::GgmlType) -> Result<()> {
+    use crate::gguf::GgmlType;
+    ensure!(
+        matches!(
+            ty,
+            GgmlType::Iq4Nl
+                | GgmlType::Q8_0
+                | GgmlType::F32
+                | GgmlType::F16
+                | GgmlType::Bf16
+        ),
+        "unsupported Engram table type {ty:?}"
+    );
+    Ok(())
+}
+
 /// Dequantizes staged raw Engram rows (`[m * n_cols * row_bytes]`) to F32
 /// `[m][n_cols * head_dim]`.
 #[allow(clippy::too_many_arguments)]
@@ -1185,12 +1204,8 @@ pub fn engram_dequant(
     row_bytes: usize,
     ty: crate::gguf::GgmlType,
 ) -> Result<()> {
-    use crate::gguf::GgmlType;
     check(&[out], DType::F32)?;
-    ensure!(
-        matches!(ty, GgmlType::Iq4Nl | GgmlType::Q8_0 | GgmlType::F32 | GgmlType::F16 | GgmlType::Bf16),
-        "unsupported Engram table type {ty:?}"
-    );
+    check_engram_type(ty)?;
     ensure!(
         raw.byte_len() >= m * n_cols * row_bytes && out.numel() >= m * n_cols * head_dim,
         "engram_dequant buffer too small"

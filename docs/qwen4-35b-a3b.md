@@ -47,6 +47,14 @@ scale:
   Requests passing OpenAI `reasoning_effort: "medium"` are mapped to `"high"` on
   this template, and `tool_call_id` is forwarded on `tool` messages.
 
+### Agnes 3.1 Flash
+
+The same executor accepts the 48-layer, 2048-wide Agnes 3.1 Flash
+`qwen4exp` GGUF. The IQ4_XS file includes a paged Q4_0 n-gram table
+and the MTP head at block 48. No separate table is needed. The API
+currently reports the shared model ID `qwen4-35b-a3b`. The original
+`agnes_moe` safetensors directory requires conversion.
+
 ## Recommended quants by RAM tier
 
 Unsloth publishes each quant as a 2-file split: file 1 holds the 40 trunk layers

@@ -507,3 +507,34 @@ fn qwen38_flash_next_keeps_exactly_512_experts() {
         );
     }
 }
+
+/// 48-layer hidden_size=2048 checkpoints (Agnes-3.1-Flash) parse cleanly,
+/// while >48 trunk layers are still refused.
+#[test]
+fn agnes_31_flash_48_layer_2048_hidden_config_parses_and_rejects_49() {
+    let with_layers = |layers: usize| {
+        let mut v = omlx_qwen4_config(4);
+        v["text_config"]["num_hidden_layers"] = json!(layers);
+        v["text_config"]["layer_types"] = json!(
+            (0..layers)
+                .map(|i| if i % 4 == 3 { "full_attention" } else { "linear_attention" })
+                .collect::<Vec<_>>()
+        );
+        v
+    };
+    let cfg = parse(&with_layers(48)).expect("48-layer hidden_size=2048 parses");
+    assert_eq!(cfg.num_hidden_layers, 48);
+    assert_eq!(cfg.hidden_size, 2048);
+    assert_eq!(
+        cfg.layer_types.iter().filter(|t| **t == LayerType::FullAttention).count(),
+        12
+    );
+    assert_eq!(
+        cfg.layer_types.iter().filter(|t| **t == LayerType::LinearAttention).count(),
+        36
+    );
+    assert!(
+        error_of(&with_layers(49)).contains("not a supported"),
+        "49 trunk layers must be refused"
+    );
+}

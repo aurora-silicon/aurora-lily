@@ -2002,3 +2002,126 @@ fn real_qwen4_mmproj_loads_and_encodes_images() {
     assert!(rms_r > 0.01 && rms_r < 100.0, "unexpected rms {rms_r}");
     assert!(cos < 0.99, "red and blue embeddings collapsed (cos={cos})");
 }
+
+/// Agnes-3.1-Flash GGUF metadata (48 trunk layers + 1 MTP layer = 49 blocks,
+/// hidden_size=2048, 256 experts, 1M context, 160M-row PLE) parses and passes
+/// schema validation with `blk.48.nextn.*` and `IQ4_XS`/`Q8_0`/`Q6_K`/`BF16`
+/// tensors; 49 trunk layers (block_count=50, nextn=1) are refused.
+#[test]
+fn agnes_31_flash_48_layer_header_and_schema_pass() {
+    use GgmlType::*;
+
+    let mut m = qwen4_35b_meta();
+    m.insert(format!("{ARCH}.block_count"), Value::U32(49));
+    m.insert(format!("{ARCH}.nextn_predict_layers"), Value::U32(1));
+    m.insert(format!("{ARCH}.context_length"), Value::U32(1_048_576));
+    m.insert(format!("{ARCH}.ple.row_count"), Value::U32(160_003_584));
+    let ratios: Vec<Value> = (0..49)
+        .map(|i| Value::U64(if i == 48 || i % 4 == 3 { 4 } else { 0 }))
+        .collect();
+    m.insert(format!("{ARCH}.attention.compress_ratios"), Value::Array(ratios));
+
+    let c = config_from_metadata(&m, 512).expect("Agnes-3.1-Flash header parses");
+    assert_eq!(c.num_hidden_layers, 48);
+    assert_eq!(c.hidden_size, 2048);
+    assert_eq!(c.num_experts, 256);
+    assert_eq!(c.num_experts_per_tok, 8);
+    assert_eq!(c.max_position_embeddings, 1_048_576);
+    assert_eq!(
+        c.layer_types.iter().filter(|t| **t == LayerType::FullAttention).count(),
+        12
+    );
+    assert_eq!(
+        c.layer_types.iter().filter(|t| **t == LayerType::LinearAttention).count(),
+        36
+    );
+    assert_eq!(c.mtp.as_ref().map(|mtp| mtp.layers), Some(1));
+    assert_eq!(
+        c.ple.as_ref().map(|p| (
+            p.layer,
+            p.embed_dim,
+            p.head_dim(),
+            p.padded_vocab_size
+        )),
+        Some((1, 2048, 128, 160_003_584))
+    );
+
+    // Exact Preyazz/Agnes-3.1-Flash-IQ4_XS.gguf tensor layout across blk.0..=48.
+    let mut t = BTreeMap::new();
+    let mut put = |name: String, ty: GgmlType, dims: &[usize]| {
+        t.insert(name, (ty, dims.iter().map(|&d| d as u64).collect()));
+    };
+    let (h, wide, v, e, f, fs) = (2048, 8192, 248320, 256, 512, 512);
+    let (nq, nkv, hd, lr, hc_c) = (16, 2, 256, 256, 4);
+    put("token_embd.weight".into(), Q6K, &[h, v]);
+    put("output_norm.weight".into(), F32, &[h]);
+    put("output.weight".into(), Q6K, &[h, v]);
+    let hc =
+        |put: &mut dyn FnMut(String, GgmlType, &[usize]), p: &str, inject: bool| {
+            put(format!("{p}_norm.weight"), F32, &[wide]);
+            put(format!("{p}_up.weight"), Q8_0, &[lr, wide]);
+            if inject {
+                put(format!("{p}_down_inject.weight"), Q8_0, &[wide, lr + hc_c]);
+            } else {
+                put(format!("{p}_down.weight"), Q8_0, &[wide, lr]);
+            }
+        };
+    hc(&mut put, "output_hc", false);
+    for l in 0..=48 {
+        let b = format!("blk.{l}.");
+        hc(&mut put, &format!("{b}hc_attn"), true);
+        hc(&mut put, &format!("{b}hc_ffn"), true);
+        if l == 48 || l % 4 == 3 {
+            put(format!("{b}attn_q.weight"), Q8_0, &[h, 2 * nq * hd]);
+            put(format!("{b}attn_k.weight"), Q8_0, &[h, nkv * hd]);
+            put(format!("{b}attn_v.weight"), Q8_0, &[h, nkv * hd]);
+            put(format!("{b}attn_output.weight"), Q8_0, &[nq * hd, h]);
+            put(format!("{b}attn_q_norm.weight"), F32, &[hd]);
+            put(format!("{b}attn_k_norm.weight"), F32, &[hd]);
+            put(format!("{b}indexer.q_proj.weight"), Bf16, &[h, 4 * 128]);
+            put(format!("{b}indexer.k_proj.weight"), Bf16, &[h, 128]);
+            put(format!("{b}indexer.q_norm.weight"), F32, &[128]);
+            put(format!("{b}indexer.k_norm.weight"), F32, &[128]);
+        } else {
+            put(format!("{b}attn_qkv_gate.weight"), Q8_0, &[h, 8192 + 4096]);
+            put(format!("{b}ssm_out.weight"), Q8_0, &[4096, h]);
+            put(format!("{b}ssm_beta_alpha.weight"), Q8_0, &[h, 64]);
+            put(format!("{b}ssm_a"), F32, &[32]);
+            put(format!("{b}ssm_dt.bias"), F32, &[32]);
+            put(format!("{b}ssm_conv1d.weight"), F32, &[4, 8192]);
+            put(format!("{b}ssm_norm.weight"), F32, &[128]);
+        }
+        put(format!("{b}ffn_gate_inp.weight"), F32, &[h, e]);
+        put(format!("{b}ffn_gate_exps.weight"), Iq4Xs, &[h, f, e]);
+        put(format!("{b}ffn_up_exps.weight"), Iq4Xs, &[h, f, e]);
+        put(format!("{b}ffn_down_exps.weight"), Iq4Xs, &[f, h, e]);
+        put(format!("{b}ffn_gate_shexp.weight"), Q8_0, &[h, fs]);
+        put(format!("{b}ffn_up_shexp.weight"), Q8_0, &[h, fs]);
+        put(format!("{b}ffn_down_shexp.weight"), Q8_0, &[fs, h]);
+        put(format!("{b}ffn_gate_inp_shexp.weight"), F32, &[h]);
+        if l == 1 {
+            put(format!("{b}ple_key.weight"), Q8_0, &[h, wide]);
+            put(format!("{b}ple_value.weight"), Q8_0, &[h, h]);
+            for n in ["ple_norm_key", "ple_norm_query", "ple_norm_conv"] {
+                put(format!("{b}{n}.weight"), F32, &[wide]);
+            }
+            put(format!("{b}ple_conv1d.weight"), F16, &[4, wide]);
+        }
+    }
+    let b = "blk.48.nextn.";
+    put(format!("{b}eh_proj.weight"), Iq4Xs, &[2 * h, h]);
+    put(format!("{b}enorm.weight"), F32, &[h]);
+    put(format!("{b}hnorm.weight"), F32, &[wide]);
+    hc(&mut put, &format!("{b}hc_head"), false);
+    schema(&t, &c).expect("Agnes-3.1-Flash IQ4_XS schema passes");
+
+    // 49 trunk layers (block_count=50, nextn=1) must still be refused.
+    let mut bad = m;
+    bad.insert(format!("{ARCH}.block_count"), Value::U32(50));
+    let bad_ratios: Vec<Value> = (0..50)
+        .map(|i| Value::U64(if i == 49 || i % 4 == 3 { 4 } else { 0 }))
+        .collect();
+    bad.insert(format!("{ARCH}.attention.compress_ratios"), Value::Array(bad_ratios));
+    let err = config_from_metadata(&bad, 512).unwrap_err().to_string();
+    assert!(err.contains("not a supported"), "{err}");
+}
