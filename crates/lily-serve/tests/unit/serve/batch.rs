@@ -845,3 +845,68 @@ fn a_job_the_gpu_fault_came_before_is_answered_with_503_and_counted() {
     let rows = dashboard.requests(10).requests;
     assert_eq!(rows.iter().map(|row| row.failed).collect::<Vec<_>>(), [true]);
 }
+
+#[test]
+fn failing_arm_isolates_broken_row_without_affecting_peers() {
+    use std::cell::RefCell;
+
+    use lily::constraint::{SharedConstraint, TokenConstraint};
+    use lily::generate::FinishReason;
+
+    struct StaticMask(Option<Vec<u32>>);
+    impl TokenConstraint for StaticMask {
+        fn mask(&self) -> Option<&[u32]> {
+            self.0.as_deref()
+        }
+        fn accept(&mut self, _token: u32) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    let active: SharedConstraint = RefCell::new(Box::new(StaticMask(Some(vec![1]))));
+    let thinking: SharedConstraint = RefCell::new(Box::new(StaticMask(None)));
+
+    // A constrained row whose mask cannot be loaded (no sampler) fails into
+    // `finish` + `broken` rather than returning an error out of the batch.
+    let mut bad_sampling = SamplingParams::greedy();
+    let mut bad_finish = None;
+    let mut bad_broken = None;
+    assert!(!super::arm_row(
+        Some(&active),
+        None,
+        &mut bad_sampling,
+        &mut bad_finish,
+        &mut bad_broken,
+    ));
+    assert_eq!(bad_finish, Some(FinishReason::Callback));
+    assert!(bad_broken.as_ref().is_some_and(|e| e.to_string().contains("mask")));
+    assert!(!bad_sampling.masked);
+
+    // Unconstrained and thinking-phase peer rows stay healthy alongside it.
+    let mut plain_sampling = SamplingParams::greedy();
+    let mut plain_finish = None;
+    let mut plain_broken = None;
+    assert!(super::arm_row(
+        None,
+        None,
+        &mut plain_sampling,
+        &mut plain_finish,
+        &mut plain_broken,
+    ));
+    assert_eq!(plain_finish, None);
+    assert!(plain_broken.is_none());
+
+    let mut think_sampling = SamplingParams::greedy();
+    let mut think_finish = None;
+    let mut think_broken = None;
+    assert!(super::arm_row(
+        Some(&thinking),
+        None,
+        &mut think_sampling,
+        &mut think_finish,
+        &mut think_broken,
+    ));
+    assert_eq!(think_finish, None);
+    assert!(think_broken.is_none());
+    assert!(!think_sampling.masked);
+}

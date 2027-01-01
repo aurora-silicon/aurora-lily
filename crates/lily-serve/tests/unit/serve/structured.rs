@@ -241,6 +241,170 @@ fn everyday_multiples_are_enforced() {
     }
 }
 
+#[test]
+fn non_finite_multiple_of_is_refused_without_looping() {
+    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        let err = decimal(bad).unwrap_err().to_string();
+        assert!(err.contains("above 0"), "{bad}: {err}");
+    }
+}
+
+fn wide_object_schema(count: usize, required_all: bool) -> Value {
+    let mut properties = serde_json::Map::with_capacity(count);
+    let mut required = Vec::new();
+    for i in 0..count {
+        let name = format!("p{i}");
+        properties.insert(name.clone(), json!({"type": "integer"}));
+        if required_all {
+            required.push(Value::String(name));
+        }
+    }
+    let mut schema = serde_json::Map::new();
+    schema.insert("type".into(), json!("object"));
+    schema.insert("properties".into(), Value::Object(properties));
+    if required_all {
+        schema.insert("required".into(), Value::Array(required));
+    }
+    schema.insert("additionalProperties".into(), json!(false));
+    Value::Object(schema)
+}
+
+#[test]
+fn wide_object_schemas_are_refused_before_compile() {
+    // Just past the per-object limit.
+    let err = error(wide_object_schema(MAX_OBJECT_PROPERTIES + 1, false));
+    assert!(err.contains("too many"), "{err}");
+
+    // 15 000 properties would overflow a 2 MiB HTTP worker thread stack inside
+    // llguidance's recursive ordered_sequence if it reached compilation.
+    let err = error(wide_object_schema(15_000, false));
+    assert!(
+        err.contains("too large")
+            || err.contains("too many")
+            || err.contains("too complex"),
+        "{err}"
+    );
+
+    // Wide `required` without `properties` also expands ordered_sequence.
+    let req_only = json!({
+        "type": "object",
+        "required": (0..MAX_OBJECT_PROPERTIES + 1).map(|i| format!("r{i}")).collect::<Vec<_>>(),
+    });
+    assert!(error(req_only).contains("too many"));
+
+    // Wide `const` object compiles into an ObjectSchema in llguidance.
+    let mut const_obj = serde_json::Map::new();
+    for i in 0..=MAX_OBJECT_PROPERTIES {
+        const_obj.insert(format!("k{i}"), json!(1));
+    }
+    assert!(error(json!({"const": Value::Object(const_obj)})).contains("too many"));
+
+    // Multiple objects merged via `allOf` past the schema-wide property cap.
+    let split = json!({
+        "allOf": [
+            wide_object_schema(200, false),
+            wide_object_schema(200, false),
+            wide_object_schema(200, false),
+        ]
+    });
+    assert!(error(split).contains("too many"));
+
+    // An object right at the per-object limit still compiles and enforces
+    // without overflowing the worker stack or tripping parser limits.
+    let at_limit = wide_object_schema(MAX_OBJECT_PROPERTIES, false);
+    assert!(is_answer(&at_limit, r#"{"p0": 1, "p255": 2}"#));
+}
+
+#[test]
+fn wide_bounded_property_schemas_are_refused_before_compile() {
+    // Direct minProperties: 1 / maxProperties: 1 with optional properties and
+    // additionalProperties: false triggers quadratic expansion in llguidance.
+    for (keyword, count) in [
+        ("minProperties", MAX_BOUNDED_PROPERTIES + 1),
+        ("maxProperties", MAX_BOUNDED_PROPERTIES + 1),
+        ("minProperties", 2_000),
+    ] {
+        let mut schema = wide_object_schema(count, false);
+        schema.as_object_mut().unwrap().insert(keyword.into(), json!(1));
+        let err = error(schema);
+        assert!(
+            err.contains("minProperties/maxProperties")
+                || err.contains("too large")
+                || err.contains("too complex")
+                || err.contains("too many"),
+            "{keyword} ({count}): {err}"
+        );
+    }
+
+    // `allOf` merging properties from sibling objects onto a separate
+    // `minProperties: 1` branch must also be caught.
+    let split_bounded = json!({
+        "allOf": [
+            wide_object_schema(25, false),
+            wide_object_schema(25, false),
+            wide_object_schema(25, false),
+            {"minProperties": 1, "additionalProperties": false},
+        ]
+    });
+    let err = error(split_bounded);
+    assert!(err.contains("minProperties/maxProperties"), "{err}");
+
+    // A schema right at the bounded limit with minProperties: 1 still compiles
+    // cleanly without OOM or hitting parser limits.
+    let mut at_bounded = wide_object_schema(MAX_BOUNDED_PROPERTIES, false);
+    at_bounded.as_object_mut().unwrap().insert("minProperties".into(), json!(1));
+    assert!(is_answer(&at_bounded, r#"{"p0": 1}"#));
+    assert!(!is_answer(&at_bounded, "{}"));
+}
+
+#[test]
+fn deeply_nested_schemas_are_refused_before_compile() {
+    let mut deep = json!({"type": "integer"});
+    for _ in 0..=MAX_SCHEMA_DEPTH {
+        deep = json!({"type": "array", "items": deep});
+    }
+    let err = error(deep);
+    assert!(err.contains("deeply nested"), "{err}");
+
+    // Moderate nesting well inside the cap still compiles.
+    let mut ok = json!({"type": "integer"});
+    for _ in 0..6 {
+        ok = json!({"type": "array", "items": ok});
+    }
+    assert!(is_answer(&ok, "[[[[[[1]]]]]]"));
+}
+
+#[test]
+fn oversized_schemas_are_refused_before_compile() {
+    // Byte-size cap (oversized description string, flat structure).
+    let big_bytes = json!({
+        "type": "string",
+        "description": "a".repeat(MAX_SCHEMA_BYTES + 1),
+    });
+    let err = error(big_bytes);
+    assert!(err.contains("too large"), "{err}");
+
+    // Node-count cap (compact enum well below MAX_SCHEMA_BYTES, depth 2).
+    let many_nodes = json!({
+        "enum": (0..MAX_SCHEMA_NODES + 1).collect::<Vec<_>>(),
+    });
+    let err = error(many_nodes);
+    assert!(err.contains("too complex"), "{err}");
+}
+
+#[test]
+fn server_parser_limits_are_tightened() {
+    let mut factory = grammars().build(&tokenizer("")).unwrap();
+    let limits = factory.limits_mut();
+    assert_eq!(limits.max_items_in_row, MAX_ITEMS_IN_ROW);
+    assert_eq!(limits.initial_lexer_fuel, INITIAL_LEXER_FUEL);
+    assert_eq!(limits.step_lexer_fuel, STEP_LEXER_FUEL);
+    assert_eq!(limits.max_lexer_states, MAX_LEXER_STATES);
+    assert_eq!(limits.max_grammar_size, MAX_GRAMMAR_SIZE);
+    assert_eq!(limits.step_max_items, STEP_MAX_ITEMS);
+    assert!(!limits.verbose_errors);
+}
+
 fn prepare(template: &str, thinking: bool, fields: Value) -> Result<Prepared> {
     let mut request = json!({"messages": [{"role": "user", "content": "a"}]});
     request.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());

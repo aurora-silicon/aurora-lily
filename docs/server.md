@@ -58,9 +58,12 @@ other OpenAI-compatible servers:
   answer to a schema that does not compile or uses a keyword that cannot be
   enforced, a remote `$ref`, `tools` or `ignore_eos` in the same request, a
   model whose reasoning does not end in `</think>` (Gemma 4, Inkling 2,
-  Glimmer, Mistral 5), and `multipleOf` values whose common multiple exceeds
-  10 000 units of their last decimal place, which would take seconds to
-  compile. `0.01`, `0.5` and `1000` are fine, `100003` is not.
+  Glimmer, Mistral 5), a schema past the structural caps (64 KiB, 2 048 JSON
+  values, depth 32, 256 properties on one object or 512 total, or 32 per
+  object / 64 total when `minProperties` or `maxProperties` is set), and
+  `multipleOf` values whose common multiple exceeds 10 000 units of their
+  last decimal place, which would take seconds to compile. `0.01`, `0.5` and
+  `1000` are fine, `100003` is not.
 - **Request limits.** A body may take 32 MiB plus 4 MiB for every image of
   the largest size the context holds (288 MiB at the default 131 072 tokens
   and 2 048-token image cap; 32 MiB without a vision tower); bodies held at

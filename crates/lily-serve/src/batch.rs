@@ -69,7 +69,7 @@ use super::request::{
 use super::session::Session;
 use super::timings::BatchTimings;
 use super::{Cmd, Engine, EngineQueue, Job, Sink, refuse_queued};
-use lily::constraint;
+use lily::constraint::{self, SharedConstraint};
 use lily::engine::prefill::PrefillBudgetScheduler;
 use lily::engine::{
     BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, RowsInFlight, ScratchApi,
@@ -78,6 +78,7 @@ use lily::generate::{
     DecodeCheckpointer, FinishReason, GenerateOptions, Generator, SpeculationTurn,
     ThinkingHook, emit_acted,
 };
+use lily::kernels::sample::{SamplerScratch, SamplingParams};
 use lily::thinking::Action;
 
 /// Upper bound on batched decode steps of the running rows between two prefill
@@ -550,8 +551,8 @@ struct Row<'g, M: LanguageModel> {
     /// The row's thinking control inserted tokens with its last draw that
     /// the state has not fed yet ([`feed_inserted_rows`]).
     inserted: bool,
-    /// Why the row's constraint cannot go on ([`Row::hold`]): the finished
-    /// row is answered with this error.
+    /// Why the row's constraint cannot go on ([`Row::hold`], [`Row::arm`]):
+    /// the finished row is answered with this error.
     broken: Option<anyhow::Error>,
 }
 
@@ -669,22 +670,44 @@ impl<M: LanguageModel> Row<'_, M> {
     }
 
     /// Readies the row's next draw ([`constraint::arm`]); a no-op for a row
-    /// without a constraint.
-    fn arm(&mut self, scratch: &M::Scratch) -> Result<()> {
-        if self.constrained() {
-            self.req.p.sampling = constraint::arm(
-                self.req.constraint.as_ref(),
-                scratch.sampler(CountsSlot::Batch(self.slot)),
-                &self.req.p.sampling,
-            )?;
-        }
-        Ok(())
+    /// without a constraint. A mask that cannot be loaded ends this row alone,
+    /// with its error: the batch and the other rows' states are sound.
+    fn arm(&mut self, scratch: &M::Scratch) -> bool {
+        arm_row(
+            self.req.constraint.as_ref(),
+            scratch.sampler(CountsSlot::Batch(self.slot)),
+            &mut self.req.p.sampling,
+            &mut self.finish,
+            &mut self.broken,
+        )
     }
 
     /// Whether the row's thinking control may act on its next draw.
     fn may_insert(&self) -> bool {
         self.req.thinking.as_ref().is_some_and(|c| c.borrow().may_act_next())
     }
+}
+
+/// Applies `constraint` to `sampling` (and loads its mask into `sampler`).
+/// A failure finishes this row alone and records the error in `broken`, so
+/// unrelated co-batched rows stay intact (matching [`Row::hold`]).
+fn arm_row(
+    constraint: Option<&SharedConstraint>,
+    sampler: Option<&SamplerScratch>,
+    sampling: &mut SamplingParams,
+    finish: &mut Option<FinishReason>,
+    broken: &mut Option<anyhow::Error>,
+) -> bool {
+    if constraint.is_some() {
+        match constraint::arm(constraint, sampler, sampling) {
+            Ok(armed) => *sampling = armed,
+            Err(error) => {
+                *finish = Some(FinishReason::Callback);
+                *broken = Some(error);
+            }
+        }
+    }
+    broken.is_none()
 }
 
 /// The rows of the batched step that feeds each row's last draw, or with
@@ -1826,6 +1849,18 @@ impl<M: LanguageModel> Engine<M> {
                     step
                 }
                 None => {
+                    // Arm constrained rows first; a row whose mask cannot be
+                    // loaded is isolated into `row.broken` and finished alone
+                    // by `step_rows` without failing co-batched rows.
+                    let mut all_armed = true;
+                    for row in rows.iter_mut() {
+                        if !row.arm(scratch) {
+                            all_armed = false;
+                        }
+                    }
+                    if !all_armed {
+                        return Ok(steps);
+                    }
                     // The GPU is idle between steps: a row at its capacity
                     // grows here.
                     for row in rows.iter_mut() {
@@ -1833,7 +1868,6 @@ impl<M: LanguageModel> Engine<M> {
                         if state.pos() >= state.capacity() {
                             state.ensure_capacity(ctx, state.pos() + 1)?;
                         }
-                        row.arm(scratch)?;
                     }
                     model.commit_rows(ctx, scratch, &mut batch_of(rows, 0), false)?
                 }
