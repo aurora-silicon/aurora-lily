@@ -3929,7 +3929,8 @@ impl Qwen4ExpGraphExec {
         let affine = self.cfg.gguf_down_cols.is_none()
             && self.cfg.hc_count == 4
             && ((self.cfg.hidden_size == 2560 && self.layers.len() == 48)
-                || (self.cfg.hidden_size == 2048 && self.layers.len() == 40))
+                || (self.cfg.hidden_size == 2048
+                    && matches!(self.layers.len(), 40 | 48)))
             && self.draft_gate
             && !self.hc_unfused
             && self.layers.iter().all(|layer| {
@@ -3958,7 +3959,7 @@ impl Qwen4ExpGraphExec {
                     })
                 });
         let resident_q8 = self.cfg.hidden_size == 2048
-            && self.layers.len() == 40
+            && matches!(self.layers.len(), 40 | 48)
             && self.layers.iter().all(|layer| {
                 let f = &layer.ffn;
                 [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
