@@ -125,13 +125,14 @@ void main() {
 }
 #endif
 
-// cache[base_pos + m, :] = qk[m, NH*D ..]: the raw (unnormed, unroped) indexer key.
+// cache[(base_pos + m) & ring_mask, :] = qk[m, NH*D ..]: the raw (unnormed,
+// unroped) indexer key, in a ring of ring_mask + 1 rows.
 #ifdef KERNEL_qsa_scatter_keys_bf16
 void main() {
     if (!LILY_THREAD_IN_GRID) return;
-    uint D = arg_u32(2), NH = arg_u32(3), base_pos = arg_u32(4);
+    uint D = arg_u32(2), NH = arg_u32(3), base_pos = arg_u32(4), ring_mask = arg_u32(5);
     uint d = thread_position_in_grid.x, m = thread_position_in_grid.y;
-    U16(arg(1) + 2 * uint64_t(base_pos + m) * D).v[d] =
+    U16(arg(1) + 2 * uint64_t((base_pos + m) & ring_mask) * D).v[d] =
         U16(arg(0) + 2 * (uint64_t(m) * (NH + 1) * D + uint64_t(NH) * D)).v[d];
 }
 #endif
@@ -145,18 +146,19 @@ void main() {
     uint D = arg_u32(4), ratio = arg_u32(5), first_block = arg_u32(6), rot = arg_u32(7);
     float theta = arg_f32(8), eps = arg_f32(9);
     uint count = arg_u32(10), pos_base = arg_u32(11);
-    uint sec_h_end = arg_u32(12), sec_w_end = arg_u32(13);
+    uint sec_h_end = arg_u32(12), sec_w_end = arg_u32(13), ring_mask = arg_u32(14);
 #else
     uint D = arg_u32(3), ratio = arg_u32(4), first_block = arg_u32(5), rot = arg_u32(6);
     float theta = arg_f32(7), eps = arg_f32(8);
     uint count = arg_u32(9);
     int rope_delta = int(arg_u32(10));
+    uint ring_mask = arg_u32(11);
 #endif
     uint tg = threadgroup_position_in_grid.x, tid = thread_index_in_threadgroup;
     if (tg >= count) return;  // uniform per threadgroup
     uint b = first_block + tg;
     precise float pooled = 0.0;
-    for (uint i = 0; i < ratio; ++i) pooled += bf16_value(U16(cache + 2 * uint64_t(b * ratio + i) * D).v[tid]);
+    for (uint i = 0; i < ratio; ++i) pooled += bf16_value(U16(cache + 2 * uint64_t((b * ratio + i) & ring_mask) * D).v[tid]);
     precise float mean = pooled / float(ratio);
     float value = qsa_round_bf16(mean);
     qsa_norm_row(value, w, D, eps);

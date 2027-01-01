@@ -19,7 +19,8 @@ pub mod sidecar;
 #[cfg(target_os = "linux")]
 mod tune;
 
-use std::io::Read;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
 use anyhow::Result;
@@ -94,6 +95,124 @@ impl Segment {
     }
 }
 
+/// The most a layout is written or read in one go. Cancellation is checked
+/// between pieces.
+const PIECE: usize = 8 << 20;
+
+/// [`HostRange`] for a thread that writes the bytes ([`StateFill::read`]).
+#[derive(Clone, Copy)]
+struct HostRangeMut {
+    ptr: *mut u8,
+    len: usize,
+}
+
+// SAFETY: a plain address and length; writing through it is
+// `StateFill::read`'s contract, which the caller upholds on whichever thread
+// it runs.
+unsafe impl Send for HostRangeMut {}
+
+impl HostRangeMut {
+    /// The range in pieces of at most [`PIECE`] bytes.
+    fn pieces(self) -> impl Iterator<Item = Self> {
+        (0..self.len).step_by(PIECE).map(move |at| Self {
+            // SAFETY: `at` is below the range's length.
+            ptr: unsafe { self.ptr.add(at) },
+            len: PIECE.min(self.len - at),
+        })
+    }
+}
+
+/// Where one region of a per-token cache file goes: contiguous bytes of a
+/// state's buffer, then `skip` bytes of the file that the state does not
+/// want (the region's rows past the restored prefix).
+pub struct FileRegion {
+    dst: HostRangeMut,
+    skip: u64,
+}
+
+impl FileRegion {
+    /// A region for `dst`, by address: [`StateFill::read`] writes it later.
+    pub fn new(dst: &mut [u8], skip: u64) -> Self {
+        Self { dst: HostRangeMut { ptr: dst.as_mut_ptr(), len: dst.len() }, skip }
+    }
+}
+
+/// The host work left on a state from [`new_state_to_fill`], by address, so
+/// that a thread without the buffers' handles can do it: the zero fill of
+/// the large new buffers, then the per-token rows from a prefix file.
+pub struct StateFill {
+    zero: Vec<HostRangeMut>,
+    regions: Vec<FileRegion>,
+}
+
+impl StateFill {
+    /// A fill of `regions` alone, over memory that is initialized already.
+    pub fn of(regions: Vec<FileRegion>) -> Self {
+        Self { zero: Vec::new(), regions }
+    }
+
+    /// Zeroes the new buffers and reads the prefix file into them. Returns
+    /// `false` as soon as `stop` does not want the state any more (asked
+    /// between pieces of at most 8 MB), which leaves it partly filled. A
+    /// file of another length than the layout fails before anything of it
+    /// is read, as it would shift every region after the first wrong one.
+    ///
+    /// # Safety
+    ///
+    /// The state the fill was made for must stay allocated, and neither the
+    /// GPU nor any other thread may touch its buffers, until this returns.
+    pub unsafe fn read(&self, file: File, stop: &dyn Fn() -> bool) -> Result<bool> {
+        let want: u64 = self.regions.iter().map(|r| r.dst.len as u64 + r.skip).sum();
+        let len = file.metadata()?.len();
+        anyhow::ensure!(len == want, "prefix file holds {len} bytes, not {want}");
+        for piece in self.zero.iter().flat_map(|range| range.pieces()) {
+            if stop() {
+                return Ok(false);
+            }
+            // SAFETY: inside a live buffer nobody else touches (the contract).
+            unsafe { piece.ptr.write_bytes(0, piece.len) };
+        }
+        let mut r = BufReader::with_capacity(PIECE, file);
+        for region in &self.regions {
+            for piece in region.dst.pieces() {
+                if stop() {
+                    return Ok(false);
+                }
+                // SAFETY: as above, and initialized: zeroed just now, or
+                // when it was allocated. The slice ends with the read.
+                r.read_exact(unsafe {
+                    std::slice::from_raw_parts_mut(piece.ptr, piece.len)
+                })?;
+            }
+            r.seek_relative(i64::try_from(region.skip)?)?;
+        }
+        Ok(true)
+    }
+}
+
+/// A new state with room for `capacity` tokens whose first `tokens` come
+/// from a prefix file written for `written` tokens, without the slow host
+/// work: [`StateFill::read`] does that, on any thread, and nothing may use
+/// the state before it returned `true`. [`DecodeStateApi::restore`] follows.
+pub fn new_state_to_fill<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    capacity: usize,
+    written: usize,
+    tokens: usize,
+) -> Result<(M::State, StateFill)> {
+    // Declared first, so that on an error the state goes before it.
+    let zeroing = ctx.defer_zeroing()?;
+    let mut state = model.new_state(ctx, capacity)?;
+    let regions = state.prefix_fill(ctx, written, tokens)?;
+    let zero = zeroing
+        .finish()
+        .into_iter()
+        .map(|(ptr, len)| HostRangeMut { ptr: ptr.as_ptr().cast(), len })
+        .collect();
+    Ok((state, StateFill { zero, regions }))
+}
+
 /// One walk over the model's per-token stores serves both directions of
 /// the disk tier. A reader may have much less capacity than the writer.
 /// Only the retained rows need to fit in memory, while the tail must come
@@ -105,6 +224,7 @@ pub struct PrefixVisitor<'a> {
 enum PrefixTarget<'a> {
     Layout(&'a mut Vec<Segment>),
     Read(&'a mut dyn Read),
+    Fill(&'a mut Vec<FileRegion>),
 }
 
 impl PrefixVisitor<'_> {
@@ -127,6 +247,11 @@ impl PrefixVisitor<'_> {
             "prefix region exceeds its tensor"
         );
         let view = store.view(first * width, &[rows, width])?;
+        let tail = skip
+            .checked_mul(width)
+            .and_then(|n| n.checked_mul(store.dtype().size()))
+            .ok_or_else(|| anyhow::anyhow!("prefix tail size overflow"))?
+            as u64;
         match &mut self.target {
             PrefixTarget::Layout(out) => {
                 anyhow::ensure!(skip == 0, "a prefix writer cannot skip rows");
@@ -135,11 +260,6 @@ impl PrefixVisitor<'_> {
             PrefixTarget::Read(r) => {
                 view.fill_from(*r)?;
                 if skip != 0 {
-                    let tail = skip
-                        .checked_mul(width)
-                        .and_then(|n| n.checked_mul(store.dtype().size()))
-                        .ok_or_else(|| anyhow::anyhow!("prefix tail size overflow"))?
-                        as u64;
                     let skipped =
                         std::io::copy(&mut r.take(tail), &mut std::io::sink())?;
                     anyhow::ensure!(
@@ -149,6 +269,10 @@ impl PrefixVisitor<'_> {
                     );
                 }
             }
+            PrefixTarget::Fill(out) => out.push(FileRegion {
+                dst: HostRangeMut { ptr: view.unzeroed_ptr(), len: view.byte_len() },
+                skip: tail,
+            }),
         }
         Ok(())
     }
@@ -180,7 +304,6 @@ pub unsafe fn write_layout(
     w: &mut dyn std::io::Write,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<()> {
-    const PIECE: usize = 8 << 20;
     for segment in segments {
         let bytes: &[u8] = match segment {
             Segment::Bytes(bytes) => bytes,
@@ -413,6 +536,26 @@ pub trait DecodeStateApi: Sized {
         let mut visitor = PrefixVisitor { target: PrefixTarget::Read(r) };
         self.visit_prefix(tokens, written, &mut visitor)?;
         expect_layout_end(r, "prefix")
+    }
+
+    /// [`Self::read_prefix`] as a list of where each region of the file
+    /// goes, for [`new_state_to_fill`]. Grows the capacity as needed; the
+    /// addresses hold until the state grows again or is dropped.
+    fn prefix_fill(
+        &mut self,
+        ctx: &MetalContext,
+        written: usize,
+        tokens: usize,
+    ) -> Result<Vec<FileRegion>> {
+        anyhow::ensure!(
+            tokens <= written,
+            "prefix of {tokens} tokens from a layout of {written}"
+        );
+        self.ensure_capacity(ctx, tokens)?;
+        let mut out = Vec::new();
+        let mut visitor = PrefixVisitor { target: PrefixTarget::Fill(&mut out) };
+        self.visit_prefix(tokens, written, &mut visitor)?;
+        Ok(out)
     }
 }
 

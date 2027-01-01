@@ -250,6 +250,7 @@ fn prepare(template: &str, thinking: bool, fields: Value) -> Result<Prepared> {
         thinking,
         reasoning_effort: None,
         thinking_controls: ThinkingDefaults::default(),
+        tool_loop_max_repeats: 0,
     };
     let images = ImagePolicy::unavailable("none");
     prepare_chat(request, &tokenizer(template), &defaults, 4096, &images, &grammars())

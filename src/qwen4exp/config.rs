@@ -1099,13 +1099,15 @@ impl Qwen4ExpConfig {
         Ok(())
     }
 
-    /// The kernels are written for Qwen3.8-Flash-Next and Qwen4-35B-A3B's
-    /// shapes; refuse anything else loudly rather than run subtly wrong.
+    /// The kernels are written for Qwen3.8-Flash-Next, Qwen4-35B-A3B, and
+    /// 48-layer hidden_size=2048 checkpoints (e.g. Agnes-3.1-Flash); refuse
+    /// anything else loudly rather than run subtly wrong.
     ///
-    /// The expert count of Qwen4-35B-A3B is the one dimension that may shrink:
-    /// REAP removes whole experts and keeps every other shape, and the router,
-    /// grouping and expert-cache kernels take the count as a parameter. It may
-    /// be anything from the experts one token uses to the published 256.
+    /// The expert count of the hidden_size=2048 shape is the one dimension
+    /// that may shrink: REAP removes whole experts and keeps every other
+    /// shape, and the router, grouping and expert-cache kernels take the count
+    /// as a parameter. It may be anything from the experts one token uses to
+    /// the published 256.
     pub(super) fn validate_flash_next(&self) -> Result<()> {
         let layer_pattern = self.layer_types.iter().enumerate().all(|(i, ty)| {
             *ty == if i % 4 == 3 {
@@ -1124,7 +1126,7 @@ impl Qwen4ExpConfig {
             && self.linear_num_value_heads == 48
             && self.hc_lowrank == 320;
         let is_qwen4_35b = self.hidden_size == 2048
-            && (1..=40).contains(&self.num_hidden_layers)
+            && (1..=48).contains(&self.num_hidden_layers)
             && self.num_experts_per_tok == 8
             && (self.num_experts_per_tok..=256).contains(&self.num_experts)
             && self.moe_intermediate_size == 512

@@ -163,12 +163,13 @@ fn memory_options_the_configuration_cannot_honour_fail_the_start() {
     const GB: usize = 1 << 30;
     let check =
         |f, small, bytes, batch| check_memory_options(f, small, bytes, batch, None);
-    use KvFormat::{Bf16, Nvfp4, Q8};
+    use KvFormat::{Bf16, Nvfp4, Nvfp4H, Q8};
     // Small-machine mode.
     assert!(check(Q8, true, None, None).is_ok());
     assert!(check(Q8, true, Some(GB), Some(1)).is_ok());
     assert!(check(Nvfp4, true, None, None).is_ok());
     assert!(check(Nvfp4, true, Some(GB), Some(1)).is_ok());
+    assert!(check(Nvfp4H, true, Some(GB), Some(1)).is_ok());
     assert!(check(Bf16, true, None, None).is_err());
     assert!(check(Q8, true, None, Some(2)).is_err());
     // Qwen4 supplies its own cache floor even when experts stream. Passing
@@ -961,7 +962,6 @@ fn the_settings_views_computed_defaults_never_fail_the_start() {
 fn api_request(method: &str, headers: &[(&str, &str)]) -> http::Request {
     http::Request {
         method: method.to_owned(),
-        http11: true,
         path: "/v1/chat/completions".to_owned(),
         headers: headers
             .iter()
@@ -1634,6 +1634,7 @@ fn decode_checkpoint_interval_uses_64_token_blocks_by_default_and_honors_explici
         image_min_pixels: 0,
         disk_cache_dir: None,
         disk_cache_bytes: 0,
+        disk_cache_daily_writes: 0,
         disk_cache_ttl_secs: 0,
         durable_min_tokens: 0,
         decode_checkpoint_tokens: tokens,
@@ -1641,6 +1642,7 @@ fn decode_checkpoint_interval_uses_64_token_blocks_by_default_and_honors_explici
         thinking: false,
         reasoning_effort: None,
         thinking_controls: api::ThinkingDefaults::default(),
+        tool_loop_max_repeats: 0,
         thinking_texts: None,
         queue: 4,
         max_batch: None,
@@ -1740,4 +1742,70 @@ fn dashboard_decode_checkpoint_default_shows_prefix_block_size_when_omitted() {
     assert_eq!(explicit.flag_value, Some(SettingValue::Int(512)));
     assert_eq!(explicit.value, Some(SettingValue::Int(512)));
     assert_eq!(explicit.source, SettingSource::Flag);
+}
+
+/// What [`pump`] writes for a scripted run of the engine's messages, where a
+/// timeout stands for a silent interval.
+fn pumped(script: Vec<Result<Out, RecvTimeoutError>>, events: bool) -> Vec<String> {
+    let mut script = script.into_iter();
+    let mut written = Vec::new();
+    pump(
+        || script.next().expect("the response ended"),
+        |bytes| {
+            written.push(String::from_utf8(bytes.to_vec())?);
+            Ok(())
+        },
+        events,
+    )
+    .expect("written");
+    written
+}
+
+#[test]
+fn a_silent_event_stream_gets_comments_until_it_ends() {
+    let script = || {
+        vec![
+            Ok(Out::Body(b"data: 1\n\n".to_vec())),
+            Err(RecvTimeoutError::Timeout),
+            Err(RecvTimeoutError::Timeout),
+            Ok(Out::Body(b"data: 2\n\n".to_vec())),
+            Ok(Out::End),
+        ]
+    };
+    assert_eq!(
+        pumped(script(), true),
+        ["data: 1\n\n", ": keepalive\n\n", ": keepalive\n\n", "data: 2\n\n"]
+    );
+    assert_eq!(pumped(script(), false), ["data: 1\n\n", "data: 2\n\n"], "a JSON body");
+}
+
+#[test]
+fn a_failed_keepalive_ends_the_relay() {
+    let gone = pump(
+        || Err(RecvTimeoutError::Timeout),
+        |_| Err(anyhow::anyhow!("the client left")),
+        true,
+    );
+    assert!(gone.is_err());
+}
+
+#[test]
+fn a_client_too_far_behind_is_cancelled_and_reads_no_gap() {
+    let (tx, rx) = mpsc::sync_channel(2);
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let sink = Sink { tx, cancelled, started: true, lineage: None };
+    let received = |rx: &Receiver<Out>| match rx.try_recv() {
+        Ok(Out::Body(bytes)) => Some(bytes),
+        _ => None,
+    };
+    sink.send(vec![1]);
+    sink.send(vec![2]);
+    assert!(!sink.cancelled(), "a full queue is still in time");
+    sink.send(vec![3]);
+    assert!(sink.cancelled());
+    // Room again, but the third message is lost: nothing may follow it.
+    assert_eq!(received(&rx), Some(vec![1]));
+    sink.send(vec![4]);
+    assert_eq!(received(&rx), Some(vec![2]));
+    assert_eq!(received(&rx), None);
 }

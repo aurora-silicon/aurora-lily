@@ -594,6 +594,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lily-ane-ffi"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "libc",
+ "lily-ane",
+]
+
+[[package]]
 name = "lily-gguf-tables"
 version = "0.1.0"
 

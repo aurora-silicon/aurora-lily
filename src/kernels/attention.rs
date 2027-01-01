@@ -2,8 +2,8 @@
 
 use anyhow::{Result, ensure};
 
-use crate::kernels::{MROPE_SECTION, Pos, Rope, u32_bytes};
-use crate::metal::{ComputePass, Grid, MetalContext, MslVersion, Param};
+use crate::kernels::{MROPE_SECTION, Pos, Rope, kv_nvfp4h, u32_bytes};
+use crate::metal::{ComputePass, GpuBuffer, Grid, MetalContext, MslVersion, Param};
 use crate::tensor::{DType, Tensor};
 
 #[cfg(target_os = "linux")]
@@ -366,6 +366,10 @@ pub enum KvFormat {
     /// values: 9 bytes per 16 values (0.5625 B/val, ~1.9x smaller than q8,
     /// ~3.6x smaller than bf16), matching Qwen4's native QAT KV format.
     Nvfp4,
+    /// [`Self::Nvfp4`] with the key mean taken out, rows Hadamard-rotated,
+    /// and the first and newest rows also in bf16
+    /// ([`crate::kernels::kv_nvfp4h`]). Qwen4 only.
+    Nvfp4H,
 }
 
 impl KvFormat {
@@ -375,7 +379,15 @@ impl KvFormat {
             Self::Bf16 => d * DType::BF16.size(),
             Self::Q8 => d * DType::I8.size() + d / KV_Q8_GROUP * DType::F16.size(),
             Self::Q4 => d / 2 + 2 * (d / KV_Q4_GROUP) * DType::F16.size(),
-            Self::Nvfp4 => d / 2 + d / KV_NVFP4_GROUP,
+            Self::Nvfp4 | Self::Nvfp4H => d / 2 + d / KV_NVFP4_GROUP,
+        }
+    }
+
+    /// Bytes one cache of `heads` K/V heads takes whatever its capacity.
+    pub fn fixed_bytes(self, heads: usize) -> usize {
+        match self {
+            Self::Nvfp4H => kv_nvfp4h::side_bytes(heads),
+            Self::Bf16 | Self::Q8 | Self::Q4 | Self::Nvfp4 => 0,
         }
     }
 
@@ -386,6 +398,7 @@ impl KvFormat {
             Self::Q8 => "q8",
             Self::Q4 => "q4",
             Self::Nvfp4 => "nvfp4",
+            Self::Nvfp4H => "nvfp4h",
         }
     }
 }
@@ -399,9 +412,10 @@ impl std::str::FromStr for KvFormat {
             "q8" => Ok(Self::Q8),
             "q4" => Ok(Self::Q4),
             "nvfp4" => Ok(Self::Nvfp4),
+            "nvfp4h" => Ok(Self::Nvfp4H),
             other => {
                 anyhow::bail!(
-                    "unknown KV cache format {other:?} (bf16, q8, q4, or nvfp4)"
+                    "unknown KV cache format {other:?} (bf16, q8, q4, nvfp4, or nvfp4h)"
                 )
             }
         }
@@ -611,6 +625,8 @@ pub fn nvfp4_dequantize_block_bf16(
 pub struct KvCache {
     pub values: Tensor,
     pub scales: Option<Tensor>,
+    /// The side store of [`KvFormat::Nvfp4H`].
+    pub side: Option<Box<Tensor>>,
 }
 
 impl KvCache {
@@ -625,6 +641,7 @@ impl KvCache {
             KvFormat::Bf16 => Self {
                 values: Tensor::zeros(ctx, &[heads, capacity, d], DType::BF16)?,
                 scales: None,
+                side: None,
             },
             KvFormat::Q8 => {
                 ensure!(
@@ -638,6 +655,7 @@ impl KvCache {
                         &[heads, capacity, d / KV_Q8_GROUP],
                         DType::F16,
                     )?),
+                    side: None,
                 }
             }
             KvFormat::Q4 => {
@@ -652,9 +670,10 @@ impl KvCache {
                         &[heads, capacity, 2 * (d / KV_Q4_GROUP)],
                         DType::F16,
                     )?),
+                    side: None,
                 }
             }
-            KvFormat::Nvfp4 => {
+            KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
                 ensure!(
                     d.is_multiple_of(KV_NVFP4_GROUP),
                     "an nvfp4 cache needs a head dim divisible by {KV_NVFP4_GROUP}, not {d}"
@@ -666,14 +685,28 @@ impl KvCache {
                         &[heads, capacity, d / KV_NVFP4_GROUP],
                         DType::I8,
                     )?),
+                    side: (format == KvFormat::Nvfp4H)
+                        .then(|| kv_nvfp4h::side_zeros(ctx, heads, d).map(Box::new))
+                        .transpose()?,
                 }
             }
         })
     }
 
+    /// Makes this the K cache of keys with RoPE over `rot` dims, which the
+    /// key mean of [`KvFormat::Nvfp4H`] needs. The other formats ignore it.
+    pub fn for_keys(self, rot: usize, theta: f32) -> Result<Self> {
+        if let Some(side) = &self.side {
+            kv_nvfp4h::side_set_rope(side, rot, theta)?;
+        }
+        Ok(self)
+    }
+
     /// The tensors holding the cache, values first.
     pub fn tensors(&self) -> impl Iterator<Item = &Tensor> {
-        std::iter::once(&self.values).chain(self.scales.as_ref())
+        std::iter::once(&self.values)
+            .chain(self.scales.as_ref())
+            .chain(self.side.as_deref())
     }
 
     pub fn bytes(&self) -> usize {
@@ -682,7 +715,11 @@ impl KvCache {
 
     /// The borrowed form the kernels take.
     pub fn kv(&self) -> Kv<'_> {
-        Kv { values: &self.values, scales: self.scales.as_ref() }
+        Kv {
+            values: &self.values,
+            scales: self.scales.as_ref(),
+            side: self.side.as_deref(),
+        }
     }
 }
 
@@ -693,11 +730,12 @@ impl KvCache {
 pub struct Kv<'t> {
     pub values: &'t Tensor,
     pub scales: Option<&'t Tensor>,
+    pub side: Option<&'t Tensor>,
 }
 
 impl<'t> From<&'t Tensor> for Kv<'t> {
     fn from(values: &'t Tensor) -> Self {
-        Self { values, scales: None }
+        Self { values, scales: None, side: None }
     }
 }
 
@@ -728,6 +766,11 @@ impl<'t> Kv<'t> {
         ensure!(self.values.shape().len() == 3, "a K/V cache is [KVH, capacity, D]");
         let s = self.values.shape();
         let (heads, capacity, cols) = (s[0], s[1], s[2]);
+        ensure!(
+            self.side.is_none()
+                || self.scales.is_some_and(|scales| scales.dtype() == DType::I8),
+            "a side store on a cache that is not nvfp4h"
+        );
         match (self.values.dtype(), self.scales) {
             (DType::BF16, None) => Ok(KvFormat::Bf16),
             (DType::I8, Some(scales)) if scales.dtype() == DType::F16 => {
@@ -761,7 +804,13 @@ impl<'t> Kv<'t> {
                     scales.shape(),
                     self.values.shape()
                 );
-                Ok(KvFormat::Nvfp4)
+                match self.side {
+                    Some(side) => {
+                        kv_nvfp4h::check_side(side, heads, d)?;
+                        Ok(KvFormat::Nvfp4H)
+                    }
+                    None => Ok(KvFormat::Nvfp4),
+                }
             }
             (dtype, scales) => anyhow::bail!(
                 "not a K/V cache: {dtype:?} values with{} scales",
@@ -782,6 +831,19 @@ impl<'t> Kv<'t> {
 
     pub(crate) fn scales(&self) -> Result<&'t Tensor> {
         self.scales.ok_or_else(|| anyhow::anyhow!("a q8 cache without scales"))
+    }
+
+    pub(crate) fn side(&self) -> Result<&'t Tensor> {
+        self.side
+            .ok_or_else(|| anyhow::anyhow!("an nvfp4h cache without its side store"))
+    }
+
+    /// The side stores of a K/V pair as the kernels bind them: none, or both.
+    pub(crate) fn side_bindings<'k>(
+        k: &Kv<'k>,
+        v: &Kv<'k>,
+    ) -> impl Iterator<Item = (&'k GpuBuffer, usize)> {
+        [k.side, v.side].into_iter().flatten().map(Tensor::binding)
     }
 }
 
@@ -1010,6 +1072,7 @@ pub fn scatter_kv<'t, 'c>(
                 grid,
             )
         }
+        KvFormat::Nvfp4H => kv_nvfp4h::scatter(ctx, pass, cache, rows, base_pos),
     }
 }
 
@@ -1162,6 +1225,18 @@ pub fn k_norm_rope_scatter_decode<'c>(
                 grid,
             )
         }
+        KvFormat::Nvfp4H => kv_nvfp4h::k_norm_rope_scatter(
+            ctx,
+            pass,
+            k,
+            w,
+            cache,
+            rot,
+            pos.into(),
+            theta,
+            eps,
+            Rope::delta_i32(rope_delta)?,
+        ),
     }
 }
 
@@ -1327,6 +1402,9 @@ pub fn k_norm_rope_scatter_rows<'t, 'c>(
                 grid,
             )
         }
+        KvFormat::Nvfp4H => kv_nvfp4h::k_norm_rope_scatter(
+            ctx, pass, k, w, cache, rot, pos, theta, eps, delta,
+        ),
     }
 }
 
@@ -1399,7 +1477,6 @@ pub fn attn_qkv_qsa_prep_q8<'t, 'c>(
     );
     ensure!(idx_qk.numel() == m * (n_idx + 1) * idx_d, "idx_qk size mismatch");
     ensure!(idx_q_out.numel() == m * n_idx * idx_d, "idx_q_out size mismatch");
-    ensure!(idx_keys.numel() >= (pos.max + m) * idx_d, "idx_keys cache too small");
     for tensor in [
         qg, q_norm, q_out, gate_out, k_new, k_norm, v_new, idx_qk, idx_q_norm,
         idx_q_out, idx_keys,
@@ -1408,6 +1485,8 @@ pub fn attn_qkv_qsa_prep_q8<'t, 'c>(
             return Ok(false);
         }
     }
+    ensure!(idx_keys.shape().last() == Some(&idx_d), "idx_keys row size mismatch");
+    let ring_mask = crate::kernels::qsa::raw_key_mask(idx_keys, m)?;
     let pipeline = ctx.pipeline("attn_qkv_qsa_prep_q8", SOURCE, MslVersion::V3_1)?;
     let groups_x = nq + 2 * nkv + n_idx + 1;
     pass.dispatch_with(
@@ -1441,6 +1520,7 @@ pub fn attn_qkv_qsa_prep_q8<'t, 'c>(
             Param::U32(nq as u32),
             Param::U32(nkv as u32),
             Param::U32(n_idx as u32),
+            Param::U32(ring_mask),
         ],
         Grid::Threadgroups { groups: (groups_x, m, 1), threadgroup: (256, 1, 1) },
     )?;
@@ -2187,16 +2267,18 @@ fn sdpa_rows_split_quant_inner<'t, 'c>(
             .ok_or_else(|| anyhow::anyhow!("{kernel_name} v cache missing scales"))?,
     );
     let tiles = ctx.pipeline(kernel_name, SOURCE, MslVersion::V3_1)?;
+    let mut buffers = vec![
+        q.binding(),
+        k_kv.values.binding(),
+        ks.binding(),
+        v_kv.values.binding(),
+        vs.binding(),
+        scratch.binding(),
+    ];
+    buffers.extend(Kv::side_bindings(&k_kv, &v_kv));
     pass.dispatch_with(
         &tiles,
-        &[
-            q.binding(),
-            k_kv.values.binding(),
-            ks.binding(),
-            v_kv.values.binding(),
-            vs.binding(),
-            scratch.binding(),
-        ],
+        &buffers,
         &[
             Param::U32(max_seq as u32),
             base_len.param(),
@@ -2355,6 +2437,38 @@ pub fn sdpa_rows_split_nvfp4_bf16_gated<'t, 'c>(
     )
 }
 
+/// [`sdpa_rows_split_nvfp4`] over [`KvFormat::Nvfp4H`] caches, with Qwen4's
+/// BF16 output gate folded into the combine when `gate` is given.
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub fn sdpa_rows_split_nvfp4h<'t, 'c>(
+    ctx: &MetalContext,
+    pass: &ComputePass<'_>,
+    q: &Tensor,
+    k_cache: impl Into<Kv<'c>>,
+    v_cache: impl Into<Kv<'c>>,
+    gate: Option<&Tensor>,
+    out: &Tensor,
+    base_len: impl Into<Pos<'t>>,
+    scale: f32,
+    scratch: &Tensor,
+) -> Result<()> {
+    sdpa_rows_split_quant_inner(
+        ctx,
+        pass,
+        q,
+        k_cache.into(),
+        v_cache.into(),
+        gate,
+        out,
+        base_len.into(),
+        scale,
+        scratch,
+        KvFormat::Nvfp4H,
+        "sdpa_rows_split_nvfp4h",
+    )
+}
+
 /// Non-matrix-unit split-K causal attention over affine Q4 block-32 KV caches
 /// for small batches (`1..=SDPA_ROWS_SPLIT_MAX_ROWS`, `D = 256`). Vulkan only.
 #[cfg(target_os = "linux")]
@@ -2484,7 +2598,7 @@ fn sdpa_decode_inner<'c>(
             split_scratch,
         );
     }
-    if format == KvFormat::Nvfp4 {
+    if matches!(format, KvFormat::Nvfp4 | KvFormat::Nvfp4H) {
         return sdpa_decode_nvfp4(
             ctx,
             pass,
@@ -2701,7 +2815,7 @@ pub fn sdpa_decode_split64<'c>(
         );
     }
     // A q8/nvfp4 cache (Qwen3.8/Qwen4's) takes its quantized kernel at 64 keys a split.
-    if matches!(format, KvFormat::Q8 | KvFormat::Nvfp4)
+    if matches!(format, KvFormat::Q8 | KvFormat::Nvfp4 | KvFormat::Nvfp4H)
         && len > SDPA_SPLIT64
         && fits
         && d == 256
@@ -2710,6 +2824,7 @@ pub fn sdpa_decode_split64<'c>(
         let kernel = match format {
             KvFormat::Q8 => "sdpa_decode_split64_q8",
             KvFormat::Nvfp4 => "sdpa_decode_split64_nvfp4",
+            KvFormat::Nvfp4H => "sdpa_decode_split64_nvfp4h",
             KvFormat::Bf16 | KvFormat::Q4 => unreachable!(),
         };
         return sdpa_decode_q8_split(
@@ -2816,20 +2931,24 @@ fn sdpa_decode_q8_gated_rows(
             (KvFormat::Q4, false) => "sdpa_verify_single_q4_gate",
             (KvFormat::Nvfp4, true) => "sdpa_decode_single_nvfp4_gate",
             (KvFormat::Nvfp4, false) => "sdpa_verify_single_nvfp4_gate",
+            (KvFormat::Nvfp4H, true) => "sdpa_decode_single_nvfp4h_gate",
+            (KvFormat::Nvfp4H, false) => "sdpa_verify_single_nvfp4h_gate",
             (KvFormat::Bf16, _) => anyhow::bail!("expected quantized KV cache"),
         };
         let p = ctx.pipeline(name, SOURCE, MslVersion::V3_1)?;
+        let mut buffers = vec![
+            q.binding(),
+            k.values.binding(),
+            k.scales()?.binding(),
+            v.values.binding(),
+            v.scales()?.binding(),
+            gate.binding(),
+            gated_out.binding(),
+        ];
+        buffers.extend(Kv::side_bindings(&k, &v));
         return pass.dispatch_at(
             &p,
-            &[
-                q.binding(),
-                k.values.binding(),
-                k.scales()?.binding(),
-                v.values.binding(),
-                v.scales()?.binding(),
-                gate.binding(),
-                gated_out.binding(),
-            ],
+            &buffers,
             &[
                 &u32_bytes(d),
                 &u32_bytes(max_seq),
@@ -2867,6 +2986,8 @@ fn sdpa_decode_q8_gated_rows(
         (KvFormat::Q4, true) => unreachable!("handled above"),
         (KvFormat::Nvfp4, true) => "sdpa_decode_split64_nvfp4",
         (KvFormat::Nvfp4, false) => "sdpa_verify_split64_nvfp4",
+        (KvFormat::Nvfp4H, true) => "sdpa_decode_split64_nvfp4h",
+        (KvFormat::Nvfp4H, false) => "sdpa_verify_split64_nvfp4h",
         (KvFormat::Bf16, _) => anyhow::bail!("expected quantized KV cache"),
     };
     sdpa_decode_q8_split_inner(
@@ -2930,12 +3051,14 @@ pub fn sdpa_verify_q8_gated<'c>(
     let (kvh, max_seq, d) = k.shape();
     let format = Kv::pair_format(&k, &v)?;
     ensure!(
-        matches!(format, KvFormat::Q8 | KvFormat::Nvfp4 | KvFormat::Q4)
-            && (d == 256
-                || (format == KvFormat::Q4
-                    && d > 0
-                    && d <= 256
-                    && d.is_multiple_of(KV_Q4_GROUP))),
+        matches!(
+            format,
+            KvFormat::Q8 | KvFormat::Nvfp4 | KvFormat::Nvfp4H | KvFormat::Q4
+        ) && (d == 256
+            || (format == KvFormat::Q4
+                && d > 0
+                && d <= 256
+                && d.is_multiple_of(KV_Q4_GROUP))),
         "expected Q8/NVFP4 (D=256) or Q4 (D<=256, multiple of {KV_Q4_GROUP}) KV"
     );
     ensure!(q.shape().len() == 3 && q.shape()[2] == d, "expected [M, NQ, D]");
@@ -3043,7 +3166,7 @@ pub fn sdpa_decode_split64_bf16_gated<'c>(
                 split_scratch,
             );
         }
-        if matches!(format, KvFormat::Q8 | KvFormat::Nvfp4)
+        if matches!(format, KvFormat::Q8 | KvFormat::Nvfp4 | KvFormat::Nvfp4H)
             && d == 256
             && len < GQA_FOLD_MIN_CONTEXT
             && (len <= SDPA_SPLIT || fits)
@@ -3797,7 +3920,11 @@ fn sdpa_decode_nvfp4(
         scale,
         split_scratch,
         SDPA_SPLIT,
-        "sdpa_decode_split_nvfp4",
+        if k.side.is_some() {
+            "sdpa_decode_split_nvfp4h"
+        } else {
+            "sdpa_decode_split_nvfp4"
+        },
     )
 }
 
@@ -4025,17 +4152,19 @@ fn sdpa_decode_q8_split_inner(
         "split stats scratch too small"
     );
     let stage1 = ctx.pipeline(kernel, SOURCE, MslVersion::V3_1)?;
+    let mut buffers = vec![
+        q.binding(),
+        k.values.binding(),
+        k.scales()?.binding(),
+        v.values.binding(),
+        v.scales()?.binding(),
+        partials.binding(),
+        stats.binding(),
+    ];
+    buffers.extend(Kv::side_bindings(&k, &v));
     pass.dispatch_at(
         &stage1,
-        &[
-            q.binding(),
-            k.values.binding(),
-            k.scales()?.binding(),
-            v.values.binding(),
-            v.scales()?.binding(),
-            partials.binding(),
-            stats.binding(),
-        ],
+        &buffers,
         &[
             &u32_bytes(d),
             &u32_bytes(max_seq),

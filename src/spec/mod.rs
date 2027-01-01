@@ -23,7 +23,7 @@ pub use accept::{
 pub use control::{
     AcceptanceTracker, AdaptiveDepth, AdaptiveDraftBudget, ContextCopy, DraftPolicy,
     DrafterKind, HybridDrafter, MAX_COPY, NARROW_COPY, SUFFIX_ENTER_MATCH,
-    SUFFIX_MAX_MATCH, VerifiedPrefix, adaptive_depth_env, context_copy_env,
+    SUFFIX_MAX_MATCH, TextCodec, VerifiedPrefix, adaptive_depth_env, context_copy_env,
     dflash2_hybrid_env, draft_gate_env, gate_dflash2_proposals,
     gate_dflash2_proposals_with_cost, gate_mtp_proposals, kept_rows, narrow_head_env,
     parse_env_bool_default_on, trace_spec_env, tree_enabled_env, tree_min_logp_env,

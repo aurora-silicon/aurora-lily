@@ -333,3 +333,86 @@ fn linear_kv_session_continues_after_growth_failed_partway() -> Result<()> {
     assert!(observe(&ctx, &fork)? == want, "after a fork");
     Ok(())
 }
+
+/// Whatever happened to the drafter section of a Glimmer session on disk, the
+/// target's own state comes back, and the drafter starts without context.
+#[test]
+fn glimmer_resumes_from_disk_with_or_without_its_drafter() -> Result<()> {
+    use crate::dflash2::{DFlash2Config, DFlash2State};
+    use crate::graph_ir::glimmer_exec::GlimmerGraphSnapshot;
+
+    let ctx = MetalContext::new()?;
+    let cfg = DFlash2Config::disk_test();
+    let slots = cfg.ring_slots + 24;
+    let plans = [LayerStatePlan::RowMajorRingKv {
+        kv_dim: 8,
+        dtype: DType::F16,
+        window: 4,
+        ring_slots: 8,
+    }];
+    let core = || UnifiedState::new(&ctx, &plans, 16, 64, false);
+    let pos = 11;
+    let written = |layout: Result<Vec<Segment>>| -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        // SAFETY: the states outlive the call and the GPU is idle on them.
+        unsafe { crate::engine::write_layout(&layout?, &mut out, None) }?;
+        Ok(out)
+    };
+
+    let saved_core = core()?;
+    let LayerStateSlot::RowMajorRingKv { k, v, .. } = &saved_core.slots()[0] else {
+        unreachable!()
+    };
+    for (t, seed) in [(k, 1), (v, 2)] {
+        let rows: Vec<u8> = (0..t.byte_len()).map(|i| (i * 5 + seed) as u8).collect();
+        t.write_bytes(&rows)?;
+    }
+    let draft = DFlash2State::disk_test(&ctx, &cfg)?;
+    let mut saved = GlimmerGraphState::from_parts(saved_core, Some(draft));
+    saved.advance(pos);
+    let file = written(saved.live_layout())?;
+    assert_eq!(file, written(saved.snapshot(&ctx)?.layout())?);
+    let target = written(saved.core.live_layout())?;
+    assert!(file.starts_with(&target) && file.len() > target.len());
+    let context = saved.draft().expect("drafter").context_rows(pos);
+
+    let mut damaged = file.clone();
+    *damaged.last_mut().expect("rows") ^= 1;
+    let truncated = &file[..file.len() - 1];
+    for (what, bytes, drafts) in [
+        ("whole", &file[..], true),
+        ("damaged", &damaged, false),
+        ("truncated", truncated, false),
+        ("written without a drafter", &target, false),
+    ] {
+        let mut r = bytes;
+        let snapshot =
+            GlimmerGraphSnapshot::read(&ctx, &plans, 64, Some((&cfg, slots)), &mut r)?;
+        assert_eq!(snapshot.pos(), pos, "{what}");
+        // A recycled state, with the context of another session.
+        let draft = DFlash2State::disk_test(&ctx, &cfg)?;
+        let mut state = GlimmerGraphState::from_parts(core()?, Some(draft));
+        state.restore(&ctx, &snapshot)?;
+        assert_eq!(written(state.core.live_layout())?, target, "{what}");
+        let rows = state.draft().expect("drafter").context_rows(pos);
+        if drafts {
+            assert_eq!(rows, context, "{what}");
+        } else {
+            assert!(rows.iter().flatten().all(|&b| b == 0), "{what}: stale context");
+        }
+    }
+
+    // The same file in a load without a drafter.
+    let snapshot = GlimmerGraphSnapshot::read(&ctx, &plans, 64, None, &mut &file[..])?;
+    let mut state = GlimmerGraphState::from_core(core()?);
+    state.restore(&ctx, &snapshot)?;
+    assert_eq!(written(state.live_layout())?, target);
+    // Damage to the target's own state stays an error.
+    let cut = &file[..target.len() - 1];
+    for draft in [None, Some((&cfg, slots))] {
+        assert!(
+            GlimmerGraphSnapshot::read(&ctx, &plans, 64, draft, &mut &cut[..]).is_err()
+        );
+    }
+    Ok(())
+}

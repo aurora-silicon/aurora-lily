@@ -3,6 +3,7 @@ members = [
     ".",
     "crates/lily-shaders",
     "crates/lily-ane",
+    "crates/lily-ane-ffi",
     "crates/lily-gguf-tables",
     "crates/lily-serve",
 ]

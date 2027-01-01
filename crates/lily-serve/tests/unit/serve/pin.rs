@@ -155,6 +155,16 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether to skip a test that needs a pin to succeed: only a device with
+/// VK_EXT_pageable_device_local_memory can keep memory resident.
+fn skip_without_residency(ctx: &MetalContext) -> bool {
+    let skip = !ctx.can_keep_resident();
+    if skip {
+        eprintln!("skipped: the Vulkan device cannot keep memory resident");
+    }
+    skip
+}
+
 fn buffers(ctx: &MetalContext) -> Vec<Buffer> {
     // A few hundred MB in sizes like the weights', plus small ones that may
     // share pages.
@@ -211,6 +221,9 @@ fn page_ranges_cover_every_buffer_once_in_whole_pages() {
 fn pins_at_the_first_request_holds_then_releases_after_the_hold() {
     let _serial = serial();
     let ctx = MetalContext::new().expect("metal");
+    if skip_without_residency(&ctx) {
+        return;
+    }
     let bufs = buffers(&ctx);
     // The mirror the dashboard reads follows every change, lock-free.
     let mirror = Arc::new(AtomicBool::new(true));
@@ -261,6 +274,9 @@ fn pins_at_the_first_request_holds_then_releases_after_the_hold() {
 fn the_pin_keeps_its_buffers_alive_and_unlocks_before_releasing_them() {
     let _serial = serial();
     let ctx = MetalContext::new().expect("metal");
+    if skip_without_residency(&ctx) {
+        return;
+    }
     let bufs = buffers(&ctx);
     let first = bufs[0].contents().as_ptr() as usize;
     let handles: Vec<_> = bufs.iter().map(std::rc::Rc::downgrade).collect();
@@ -294,6 +310,9 @@ fn the_pin_keeps_its_buffers_alive_and_unlocks_before_releasing_them() {
 fn a_warning_between_requests_releases_the_pin_and_blocks_repinning_until_normal() {
     let _serial = serial();
     let ctx = MetalContext::new().expect("metal");
+    if skip_without_residency(&ctx) {
+        return;
+    }
     let bufs = buffers(&ctx);
     PRESSURE.store(1, Ordering::SeqCst);
     let mut pin =
@@ -332,6 +351,9 @@ fn wait_for(done: impl Fn() -> bool) {
 fn a_warning_during_a_request_releases_the_pin_when_the_request_ends() {
     let _serial = serial();
     let ctx = MetalContext::new().expect("metal");
+    if skip_without_residency(&ctx) {
+        return;
+    }
     let bufs = buffers(&ctx);
     PRESSURE.store(1, Ordering::SeqCst);
     let mut pin =
@@ -360,6 +382,9 @@ fn a_warning_during_a_request_releases_the_pin_when_the_request_ends() {
 fn critical_releases_the_pin_mid_request() {
     let _serial = serial();
     let ctx = MetalContext::new().expect("metal");
+    if skip_without_residency(&ctx) {
+        return;
+    }
     let bufs = buffers(&ctx);
     PRESSURE.store(1, Ordering::SeqCst);
     let mut pin =
@@ -379,6 +404,9 @@ fn critical_releases_the_pin_mid_request() {
 fn a_warning_found_at_the_start_of_a_request_releases_before_it_runs() {
     let _serial = serial();
     let ctx = MetalContext::new().expect("metal");
+    if skip_without_residency(&ctx) {
+        return;
+    }
     let bufs = buffers(&ctx);
     PRESSURE.store(1, Ordering::SeqCst);
     let mut pin =
@@ -506,6 +534,9 @@ fn a_skipped_decision_never_pins() {
 fn a_failed_lock_unlocks_what_it_locked_and_waits_for_the_next_period() {
     let _serial = serial();
     let ctx = MetalContext::new().expect("metal");
+    if skip_without_residency(&ctx) {
+        return;
+    }
     let bufs = buffers(&ctx);
     let mut pin = WeightPin::new(bufs.clone(), PinDecision::Pin, 60, normal_pressure)
         .expect("pin");
@@ -583,8 +614,7 @@ fn kernel_kept_bytes() -> Option<u64> {
 fn the_kernel_keeps_pinned_memory_resident() {
     let _serial = serial();
     let ctx = MetalContext::new().expect("metal");
-    if !ctx.can_keep_resident() {
-        eprintln!("skipped: the Vulkan device cannot keep memory resident");
+    if skip_without_residency(&ctx) {
         return;
     }
     // The residency extension and the kernel's optional accounting

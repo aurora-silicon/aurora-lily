@@ -624,6 +624,7 @@ impl Gemma4GraphExec {
             softcap,
             swa_ring_slots,
             prefill_rows: PREFILL_CHUNK,
+            layer_group: 0,
             verify_max_rows,
             draft: loaded_draft,
             vision,
@@ -639,6 +640,16 @@ impl Gemma4GraphExec {
             #[cfg(target_os = "linux")]
             ane,
         };
+        // A layer-major prefill, for experts that miss their slots.
+        #[cfg(target_os = "linux")]
+        let runs_ane = model.ane.is_some();
+        #[cfg(not(target_os = "linux"))]
+        let runs_ane = false;
+        let mut group = layer_major::configured_group_rows();
+        if runs_ane || model.cfg.has_ple() {
+            group = 0;
+        }
+        let streams = layer_major::group_bytes(group, model.cfg.hidden);
         if let Some(store) = stream_store {
             let resident =
                 (ctx.current_allocated() + model.ane_non_vulkan_bytes()) as u64;
@@ -652,7 +663,7 @@ impl Gemma4GraphExec {
                 full_rows: PREFILL_CHUNK,
                 max_seq: options.session_context.map(|s| s.max_seq),
             };
-            let slots = slab.slots(
+            let mut slots = slab.slots(
                 &store,
                 &mut model,
                 |m, rows| {
@@ -672,6 +683,19 @@ impl Gemma4GraphExec {
                         )
                 },
             )?;
+            if store.slab_bytes(&slots) >= store.total_expert_bytes() {
+                group = 0;
+            } else if group > 0 && explicit_slots.is_none() {
+                // The streams come out of the planned slots, so the run width
+                // and the context stay what they were.
+                match layer_major::slots_beside_group(&store, &slots, streams) {
+                    Some(fewer) => {
+                        slots = fewer;
+                        model.layer_group = group;
+                    }
+                    None => group = 0,
+                }
+            }
             let target_ctx = options
                 .session_context
                 .map(|s| s.max_seq)
@@ -708,7 +732,7 @@ impl Gemma4GraphExec {
             model.attach_expert_cache(cache)?;
         }
         if let Some(limit) = model.memory_limit {
-            fit_with_ane_fallback(
+            let (_, allocated, context) = fit_with_ane_fallback(
                 &mut model,
                 "gemma4 ane",
                 |m| Self::fit_memory_limit(m, ctx, limit, checkpoints, "gemma4"),
@@ -722,6 +746,25 @@ impl Gemma4GraphExec {
                     false
                 },
             )?;
+            // Slots asked for by number stay as they are: the streams then
+            // take context, down to what the run width was chosen for.
+            if model.expert_cache.is_some() && group > 0 && model.layer_group == 0 {
+                match model.fit_context(limit, allocated + streams, checkpoints) {
+                    Ok(left) if left >= context.min(RUN_CONTEXT) => {
+                        model.layer_group = group;
+                        eprintln!(
+                            "gemma4: prompts run layer by layer in groups of {group} \
+                             tokens, {:.2} GB of them leave contexts of up to {left} tokens",
+                            streams as f64 / 1e9
+                        );
+                    }
+                    _ => {
+                        model.fit_context(limit, allocated, checkpoints)?;
+                    }
+                }
+            }
+        } else if model.expert_cache.is_some() {
+            model.layer_group = group;
         }
         Ok(model)
     }

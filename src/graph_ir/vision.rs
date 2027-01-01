@@ -15,7 +15,9 @@ use crate::embeddinggemma2::media::{
     AudioMelChunk, VisionInput as EmbeddingVisionInput,
 };
 use crate::embeddinggemma2::multimodal::MmProj;
-use crate::embeddinggemma2::vision::{MAX_VISION_PATCHES, VisionScratch};
+use crate::embeddinggemma2::vision::{
+    MAX_VISION_PATCHES, VisionScratch, largest_pass_patches,
+};
 use crate::engine::VisionTower;
 use crate::engine::media::{ImageEmbeds, MediaPayload, MediaSpan, PreparedMedia};
 use crate::glimmer::vision::GlimmerVision;
@@ -223,12 +225,17 @@ impl MultimodalTower {
     /// Encodes uncached multimodal items (images and/or audio clips) whose
     /// prompt spans extend past `reused`, returning `(span, f32_embeds)` pairs
     /// sorted by `span.start`.
+    ///
+    /// Gemma 4 keeps its encoder scratch in `scratch` for the next call when
+    /// `keep_scratch` is set. Otherwise the vision scratch is sized to these
+    /// images and all of it is freed before this returns, also on an error.
     pub(crate) fn encode_media(
         &self,
         ctx: &MetalContext,
         scratch: &mut MultimodalScratch,
         media: &[PreparedMedia],
         reused: usize,
+        keep_scratch: bool,
     ) -> Result<Vec<(MediaSpan, Vec<f32>)>> {
         let uncached: Vec<&PreparedMedia> = media
             .iter()
@@ -239,7 +246,13 @@ impl MultimodalTower {
         }
         match self {
             Self::Gemma4 { mmproj } => {
-                encode_gemma4_media(ctx, mmproj, scratch, &uncached)
+                let out =
+                    encode_gemma4_media(ctx, mmproj, scratch, &uncached, keep_scratch);
+                if !keep_scratch {
+                    // Both encoders wait for their passes and copy the rows out.
+                    *scratch = MultimodalScratch::new();
+                }
+                out
             }
             Self::Glimmer { vision } => encode_glimmer_media(ctx, vision, &uncached),
             Self::Qwen4 { .. } | Self::Inkling2 { .. } => {
@@ -409,6 +422,7 @@ fn encode_gemma4_vision(
     mmproj: &MmProj,
     scratch: &mut Option<VisionScratch>,
     inputs: &[&EmbeddingVisionInput],
+    keep_scratch: bool,
 ) -> Result<(Vec<f32>, usize)> {
     let vcfg =
         mmproj.cfg.vision.as_ref().context("loaded mmproj has no vision encoder")?;
@@ -416,7 +430,14 @@ fn encode_gemma4_vision(
         mmproj.vision.as_ref().context("loaded mmproj has no vision encoder")?;
     let v_sc = match scratch {
         Some(s) => s,
-        None => scratch.insert(tower.new_scratch(ctx, MAX_VISION_PATCHES.min(4096))?),
+        None => {
+            let patches = if keep_scratch {
+                MAX_VISION_PATCHES.min(4096)
+            } else {
+                largest_pass_patches(inputs, ctx.matrix_units())
+            };
+            scratch.insert(tower.new_scratch(ctx, patches)?)
+        }
     };
     let embeds = tower.encode_batch(ctx, v_sc, inputs)?;
     Ok((embeds, vcfg.proj_dim))
@@ -447,6 +468,7 @@ fn encode_gemma4_media(
     mmproj: &MmProj,
     scratch: &mut MultimodalScratch,
     media: &[&PreparedMedia],
+    keep_scratch: bool,
 ) -> Result<Vec<(MediaSpan, Vec<f32>)>> {
     let mut out: Vec<(MediaSpan, Vec<f32>)> = Vec::new();
     let mut img_indices: Vec<usize> = Vec::new();
@@ -458,8 +480,13 @@ fn encode_gemma4_media(
         }
     }
     if !img_refs.is_empty() {
-        let (all_embs, h) =
-            encode_gemma4_vision(ctx, mmproj, &mut scratch.gemma4_vision, &img_refs)?;
+        let (all_embs, h) = encode_gemma4_vision(
+            ctx,
+            mmproj,
+            &mut scratch.gemma4_vision,
+            &img_refs,
+            keep_scratch,
+        )?;
         let mut off = 0usize;
         for idx in img_indices {
             let span = *media[idx]
@@ -539,3 +566,7 @@ fn encode_glimmer_media(
     out.sort_by_key(|(sp, _)| sp.start);
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/graph_ir/vision_scratch.rs"]
+mod tests;

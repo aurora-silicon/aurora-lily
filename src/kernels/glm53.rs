@@ -311,7 +311,7 @@ fn gemv_r2_name(m: usize) -> Result<&'static str> {
 /// `1..=generic_gemv_max_rows(ty)`: the count is a compile-time constant of
 /// each kernel). IQ4_XS takes `m = 5..=8` only through `g16_gemv_iq4_xs_m*`
 /// on G13..G16 and chunks to `<= 4` rows elsewhere.
-fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
+pub(crate) fn gemv_name(ty: GgmlType, m: usize) -> Result<&'static str> {
     let names = generic_gemv_names(ty);
     if m > GEMV_MAX_ROWS {
         ensure!(m <= gemv_max_rows(ty), "GEMV of {m} rows over {ty:?}");
@@ -3686,7 +3686,7 @@ pub struct GemmLayout {
     pub y_batch: usize,
 }
 
-fn gemm_name(ty: GgmlType) -> Result<&'static str> {
+pub(crate) fn gemm_name(ty: GgmlType) -> Result<&'static str> {
     Ok(match ty {
         GgmlType::Q8_0 => "glm53_gemm_q8_0",
         GgmlType::Q4K => "glm53_gemm_q4_k",
@@ -3698,12 +3698,14 @@ fn gemm_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Q6K => "glm53_gemm_q6_k",
         GgmlType::Iq4Nl => "glm53_gemm_iq4_nl",
         GgmlType::Iq2S => "glm53_gemm_iq2_s",
+        GgmlType::Iq2Xxs => "glm53_gemm_iq2_xxs",
         GgmlType::Mxfp4 => "glm53_gemm_mxfp4",
         GgmlType::Nvfp4 => "glm53_gemm_nvfp4",
         GgmlType::Q1_0 => "glm53_gemm_q1_0",
         GgmlType::Q2_0 => "glm53_gemm_q2_0",
         GgmlType::Iq2Xs => "glm53_gemm_iq2_xs",
         GgmlType::Iq3Xxs => "glm53_gemm_iq3_xxs",
+        GgmlType::Iq3S => "glm53_gemm_iq3_s",
         GgmlType::Iq1S => "glm53_gemm_iq1_s",
         GgmlType::Iq1M => "glm53_gemm_iq1_m",
         GgmlType::Iq4Xs => "glm53_gemm_iq4_xs",
@@ -3875,7 +3877,7 @@ fn sgemm_m8_name(ty: GgmlType, small: bool) -> Option<&'static str> {
 
 /// The GEMM without matrix units (`sgemm.comp`: f32 operands, tiles of 64
 /// activation rows x 128 weight rows, 256 threads, K in 32-deep steps).
-fn sgemm_name(ty: GgmlType) -> Result<&'static str> {
+pub(crate) fn sgemm_name(ty: GgmlType) -> Result<&'static str> {
     Ok(match ty {
         GgmlType::Q8_0 => "sgemm_q8_0",
         GgmlType::Q4_0 => "sgemm_q4_0",
@@ -3891,6 +3893,7 @@ fn sgemm_name(ty: GgmlType) -> Result<&'static str> {
         GgmlType::Q2_0 => "sgemm_q2_0",
         GgmlType::Iq2Xs => "sgemm_iq2_xs",
         GgmlType::Iq3Xxs => "sgemm_iq3_xxs",
+        GgmlType::Iq3S => "sgemm_iq3_s",
         GgmlType::Iq1S => "sgemm_iq1_s",
         GgmlType::Iq1M => "sgemm_iq1_m",
         GgmlType::Iq4Xs => "sgemm_iq4_xs",

@@ -4,6 +4,8 @@ The Linux Vulkan backend runs text generation from Meta's
 [INT4 Q4_K GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF).
 It also accepts llama.cpp GGUF conversions with Q4_K, Q5_K, Q6_K, Q8_0 or
 BF16 weights, including mixtures such as Q4_K with Q6_K value projections.
+Projections and the output table can also use IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS, IQ3_S or IQ4_XS, and the embedding table IQ3_XXS.
 Norms must be F32. The memory example below uses Meta's Q4_K weights.
 The [DFlash2 assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)
 is optional. Use its safetensors directory. The loader checks the target's
@@ -55,7 +57,7 @@ turn and end of text stop generation. Raw completions keep the wire format.
 * Local KV rings keep one extra prefill chunk for parallel writes. The
   13 global layers grow with the session, adding 13 KiB per token. Both
   use FP16 regardless of `--kv-cache`. Checkpoints save the live windows.
-  Disk persistence is available for the target alone.
+  Sessions persist to disk with the assistant's context when it is loaded.
 * With or without DFlash2, a resident target without a memory limit can
   decode up to four requests in one GPU pass. Each request keeps its own
   position, rings, global cache and sampler. Set `--max-batch 1` for
@@ -108,6 +110,9 @@ turn and end of text stop generation. Raw completions keep the wire format.
   Setting `LILY_GLIMMER_GQA16=0` or `LILY_G16_KERNELS=0` falls both linear
   and tree global attention back to the split-K kernel.
 
+* Without matrix units, a prompt chunk of more than 16 rows submits each
+  layer as its own GPU job, so a chunk over low-bit weights stays within the
+  time the kernel driver gives a job. Decode and verify passes stay one job.
 * With DFlash2 loaded, Glimmer packs Q4_K activations once per eligible
   cooperative-matrix projection group of 9 to 16 rows. This covers tree
   and linear target passes, including context copying, packed verification

@@ -604,6 +604,20 @@ fn gdn_tree_verify_and_commit_match_serial_silu() {
     run_gdn_tree_parity(GdnGate::Silu);
 }
 
+/// Rows of the tree arms' raw-key ring; the serial arms keep every row.
+const TREE_RING: usize = 32;
+
+/// The ring that a session at `pos0` holds of the raw keys `all`.
+fn raw_key_ring(ctx: &MetalContext, all: &Tensor, pos0: usize) -> Tensor {
+    let row = 2 * INDEXER_D;
+    let mut bytes = vec![0u8; TREE_RING * row];
+    for p in pos0 - TREE_RING..pos0 {
+        bytes[p % TREE_RING * row..][..row]
+            .copy_from_slice(&all.raw_bytes()[p * row..][..row]);
+    }
+    Tensor::from_bytes(ctx, &bytes, &[TREE_RING, INDEXER_D], DType::BF16).expect("ring")
+}
+
 fn run_dense_attn_tree_parity(format: KvFormat) {
     let ctx = MetalContext::new().expect("vulkan context");
     let mut rng = StdRng::seed_from_u64(410 + format as u64);
@@ -611,7 +625,8 @@ fn run_dense_attn_tree_parity(format: KvFormat) {
     let sched = TreeSchedule::build(&tree).expect("schedule");
     let (m, nq, nkv, d, rot, n_idx) =
         (tree.len(), 16usize, 2usize, 256usize, 64usize, 4usize);
-    let pos0 = 73usize; // crosses SDPA_TREE_SPLIT=64 boundary
+    // Past SDPA_TREE_SPLIT=64, and the tree wraps the raw-key ring at 96.
+    let pos0 = 90usize;
     let cap = 256usize;
     let theta = 10_000_000.0f32;
     let eps = 1e-6f32;
@@ -661,7 +676,8 @@ fn run_dense_attn_tree_parity(format: KvFormat) {
         (kc, vc, idx_keys)
     };
 
-    let (kc_tree, vc_tree, idx_tree) = make_prefix_caches();
+    let (kc_tree, vc_tree, idx_all) = make_prefix_caches();
+    let idx_tree = raw_key_ring(&ctx, &idx_all, pos0);
     let t_qn = Tensor::from_f32_as_bf16(&ctx, &q_norm, &[d]).expect("qn");
     let t_kn = Tensor::from_f32_as_bf16(&ctx, &k_norm, &[d]).expect("kn");
     let t_iqn = Tensor::from_f32_as_bf16(&ctx, &idx_q_norm, &[INDEXER_D]).expect("iqn");
@@ -796,7 +812,7 @@ fn run_dense_attn_tree_parity(format: KvFormat) {
                     kv_dequant_nvfp4(&ctx, &pass, &kc_s, &ks, pos0 + len).expect("dqk");
                     kv_dequant_nvfp4(&ctx, &pass, &vc_s, &vs, pos0 + len).expect("dqv");
                 }
-                KvFormat::Bf16 => unreachable!(),
+                KvFormat::Bf16 | KvFormat::Nvfp4H => unreachable!(),
             }
             pass.memory_barrier().expect("barrier");
             (ks, vs)
@@ -883,12 +899,14 @@ fn run_dense_attn_tree_parity(format: KvFormat) {
                     );
                 }
             }
-            let idx_bytes = (pos0 + len) * INDEXER_D * 2;
-            assert_eq!(
-                &idx_tree.raw_bytes()[..idx_bytes],
-                &idx_s.raw_bytes()[..idx_bytes],
-                "idx_keys compaction mismatch format={format:?}"
-            );
+            let row = 2 * INDEXER_D;
+            for p in pos0 - 4..pos0 + len {
+                assert_eq!(
+                    &idx_tree.raw_bytes()[p % TREE_RING * row..][..row],
+                    &idx_s.raw_bytes()[p * row..][..row],
+                    "idx_keys compaction mismatch format={format:?} token={p}"
+                );
+            }
         }
     }
     assert!(compacted_checked, "expected at least one non-contiguous branch path");
@@ -926,8 +944,10 @@ fn run_qsa_sparse_tree_parity(format: KvFormat, rope_delta: i64) {
     let (m, nq, nkv, d, rot, n_idx) =
         (tree.len(), 16usize, 2usize, 256usize, 64usize, 4usize);
     let ratio = 4usize;
-    let k_max = 12usize; // nb_prefix = 25 > k_max = 12 => true sparse block selection!
-    let pos0 = 102usize; // straddles ratio=4 block boundary (102 % 4 == 2)!
+    let k_max = 12usize; // nb_prefix = 23 > k_max = 12 => true sparse block selection!
+    // Straddles a ratio=4 block (94 % 4 == 2), and the tree wraps the raw-key
+    // ring at 96.
+    let pos0 = 94usize;
     let cap = 256usize;
     let max_blocks = cap / ratio;
     let theta = 10_000_000.0f32;
@@ -998,7 +1018,8 @@ fn run_qsa_sparse_tree_parity(format: KvFormat, rope_delta: i64) {
         (kc, vc, idx_keys, blk_keys)
     };
 
-    let (kc_tree, vc_tree, idx_tree, blk_tree) = make_prefix_caches();
+    let (kc_tree, vc_tree, idx_all, blk_tree) = make_prefix_caches();
+    let idx_tree = raw_key_ring(&ctx, &idx_all, pos0);
     let t_qn = Tensor::from_f32_as_bf16(&ctx, &q_norm, &[d]).expect("qn");
     let t_kn = Tensor::from_f32_as_bf16(&ctx, &k_norm, &[d]).expect("kn");
     let t_iqn = Tensor::from_f32_as_bf16(&ctx, &idx_q_norm, &[INDEXER_D]).expect("iqn");

@@ -263,6 +263,13 @@ impl Tensor {
         unsafe { self.buf.contents().as_ptr().cast::<u8>().add(self.offset) }
     }
 
+    /// [`Self::contents_ptr`] for the thread that will zero the buffer when
+    /// its zero fill was deferred ([`MetalContext::defer_zeroing`]).
+    pub(crate) fn unzeroed_ptr(&self) -> *mut u8 {
+        // SAFETY: shared-storage buffer; `offset` is within the allocation.
+        unsafe { self.buf.contents_unzeroed().as_ptr().cast::<u8>().add(self.offset) }
+    }
+
     pub fn contents(&self) -> &[u8] {
         // SAFETY: shared-storage buffer holding at least offset + numel*size
         // bytes (checked at construction); the GPU is idle when hosts read

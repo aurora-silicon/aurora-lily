@@ -1,0 +1,649 @@
+#version 460
+// The kernels of the hardened NVFP4 K/V cache (`--kv-cache nvfp4h`,
+// src/kernels/kv_nvfp4h.rs). The readers are the NVFP4 kernels of
+// attention.comp and qsa.comp in two phases: the bf16 rows against the query
+// as it is, the quantized ones against its Hadamard transform. A weighted sum
+// of transformed V rows is the transform of the sum, so V needs one transform
+// a split, after its loop.
+#include "common.glsl"
+#include "nvfp4_common.glsl"
+#include "kv_nvfp4h_common.glsl"
+
+#define TG 256
+#define NEG_INFINITY (-1.0 / 0.0)
+
+// --- Writers -------------------------------------------------------------------
+
+// kv_scatter_nvfp4h appends bf16 rows (keys after RoPE). k_norm_rope_scatter_
+// nvfp4h takes raw keys and does the RMSNorm and the RoPE first.
+// Buffers: 0 values, 1 scales, 2 side, 3 rows [M, KVH, D], (4 norm weight).
+// Params: max_seq, base_pos, (eps, rope_delta). Grid: (KVH, M, 1) x 32.
+#if defined(KERNEL_kv_scatter_nvfp4h) || defined(KERNEL_k_norm_rope_scatter_nvfp4h)
+#ifdef KERNEL_k_norm_rope_scatter_nvfp4h
+#define ARG0 5
+#else
+#define ARG0 4
+#endif
+void main() {
+    uint max_seq = arg_u32(ARG0), base_pos = arg_u32(ARG0 + 1);
+    uint head = gl_WorkGroupID.x, row = gl_WorkGroupID.y;
+    uint heads = gl_NumWorkGroups.x, end = base_pos + gl_NumWorkGroups.y;
+    uint lane = gl_SubgroupInvocationID, pos = base_pos + row;
+    U32 header = U32(arg(2));
+    bool centered = header.v[KVH_ROT] != 0u;
+    vec4 fa = vec4(0.0), fb = vec4(0.0);
+    if (centered) kvh_freqs(uintBitsToFloat(header.v[KVH_THETA]), fa, fb);
+
+    uvec4 bits = U32x4(arg(3) + 2u * uint64_t(row * heads + head) * KVH_D).v[lane];
+    vec4 a = kvh_bf4(bits.xy), b = kvh_bf4(bits.zw);
+#ifdef KERNEL_k_norm_rope_scatter_nvfp4h
+    float eps = arg_f32(ARG0 + 2);
+    int rope_delta = arg_i32(ARG0 + 3);
+    uvec4 wb = U32x4(arg(4)).v[lane];
+    float inv_rms = inversesqrt(subgroupAdd(dot(a, a) + dot(b, b)) / float(KVH_D) + eps);
+    a = kvh_bf4(kvh_bf4_bits(a * inv_rms * (1.0 + kvh_bf4(wb.xy))));
+    b = kvh_bf4(kvh_bf4_bits(b * inv_rms * (1.0 + kvh_bf4(wb.zw))));
+    kvh_rotate(float(int(pos) + rope_delta), 1.0, fa, fb, a, b);
+    bits = uvec4(kvh_bf4_bits(a), kvh_bf4_bits(b));
+    a = kvh_bf4(bits.xy);
+    b = kvh_bf4(bits.zw);
+#endif
+
+    if (pos < KVH_SINK || pos + KVH_RECENT >= end) {
+        U32x4(kvh_raw(arg(2), heads, head) + 2u * uint64_t(kvh_slot(pos)) * KVH_D).v[lane] = bits;
+    }
+    if (centered) {
+        F32x4 mean = F32x4(kvh_mean(arg(2), head));
+        vec4 ma = mean.v[2u * lane], mb = mean.v[2u * lane + 1u];
+        kvh_rotate(float(pos), 1.0, fa, fb, ma, mb);
+        a -= ma;
+        b -= mb;
+    }
+    kvh_store(arg(0), arg(1), uint64_t(head) * max_seq + pos, a, b);
+
+    // Rows from raw_start on are in the ring: those this write kept, less
+    // the ones it overwrote. Atomic, since a batch may append rows to one
+    // cache in dispatches of the same level.
+    if (head == 0u && row == 0u && lane == 0u) {
+        atomicMin(header.v[KVH_RAW_START], base_pos);
+        if (end > KVH_RECENT) atomicMax(header.v[KVH_RAW_START], end - KVH_RECENT);
+    }
+}
+#endif
+
+// Takes the key mean of rows KVH_SINK .. KVH_FREEZE - 1 when the last of
+// them has just been written, and quantizes those rows again around it.
+// Buffers: 0 values, 1 scales, 2 side. Params: 3 max_seq, 4 base_pos, 5 m.
+// Grid: (KVH, 1, 1) x 256.
+#ifdef KERNEL_kv_freeze_nvfp4h
+shared vec4 mean_part[(TG / 32) * 64];
+void main() {
+    uint max_seq = arg_u32(3), end = arg_u32(4) + arg_u32(5);
+    U32 header = U32(arg(2));
+    // A ring that lost some of those rows (a session cut back into them)
+    // keeps the mean its quantized rows were stored around.
+    if (end != KVH_FREEZE || header.v[KVH_RAW_START] > KVH_SINK) return;
+    uint head = gl_WorkGroupID.x, sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    U32x4 raw = U32x4(kvh_raw(arg(2), gl_NumWorkGroups.x, head));
+    bool centered = header.v[KVH_ROT] != 0u;
+    vec4 fa = vec4(0.0), fb = vec4(0.0), ma = vec4(0.0), mb = vec4(0.0);
+    if (centered) {
+        kvh_freqs(uintBitsToFloat(header.v[KVH_THETA]), fa, fb);
+        for (uint t = KVH_SINK + sg; t < KVH_FREEZE; t += TG / 32) {
+            uvec4 bits = raw.v[kvh_slot(t) * 32u + lane];
+            vec4 a = kvh_bf4(bits.xy), b = kvh_bf4(bits.zw);
+            kvh_rotate(float(t), -1.0, fa, fb, a, b);
+            ma += a;
+            mb += b;
+        }
+        mean_part[sg * 64u + 2u * lane] = ma;
+        mean_part[sg * 64u + 2u * lane + 1u] = mb;
+        barrier();
+        ma = vec4(0.0);
+        mb = vec4(0.0);
+        for (uint s = 0u; s < TG / 32; ++s) {
+            ma += mean_part[s * 64u + 2u * lane];
+            mb += mean_part[s * 64u + 2u * lane + 1u];
+        }
+        ma /= float(KVH_RECENT);
+        mb /= float(KVH_RECENT);
+        // One bad key must not reach every later one through the mean.
+        ma = mix(ma, vec4(0.0), equal(floatBitsToUint(ma) & 0x7F800000u, uvec4(0x7F800000u)));
+        mb = mix(mb, vec4(0.0), equal(floatBitsToUint(mb) & 0x7F800000u, uvec4(0x7F800000u)));
+        if (sg == 0u) {
+            F32x4 mean = F32x4(kvh_mean(arg(2), head));
+            mean.v[2u * lane] = ma;
+            mean.v[2u * lane + 1u] = mb;
+        }
+    }
+    for (uint t = KVH_SINK + sg; t < KVH_FREEZE; t += TG / 32) {
+        uvec4 bits = raw.v[kvh_slot(t) * 32u + lane];
+        vec4 ra = ma, rb = mb;
+        if (centered) kvh_rotate(float(t), 1.0, fa, fb, ra, rb);
+        kvh_store(arg(0), arg(1), uint64_t(head) * max_seq + t,
+                  kvh_bf4(bits.xy) - ra, kvh_bf4(bits.zw) - rb);
+    }
+}
+#endif
+
+// Rows 0 .. len - 1 back as bf16, for the kernels that read a bf16 staging.
+// Buffers: 0 values, 1 scales, 2 side, 3 out [KVH, out_cap, D].
+// Params: 4 max_seq, 5 out_cap. Grid: (KVH, len, 1) x 32.
+#ifdef KERNEL_kv_dequant_nvfp4h
+void main() {
+    uint max_seq = arg_u32(4), out_cap = arg_u32(5);
+    uint head = gl_WorkGroupID.x, t = gl_WorkGroupID.y, lane = gl_SubgroupInvocationID;
+    U32 header = U32(arg(2));
+    uvec4 bits;
+    if (kvh_is_raw(t, header.v[KVH_RAW_START])) {
+        bits = U32x4(kvh_raw(arg(2), gl_NumWorkGroups.x, head)).v[kvh_slot(t) * 32u + lane];
+    } else {
+        uint64_t row = uint64_t(head) * max_seq + t;
+        vec4 a, b;
+        nvfp4_decode_u32_vec(U32(arg(0) + row * (KVH_D / 2u)).v[lane],
+                             uint(U8(arg(1) + row * (KVH_D / KV_NVFP4_GROUP)).v[lane >> 1u]), a, b);
+        kvh_fwht(a, b);
+        if (header.v[KVH_ROT] != 0u) {
+            F32x4 mean = F32x4(kvh_mean(arg(2), head));
+            vec4 ma = mean.v[2u * lane], mb = mean.v[2u * lane + 1u], fa, fb;
+            kvh_freqs(uintBitsToFloat(header.v[KVH_THETA]), fa, fb);
+            kvh_rotate(float(t), 1.0, fa, fb, ma, mb);
+            a += ma;
+            b += mb;
+        }
+        bits = uvec4(kvh_bf4_bits(a), kvh_bf4_bits(b));
+    }
+    U32x4(arg(3) + 2u * (uint64_t(head) * out_cap + t) * KVH_D).v[lane] = bits;
+}
+#endif
+
+// --- Dense decode and verify ----------------------------------------------------
+
+// sdpa_decode_split_nvfp4 of attention.comp and its variants.
+// Buffers: 0 q, 1 K values, 2 K scales, 3 V values, 4 V scales, 5 partials
+// (single: gate), 6 stats (single: out), 7 K side, 8 V side.
+// Params: D, max_seq, len, (splits,) group, scale.
+#if defined(KERNEL_sdpa_decode_single_nvfp4h_gate) || defined(KERNEL_sdpa_verify_single_nvfp4h_gate)
+#define KVH_DECODE_SPLIT 256
+#define KVH_SINGLE
+#elif defined(KERNEL_sdpa_decode_split_nvfp4h)
+#define KVH_DECODE_SPLIT 256
+#elif defined(KERNEL_sdpa_decode_split64_nvfp4h) || defined(KERNEL_sdpa_verify_split64_nvfp4h)
+#define KVH_DECODE_SPLIT 64
+#endif
+#if defined(KERNEL_sdpa_verify_single_nvfp4h_gate) || defined(KERNEL_sdpa_verify_split64_nvfp4h)
+#define KVH_VERIFY_ROWS
+#endif
+
+#ifdef KVH_DECODE_SPLIT
+shared float scores[KVH_DECODE_SPLIT];
+shared float part[TG / 32];
+shared float part_sum[TG / 32];
+shared vec4 v_stage[(TG / 32) * 64];
+void main() {
+    const uint D = KVH_D;
+    uint max_seq = arg_u32(10), len = arg_u32(11);
+#ifdef KVH_SINGLE
+    uint group = arg_u32(12);
+    float scale = arg_f32(13);
+#else
+    uint splits = arg_u32(12), group = arg_u32(13);
+    float scale = arg_f32(14);
+    F32 stats = F32(arg(6));
+#endif
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint hq = gl_WorkGroupID.x;
+#ifdef KVH_VERIFY_ROWS
+    // Rows share the heads' caches, each up to its own causal length.
+    uint q_row = gl_WorkGroupID.z;
+    hq += q_row * gl_NumWorkGroups.x;
+    len -= gl_NumWorkGroups.z - 1u - q_row;
+#endif
+#ifdef KVH_SINGLE
+    uint base = 0u, count = len;
+#else
+    uint split = gl_WorkGroupID.y;
+    uint base = split * KVH_DECODE_SPLIT;
+    uint count = base < len ? min(uint(KVH_DECODE_SPLIT), len - base) : 0u;
+    F32x4 partials = F32x4(arg(5) + 4u * ((uint64_t(hq) * splits + split) * D));
+    if (count == 0u) {
+        if (tid == 0u) {
+            stats.v[(hq * splits + split) * 2u] = NEG_INFINITY;
+            stats.v[(hq * splits + split) * 2u + 1u] = 0.0;
+        }
+        // The combine reads the partials of empty splits too.
+        if (tid < D / 4u) partials.v[tid] = vec4(0.0);
+        return;
+    }
+#endif
+    uint head = gl_WorkGroupID.x / group;
+    uint64_t head_row = uint64_t(head) * max_seq;
+    U32 k_head = U32(arg(1) + head_row * (D / 2u) + lane * 4u);
+    U8 ks_head = U8(arg(2) + head_row * (D / KV_NVFP4_GROUP) + (lane >> 1u));
+    U32 v_head = U32(arg(3) + head_row * (D / 2u) + lane * 4u);
+    U8 vs_head = U8(arg(4) + head_row * (D / KV_NVFP4_GROUP) + (lane >> 1u));
+    U32 k_header = U32(arg(7)), v_header = U32(arg(8));
+    U32x4 k_raw = U32x4(kvh_raw(arg(7), k_header.v[KVH_HEADS], head) + lane * 16u);
+    U32x4 v_raw = U32x4(kvh_raw(arg(8), v_header.v[KVH_HEADS], head) + lane * 16u);
+    uint k_start = k_header.v[KVH_RAW_START], v_start = v_header.v[KVH_RAW_START];
+    bool centered = k_header.v[KVH_ROT] != 0u;
+
+    uint64_t q_addr = arg(0) + 2u * uint64_t(hq) * D;
+    uvec4 qv = U32x4(q_addr).v[lane];
+    vec4 qa = kvh_bf4(qv.xy), qb = kvh_bf4(qv.zw);
+    KvhQuery qc = kvh_query(q_addr, kvh_mean(arg(7), head), centered, qa, qb);
+    float freq = centered ? kvh_pair_freq(uintBitsToFloat(k_header.v[KVH_THETA])) : 0.0;
+
+    float local_max = NEG_INFINITY;
+    for (uint p = sg; p < count; p += TG / 32) {
+        uint t = base + p;
+        if (!kvh_is_raw(t, k_start)) continue;
+        uvec4 k = k_raw.v[kvh_slot(t) * 32u];
+        float s = subgroupAdd(dot(kvh_bf4(k.xy), qa) + dot(kvh_bf4(k.zw), qb)) * scale;
+        if (lane == 0u) scores[p] = s;
+        local_max = max(local_max, s);
+    }
+    kvh_fwht(qa, qb);
+    for (uint p = sg; p < count; p += TG / 32) {
+        uint t = base + p;
+        if (kvh_is_raw(t, k_start)) continue;
+        vec4 ka, kb;
+        nvfp4_decode_u32_vec(k_head.v[t * 32u], uint(ks_head.v[t * (D / KV_NVFP4_GROUP)]), ka, kb);
+        float angle = float(t) * freq;
+        float s = subgroupAdd(dot(ka, qa) + dot(kb, qb) +
+                              kvh_center(qc, cos(angle), sin(angle))) * scale;
+        if (lane == 0u) scores[p] = s;
+        local_max = max(local_max, s);
+    }
+    local_max = subgroupMax(local_max);
+    if (lane == 0u) part[sg] = local_max;
+    barrier();
+    float chunk_max = NEG_INFINITY;
+    for (uint i = 0u; i < TG / 32; ++i) chunk_max = max(chunk_max, part[i]);
+
+    float e = 0.0;
+    if (tid < count) {
+        e = exp(scores[tid] - chunk_max);
+        scores[tid] = e;
+    }
+    float local_sum = subgroupAdd(e);
+    if (lane == 0u) part_sum[sg] = local_sum;
+    barrier();
+    float total = 0.0;
+    for (uint i = 0u; i < TG / 32; ++i) total += part_sum[i];
+#ifndef KVH_SINGLE
+    if (tid == 0u) {
+        stats.v[(hq * splits + split) * 2u] = chunk_max;
+        stats.v[(hq * splits + split) * 2u + 1u] = total;
+    }
+#endif
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    for (uint p = sg; p < count; p += TG / 32) {
+        uint t = base + p;
+        if (kvh_is_raw(t, v_start)) continue;
+        vec4 va, vb;
+        nvfp4_decode_u32_vec(v_head.v[t * 32u], uint(vs_head.v[t * (D / KV_NVFP4_GROUP)]), va, vb);
+        acc0 += scores[p] * va;
+        acc1 += scores[p] * vb;
+    }
+    kvh_fwht(acc0, acc1);
+    for (uint p = sg; p < count; p += TG / 32) {
+        uint t = base + p;
+        if (!kvh_is_raw(t, v_start)) continue;
+        uvec4 v = v_raw.v[kvh_slot(t) * 32u];
+        acc0 += scores[p] * kvh_bf4(v.xy);
+        acc1 += scores[p] * kvh_bf4(v.zw);
+    }
+    v_stage[sg * 64u + 2u * lane] = acc0;
+    v_stage[sg * 64u + 2u * lane + 1u] = acc1;
+    barrier();
+    if (tid < D / 4u) {
+        vec4 acc = vec4(0.0);
+        for (uint s = 0u; s < TG / 32; ++s) acc += v_stage[s * 64u + tid];
+#ifdef KVH_SINGLE
+        uvec2 g = U32x2(arg(5) + 2u * uint64_t(hq) * D).v[tid];
+        vec4 val = kvh_bf4(kvh_bf4_bits(acc * (1.0 / total)));
+        U32x2(arg(6) + 2u * uint64_t(hq) * D).v[tid] =
+            kvh_bf4_bits(val / (1.0 + exp(-kvh_bf4(g))));
+#else
+        partials.v[tid] = acc;
+#endif
+    }
+}
+#endif
+
+// sdpa_rows_split_nvfp4 of attention.comp: up to 16 rows on GPUs without
+// matrix units, two rows and 64 keys a threadgroup, one subgroup a head.
+// Buffers: 0 q, 1 .. 4 K and V, 5 scratch, 6 K side, 7 V side.
+// Params: 8 max_seq, 9 base, 10 m, 11 NQ, 12 group, 13 scale, 14 splits.
+#ifdef KERNEL_sdpa_rows_split_nvfp4h
+struct Acc {
+    float m;
+    float l;
+    vec4 v0;
+    vec4 v1;
+};
+// One key with score s into a row's running softmax.
+void accumulate(inout Acc r, float s, vec4 va, vec4 vb) {
+    float mn = max(r.m, s);
+    float cr = r.l > 0.0 ? exp(r.m - mn) : 0.0;
+    float w = exp(s - mn);
+    r.l = r.l * cr + w;
+    r.v0 = fma(vec4(w), va, r.v0 * cr);
+    r.v1 = fma(vec4(w), vb, r.v1 * cr);
+    r.m = mn;
+}
+void main() {
+    const uint D = KVH_D, SPLIT_KEYS = 64u;
+    uint max_seq = arg_u32(8), base = arg_u32(9), m = arg_u32(10);
+    uint NQ = arg_u32(11), group = arg_u32(12), splits = arg_u32(14);
+    float scale = arg_f32(13);
+    uint split = gl_WorkGroupID.x, head = gl_WorkGroupID.y;
+    uint t0 = gl_WorkGroupID.z * 2u, t1 = t0 + 1u;
+    bool has1 = t1 < m;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    if (sg >= group || split >= splits || t0 >= m) return;
+    uint hq = head * group + sg;
+    uint k_start = split * SPLIT_KEYS;
+    uint len0 = base + t0 + 1u;
+    uint k_end = min(k_start + SPLIT_KEYS, has1 ? len0 + 1u : len0);
+
+    F32x4 part = F32x4(arg(5));
+    F32 stats = F32(arg(5) + 4u * (uint64_t(m * NQ * splits) * D));
+    uint slot0 = (t0 * NQ + hq) * splits + split;
+    uint slot1 = (t1 * NQ + hq) * splits + split;
+
+    U32 k_header = U32(arg(6)), v_header = U32(arg(7));
+    // Both caches of a layer are written together; the later start is right
+    // for each, as every ring row is in the quantized store too.
+    uint raw_start = max(k_header.v[KVH_RAW_START], v_header.v[KVH_RAW_START]);
+    bool centered = k_header.v[KVH_ROT] != 0u;
+    float freq = centered ? kvh_pair_freq(uintBitsToFloat(k_header.v[KVH_THETA])) : 0.0;
+    uint64_t head_row = uint64_t(head) * max_seq;
+    U32 k_head = U32(arg(1) + head_row * (D / 2u) + lane * 4u);
+    U8 ks_head = U8(arg(2) + head_row * (D / KV_NVFP4_GROUP) + (lane >> 1u));
+    U32 v_head = U32(arg(3) + head_row * (D / 2u) + lane * 4u);
+    U8 vs_head = U8(arg(4) + head_row * (D / KV_NVFP4_GROUP) + (lane >> 1u));
+
+    uint64_t q0_addr = arg(0) + 2u * uint64_t(t0 * NQ + hq) * D;
+    uint64_t q1_addr = arg(0) + 2u * uint64_t((has1 ? t1 : t0) * NQ + hq) * D;
+    Acc r0 = Acc(NEG_INFINITY, 0.0, vec4(0.0), vec4(0.0));
+    Acc r1 = r0;
+
+    // The quantized keys first, in Hadamard space.
+    uint q_begin = max(k_start, KVH_SINK), q_end = min(k_end, raw_start);
+    if (q_begin < q_end) {
+        uvec4 q0 = U32x4(q0_addr).v[lane], q1 = U32x4(q1_addr).v[lane];
+        vec4 qa0 = kvh_bf4(q0.xy), qb0 = kvh_bf4(q0.zw);
+        vec4 qa1 = kvh_bf4(q1.xy), qb1 = kvh_bf4(q1.zw);
+        uint64_t mean = kvh_mean(arg(6), head);
+        KvhQuery c0 = kvh_query(q0_addr, mean, centered, qa0, qb0);
+        KvhQuery c1 = kvh_query(q1_addr, mean, centered, qa1, qb1);
+        kvh_fwht(qa0, qb0);
+        kvh_fwht(qa1, qb1);
+        for (uint j = q_begin; j < q_end; ++j) {
+            vec4 ka, kb, va, vb;
+            nvfp4_decode_u32_vec(k_head.v[j * 32u], uint(ks_head.v[j * (D / KV_NVFP4_GROUP)]), ka, kb);
+            float angle = float(j) * freq, c = cos(angle), s = sin(angle);
+            vec2 dots = vec2(dot(ka, qa0) + dot(kb, qb0) + kvh_center(c0, c, s),
+                             dot(ka, qa1) + dot(kb, qb1) + kvh_center(c1, c, s));
+            dots = subgroupAdd(dots) * scale;
+            nvfp4_decode_u32_vec(v_head.v[j * 32u], uint(vs_head.v[j * (D / KV_NVFP4_GROUP)]), va, vb);
+            if (j < len0) accumulate(r0, dots.x, va, vb);
+            if (has1) accumulate(r1, dots.y, va, vb);
+        }
+        kvh_fwht(r0.v0, r0.v1);
+        kvh_fwht(r1.v0, r1.v1);
+    }
+    // Then the sinks and the recent rows.
+    if (k_start < KVH_SINK || k_end > raw_start) {
+        uvec4 q0 = U32x4(q0_addr).v[lane], q1 = U32x4(q1_addr).v[lane];
+        vec4 qa0 = kvh_bf4(q0.xy), qb0 = kvh_bf4(q0.zw);
+        vec4 qa1 = kvh_bf4(q1.xy), qb1 = kvh_bf4(q1.zw);
+        U32x4 k_raw = U32x4(kvh_raw(arg(6), k_header.v[KVH_HEADS], head) + lane * 16u);
+        U32x4 v_raw = U32x4(kvh_raw(arg(7), v_header.v[KVH_HEADS], head) + lane * 16u);
+        for (uint j = k_start; j < k_end; ++j) {
+            if (!kvh_is_raw(j, raw_start)) continue;
+            uvec4 k = k_raw.v[kvh_slot(j) * 32u], v = v_raw.v[kvh_slot(j) * 32u];
+            vec4 ka = kvh_bf4(k.xy), kb = kvh_bf4(k.zw);
+            vec2 dots = subgroupAdd(vec2(dot(ka, qa0) + dot(kb, qb0),
+                                         dot(ka, qa1) + dot(kb, qb1))) * scale;
+            if (j < len0) accumulate(r0, dots.x, kvh_bf4(v.xy), kvh_bf4(v.zw));
+            if (has1) accumulate(r1, dots.y, kvh_bf4(v.xy), kvh_bf4(v.zw));
+        }
+    }
+
+    if (r0.l > 0.0) {
+        part.v[slot0 * 64u + 2u * lane] = r0.v0;
+        part.v[slot0 * 64u + 2u * lane + 1u] = r0.v1;
+    }
+    if (has1 && r1.l > 0.0) {
+        part.v[slot1 * 64u + 2u * lane] = r1.v0;
+        part.v[slot1 * 64u + 2u * lane + 1u] = r1.v1;
+    }
+    if (lane == 0u) {
+        stats.v[2u * slot0] = r0.m;
+        stats.v[2u * slot0 + 1u] = r0.l;
+        if (has1) {
+            stats.v[2u * slot1] = r1.m;
+            stats.v[2u * slot1 + 1u] = r1.l;
+        }
+    }
+}
+#endif
+
+// --- Sparse attention -------------------------------------------------------------
+
+// qsa_attn_split_nvfp4 of qsa.comp: up to four query heads a pass over the
+// tokens of the selected blocks and the tail.
+// Buffers: 0 q, 1 K values, 2 V values, 3 K scales, 4 V scales, 5 K side,
+// 6 V side, 7 sel, 8 n_sel, 9 partials, 10 stats.
+// Params: D, max_seq, group, splits, k_max, ratio, base_pos, scale, NQ,
+// split, head_groups.
+#ifdef KERNEL_qsa_attn_split_nvfp4h
+#define QSA_SPLIT 256
+#define QSA_HPP 4
+#define QSA_KB 4
+shared vec4 scores[QSA_SPLIT];
+shared vec4 part[TG / 32];
+shared vec4 part_sum[TG / 32];
+shared uint tok[QSA_SPLIT];
+shared vec4 v_stage[2][(TG / 32) * 64];
+// The heads' centering terms by lane (KvhQuery), kept out of the registers
+// that the four queries fill.
+shared vec4 qc_a[32], qc_b[32], qc_c[32];
+void main() {
+    const uint D = KVH_D;
+    uint max_seq = arg_u32(12), group = arg_u32(13), splits = arg_u32(14);
+    uint k_max = arg_u32(15), ratio = arg_u32(16), base_pos = arg_u32(17);
+    float scale = arg_f32(18);
+    uint NQ = arg_u32(19), split = arg_u32(20), head_groups = arg_u32(21);
+    uint tid = gl_LocalInvocationIndex;
+    uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    uint kh = gl_WorkGroupID.x / head_groups;
+    uint hg = gl_WorkGroupID.x - kh * head_groups;
+    uint split_idx = gl_WorkGroupID.y, qi = gl_WorkGroupID.z;
+    uint pos = base_pos + qi;
+    uint tail_start = (pos + 1u) / ratio * ratio;
+    uint in_blocks = U32(arg(8)).v[qi] * ratio;
+    uint total = in_blocks + (pos + 1u - tail_start);
+    uint slot0 = split_idx * split;
+    uint count = slot0 < total ? min(split, total - slot0) : 0u;
+    uint h_begin = hg * QSA_HPP;
+    uint h_end = head_groups == 1u ? group : min(h_begin + QSA_HPP, group);
+    uint64_t hq0 = uint64_t(qi) * NQ + uint64_t(kh) * group;
+    if (count == 0u) {
+        if (tid == 0u) {
+            for (uint h = h_begin; h < h_end; ++h) {
+                F32 st = F32(arg(10) + 8u * ((hq0 + h) * splits + split_idx));
+                st.v[0] = NEG_INFINITY;
+                st.v[1] = 0.0;
+            }
+        }
+        return;
+    }
+    if (tid < count) {
+        uint i = slot0 + tid;
+        tok[tid] = i < in_blocks
+            ? U32(arg(7) + 4u * uint64_t(qi) * k_max).v[i / ratio] * ratio + i % ratio
+            : tail_start + (i - in_blocks);
+    }
+
+    uint64_t head_row = uint64_t(kh) * max_seq;
+    U32 k_head = U32(arg(1) + head_row * (D / 2u) + lane * 4u);
+    U32 v_head = U32(arg(2) + head_row * (D / 2u) + lane * 4u);
+    U8 ks_head = U8(arg(3) + head_row * (D / KV_NVFP4_GROUP) + (lane >> 1u));
+    U8 vs_head = U8(arg(4) + head_row * (D / KV_NVFP4_GROUP) + (lane >> 1u));
+    U32 k_header = U32(arg(5)), v_header = U32(arg(6));
+    U32x4 k_raw = U32x4(kvh_raw(arg(5), k_header.v[KVH_HEADS], kh) + lane * 16u);
+    U32x4 v_raw = U32x4(kvh_raw(arg(6), v_header.v[KVH_HEADS], kh) + lane * 16u);
+    uint k_start = k_header.v[KVH_RAW_START], v_start = v_header.v[KVH_RAW_START];
+    bool centered = k_header.v[KVH_ROT] != 0u;
+    float freq = centered ? kvh_pair_freq(uintBitsToFloat(k_header.v[KVH_THETA])) : 0.0;
+
+    for (uint h0 = h_begin; h0 < h_end; h0 += QSA_HPP) {
+        uint gh = min(uint(QSA_HPP), h_end - h0);
+        vec4 qa[QSA_HPP], qb[QSA_HPP];
+        vec4 ca = vec4(0.0), cb = vec4(0.0), cc = vec4(0.0);
+        [[unroll]] for (uint h = 0u; h < QSA_HPP; ++h) {
+            qa[h] = vec4(0.0);
+            qb[h] = vec4(0.0);
+            if (h < gh) {
+                uint64_t q_addr = arg(0) + 2u * (hq0 + h0 + h) * D;
+                uvec4 qh = U32x4(q_addr).v[lane];
+                qa[h] = kvh_bf4(qh.xy);
+                qb[h] = kvh_bf4(qh.zw);
+                KvhQuery r = kvh_query(q_addr, kvh_mean(arg(5), kh), centered, qa[h], qb[h]);
+                ca[h] = r.a;
+                cb[h] = r.b;
+                cc[h] = r.c;
+            }
+        }
+        if (sg == 0u) {
+            qc_a[lane] = ca;
+            qc_b[lane] = cb;
+            qc_c[lane] = cc;
+        }
+        barrier();
+        F32 st = F32(arg(10) + 8u * ((hq0 + h0) * splits + split_idx));
+        F32x4 part_out = F32x4(arg(9) + 4u * ((hq0 + h0) * splits + split_idx) * D);
+
+        vec4 local_max = vec4(NEG_INFINITY);
+        for (uint p = sg; p < count; p += TG / 32) {
+            uint t = tok[p];
+            if (!kvh_is_raw(t, k_start)) continue;
+            uvec4 k = k_raw.v[kvh_slot(t) * 32u];
+            vec4 ka = kvh_bf4(k.xy), kb = kvh_bf4(k.zw);
+            vec4 s = subgroupAdd(vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                                      dot(ka, qa[1]) + dot(kb, qb[1]),
+                                      dot(ka, qa[2]) + dot(kb, qb[2]),
+                                      dot(ka, qa[3]) + dot(kb, qb[3]))) * scale;
+            if (lane == 0u) scores[p] = s;
+            local_max = max(local_max, s);
+        }
+        [[unroll]] for (uint h = 0u; h < QSA_HPP; ++h) kvh_fwht(qa[h], qb[h]);
+        // QSA_KB rows are requested together. The store holds every row, so
+        // those of bf16 tokens are loaded and left.
+        for (uint p0 = sg; p0 < count; p0 += QSA_KB * (TG / 32)) {
+            uint t[QSA_KB], kq[QSA_KB], ksb[QSA_KB];
+            [[unroll]] for (uint j = 0u; j < QSA_KB; ++j) {
+                uint p = p0 + j * (TG / 32);
+                t[j] = tok[p < count ? p : p0];
+                kq[j] = k_head.v[t[j] * 32u];
+                ksb[j] = uint(ks_head.v[t[j] * (D / KV_NVFP4_GROUP)]);
+            }
+            [[unroll]] for (uint j = 0u; j < QSA_KB; ++j) {
+                uint p = p0 + j * (TG / 32);
+                if (p < count && !kvh_is_raw(t[j], k_start)) {
+                    vec4 ka, kb;
+                    nvfp4_decode_u32_vec(kq[j], ksb[j], ka, kb);
+                    float angle = float(t[j]) * freq;
+                    vec4 center = fma(qc_a[lane], vec4(cos(angle)),
+                                      fma(qc_b[lane], vec4(sin(angle)), qc_c[lane]));
+                    vec4 s = subgroupAdd(center + vec4(dot(ka, qa[0]) + dot(kb, qb[0]),
+                                                       dot(ka, qa[1]) + dot(kb, qb[1]),
+                                                       dot(ka, qa[2]) + dot(kb, qb[2]),
+                                                       dot(ka, qa[3]) + dot(kb, qb[3]))) * scale;
+                    if (lane == 0u) scores[p] = s;
+                    local_max = max(local_max, s);
+                }
+            }
+        }
+        vec4 sg_max = subgroupMax(local_max);
+        if (lane == 0u) part[sg] = sg_max;
+        barrier();
+        vec4 chunk_max = vec4(NEG_INFINITY);
+        for (uint i = 0u; i < TG / 32; ++i) chunk_max = max(chunk_max, part[i]);
+        vec4 e = vec4(0.0);
+        if (tid < count) {
+            e = exp(scores[tid] - chunk_max);
+            scores[tid] = e;
+        }
+        vec4 local_sum = subgroupAdd(e);
+        if (lane == 0u) part_sum[sg] = local_sum;
+        barrier();
+        if (tid == 0u) {
+            vec4 s = vec4(0.0);
+            for (uint i = 0u; i < TG / 32; ++i) s += part_sum[i];
+            for (uint h = 0u; h < gh; ++h) {
+                st.v[2u * splits * h] = chunk_max[h];
+                st.v[2u * splits * h + 1u] = s[h];
+            }
+        }
+
+        vec4 acc0[QSA_HPP], acc1[QSA_HPP];
+        [[unroll]] for (uint h = 0u; h < QSA_HPP; ++h) {
+            acc0[h] = vec4(0.0);
+            acc1[h] = vec4(0.0);
+        }
+        for (uint p0 = sg; p0 < count; p0 += QSA_KB * (TG / 32)) {
+            uint t[QSA_KB], vq[QSA_KB], vsb[QSA_KB];
+            [[unroll]] for (uint j = 0u; j < QSA_KB; ++j) {
+                uint p = p0 + j * (TG / 32);
+                t[j] = tok[p < count ? p : p0];
+                vq[j] = v_head.v[t[j] * 32u];
+                vsb[j] = uint(vs_head.v[t[j] * (D / KV_NVFP4_GROUP)]);
+            }
+            [[unroll]] for (uint j = 0u; j < QSA_KB; ++j) {
+                uint p = p0 + j * (TG / 32);
+                if (p < count && !kvh_is_raw(t[j], v_start)) {
+                    vec4 w = scores[p], va, vb;
+                    nvfp4_decode_u32_vec(vq[j], vsb[j], va, vb);
+                    [[unroll]] for (uint h = 0u; h < QSA_HPP; ++h) {
+                        acc0[h] += w[h] * va;
+                        acc1[h] += w[h] * vb;
+                    }
+                }
+            }
+        }
+        [[unroll]] for (uint h = 0u; h < QSA_HPP; ++h) kvh_fwht(acc0[h], acc1[h]);
+        for (uint p = sg; p < count; p += TG / 32) {
+            uint t = tok[p];
+            if (!kvh_is_raw(t, v_start)) continue;
+            uvec4 v = v_raw.v[kvh_slot(t) * 32u];
+            vec4 w = scores[p], va = kvh_bf4(v.xy), vb = kvh_bf4(v.zw);
+            [[unroll]] for (uint h = 0u; h < QSA_HPP; ++h) {
+                acc0[h] += w[h] * va;
+                acc1[h] += w[h] * vb;
+            }
+        }
+        for (uint hb = 0u; hb < gh; hb += 2u) {
+            [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                v_stage[h][sg * 64u + lane * 2u] = acc0[hb + h];
+                v_stage[h][sg * 64u + lane * 2u + 1u] = acc1[hb + h];
+            }
+            barrier();
+            if (tid < 64u) {
+                for (uint h = 0u; h < min(2u, gh - hb); ++h) {
+                    vec4 acc = vec4(0.0);
+                    for (uint s = 0u; s < TG / 32; ++s) acc += v_stage[h][s * 64u + tid];
+                    part_out.v[(hb + h) * splits * (D / 4u) + tid] = acc;
+                }
+            }
+            barrier();
+        }
+    }
+}
+#endif

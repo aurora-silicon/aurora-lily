@@ -235,6 +235,34 @@ impl VisionScratch {
     }
 }
 
+/// Returns the end of the pass that starts at `inputs[start]`: one image without
+/// matrix units, else as many as fit [`MAX_VISION_PATCHES`] (at least one).
+fn pass_end(inputs: &[&VisionInput], start: usize, mu: bool) -> usize {
+    let mut end = start + 1;
+    let mut patches = inputs[start].n_patches;
+    while mu && end < inputs.len() {
+        patches += inputs[end].n_patches;
+        if patches > MAX_VISION_PATCHES {
+            break;
+        }
+        end += 1;
+    }
+    end
+}
+
+/// Returns the patches of the largest pass [`VisionTower::encode_batch`] makes
+/// of `inputs`: a scratch of this size never grows while encoding them.
+pub(crate) fn largest_pass_patches(inputs: &[&VisionInput], mu: bool) -> usize {
+    let mut largest = 0;
+    let mut start = 0;
+    while start < inputs.len() {
+        let end = pass_end(inputs, start, mu);
+        largest = largest.max(inputs[start..end].iter().map(|i| i.n_patches).sum());
+        start = end;
+    }
+    largest
+}
+
 fn geglu_fused_takes(gate: &QWeight, up: &QWeight, m: usize, mu: bool) -> bool {
     if !mu || gate.ty != up.ty || gate.row_bytes != up.row_bytes {
         return false;
@@ -603,23 +631,10 @@ impl VisionTower {
 
         let mut idx = 0usize;
         while idx < inputs.len() {
-            let mut chunk_patches = 0usize;
-            let mut chunk_soft = 0usize;
-            let mut end = idx;
-            while end < inputs.len() {
-                let np = inputs[end].n_patches;
-                if end > idx && (!mu || chunk_patches + np > MAX_VISION_PATCHES) {
-                    break;
-                }
-                chunk_patches += np;
-                chunk_soft += inputs[end].soft_tokens;
-                end += 1;
-                if chunk_patches >= MAX_VISION_PATCHES {
-                    break;
-                }
-            }
-
-            let m = chunk_patches;
+            let end = pass_end(inputs, idx, mu);
+            let m: usize = inputs[idx..end].iter().map(|i| i.n_patches).sum();
+            let chunk_soft: usize =
+                inputs[idx..end].iter().map(|i| i.soft_tokens).sum();
             sc.ensure_capacity(ctx, cfg, m, chunk_soft)?;
             // Keep small images on their standalone precision when
             // batching them crosses the INT8 activation threshold.

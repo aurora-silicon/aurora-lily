@@ -7,6 +7,8 @@ use super::*;
 
 // --- session state & snapshots ---------------------------------------------
 
+/// `idx_keys` is a ring of the latest raw indexer keys
+/// ([`qsa::raw_key_ring_rows`]); the other attention stores hold every token.
 pub(crate) enum LayerState {
     Gdn { state: Tensor, conv_windows: [Tensor; 2] },
     Attn { k_cache: KvCache, v_cache: KvCache, idx_keys: Tensor, blk_keys: Tensor },
@@ -27,24 +29,60 @@ impl PleState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn alloc_attn_caches(
     ctx: &MetalContext,
     kv_format: KvFormat,
     kv_heads: usize,
     head_dim: usize,
+    (rot, theta): (usize, f32),
     ratio: usize,
     capacity: usize,
+    idx_rows: usize,
 ) -> Result<LayerState> {
     Ok(LayerState::Attn {
-        k_cache: KvCache::zeros(ctx, kv_format, kv_heads, capacity, head_dim)?,
+        k_cache: KvCache::zeros(ctx, kv_format, kv_heads, capacity, head_dim)?
+            .for_keys(rot, theta)?,
         v_cache: KvCache::zeros(ctx, kv_format, kv_heads, capacity, head_dim)?,
-        idx_keys: Tensor::zeros(ctx, &[capacity, INDEXER_D], DType::BF16)?,
-        blk_keys: Tensor::zeros(
-            ctx,
-            &[block_key_rows(capacity, ratio), INDEXER_D],
-            DType::BF16,
-        )?,
+        idx_keys: Tensor::zeros(ctx, &[idx_rows, INDEXER_D], DType::BF16)?,
+        blk_keys: alloc_block_keys(ctx, capacity, ratio)?,
     })
+}
+
+fn alloc_block_keys(
+    ctx: &MetalContext,
+    capacity: usize,
+    ratio: usize,
+) -> Result<Tensor> {
+    Tensor::zeros(ctx, &[block_key_rows(capacity, ratio), INDEXER_D], DType::BF16)
+}
+
+/// The raw-key rings in the order a snapshot's `idx_tail` holds them.
+fn raw_key_rings<'t>(
+    layers: &'t [LayerState],
+    mtp: Option<&'t MtpState>,
+) -> impl Iterator<Item = &'t Tensor> {
+    layers.iter().chain(mtp.map(|m| &m.layer)).filter_map(|l| match l {
+        LayerState::Attn { idx_keys, .. } => Some(idx_keys),
+        LayerState::Gdn { .. } => None,
+    })
+}
+
+/// Where a snapshot at `pos` keeps the raw keys that a session resumed there
+/// still reads: `(ring row, tail row, rows)` in a tail of `ratio` rows, one
+/// for each of the last `ratio` tokens, the latest last. Before token `ratio`
+/// the first rows have no token and stay zero.
+///
+/// The trunk reads up to `ratio - 1` of them, the open block's. The draft head
+/// runs one token behind, so where `pos` completes a block it reads all.
+pub(super) fn raw_tail_spans(
+    pos: usize,
+    ratio: usize,
+    ring: usize,
+) -> impl Iterator<Item = (usize, usize, usize)> {
+    let n = pos.min(ratio);
+    qsa::raw_key_spans(pos - n, n, ring)
+        .map(move |(row, offset, rows)| (row, ratio - n + offset, rows))
 }
 
 fn head_block_copies<'t>(
@@ -87,6 +125,11 @@ fn kv_copies<'t>(
     if let (Some(s), Some(d)) = (&src.scales, &dst.scales) {
         head_block_copies(s, d, rows, out)?;
     }
+    // The whole side store at any `rows`: its header says which bf16 rows it
+    // holds, and a reader takes no row past its own length.
+    if let (Some(s), Some(d)) = (&src.side, &dst.side) {
+        row_copy(s, d, 1, out)?;
+    }
     Ok(())
 }
 
@@ -113,6 +156,33 @@ fn row_copy<'t>(
         len: rows * row_bytes,
     });
     Ok(())
+}
+
+/// Copies the raw keys behind `pos` from the rings into `tail`, or back.
+fn raw_tail_copies<'t>(
+    rings: impl Iterator<Item = &'t Tensor>,
+    tail: &'t Tensor,
+    pos: usize,
+    to_ring: bool,
+    out: &mut Vec<BlitCopy<'t>>,
+) {
+    let ratio = tail.shape()[1];
+    let row_bytes = INDEXER_D * DType::BF16.size();
+    for (l, ring) in rings.enumerate() {
+        for (row, tail_row, rows) in raw_tail_spans(pos, ratio, ring.shape()[0]) {
+            let ring_at = (ring, row * row_bytes);
+            let tail_at = (tail, (l * ratio + tail_row) * row_bytes);
+            let (src, dst) =
+                if to_ring { (tail_at, ring_at) } else { (ring_at, tail_at) };
+            out.push(BlitCopy {
+                src: src.0,
+                src_offset: src.1,
+                dst: dst.0,
+                dst_offset: dst.1,
+                len: rows * row_bytes,
+            });
+        }
+    }
 }
 
 fn clone_tensors(ctx: &MetalContext, sources: &[&Tensor]) -> Result<Vec<Tensor>> {
@@ -148,6 +218,7 @@ fn recurrent_layout<'t>(
     gdn: impl Iterator<Item = (&'t Tensor, &'t Tensor)>,
     ple: Option<([u32; 2], &'t Tensor)>,
     mtp_hidden: Option<&'t Tensor>,
+    idx_tail: Segment,
 ) -> Vec<Segment> {
     let mut out = vec![Segment::Bytes((pos as u64).to_le_bytes().to_vec())];
     for (state, window) in gdn {
@@ -163,6 +234,7 @@ fn recurrent_layout<'t>(
     if let Some(hidden) = mtp_hidden {
         out.push(Segment::tensor(hidden));
     }
+    out.push(idx_tail);
     out
 }
 
@@ -172,6 +244,7 @@ fn recurrent_layout_int8<'t>(
     windows: impl Iterator<Item = &'t Tensor>,
     ple: Option<([u32; 2], &'t Tensor)>,
     mtp_hidden: Option<&'t Tensor>,
+    idx_tail: Segment,
 ) -> Vec<Segment> {
     let mut out = vec![Segment::Bytes((pos as u64).to_le_bytes().to_vec()), codes];
     for window in windows {
@@ -186,6 +259,7 @@ fn recurrent_layout_int8<'t>(
     if let Some(hidden) = mtp_hidden {
         out.push(Segment::tensor(hidden));
     }
+    out.push(idx_tail);
     out
 }
 
@@ -208,8 +282,8 @@ impl CachedGdnStates {
 }
 
 /// Recurrent snapshot of a [`Qwen4ExpGraphState`]: GDN states, GDN conv
-/// windows, optional PLE hash history + conv window, optional MTP hidden, and
-/// optional DFlash2 sliding KV rings.
+/// windows, optional PLE hash history + conv window, optional MTP hidden, the
+/// raw indexer keys behind the position, and optional DFlash2 sliding KV rings.
 #[derive(Clone)]
 pub(crate) struct Qwen4ExpGraphSnapshot {
     pub(super) pos: usize,
@@ -217,6 +291,9 @@ pub(crate) struct Qwen4ExpGraphSnapshot {
     pub(super) gdn_windows: Vec<Tensor>,
     pub(super) ple: Option<([u32; 2], Tensor)>,
     pub(super) mtp_hidden: Option<Tensor>,
+    /// `[attention layers + MTP, ratio, INDEXER_D]`, see [`raw_tail_spans`].
+    /// The live ring may have moved on by the time the snapshot is restored.
+    pub(super) idx_tail: Tensor,
     pub(super) dflash2: Option<DFlash2Snapshot>,
     pub(super) hybrid_mtp_valid: bool,
     pub(super) draft_vocab: DraftVocab,
@@ -232,30 +309,53 @@ impl Qwen4ExpGraphSnapshot {
             + self.gdn_windows.iter().map(Tensor::byte_len).sum::<usize>()
             + self.ple.as_ref().map_or(0, |(_, w)| w.byte_len())
             + self.mtp_hidden.as_ref().map_or(0, Tensor::byte_len)
+            + self.idx_tail.byte_len()
             + self.dflash2.as_ref().map_or(0, DFlash2Snapshot::bytes)
     }
 
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
-        ensure!(
-            self.dflash2.is_none(),
-            "sessions with DFlash2 do not persist to the disk tier"
-        );
-        match &self.gdn_states {
-            CachedGdnStates::Exact(states) => Ok(recurrent_layout(
+        let mut out = match &self.gdn_states {
+            CachedGdnStates::Exact(states) => recurrent_layout(
                 self.pos,
                 states.iter().zip(&self.gdn_windows),
                 self.ple.as_ref().map(|(h, w)| (*h, w)),
                 self.mtp_hidden.as_ref(),
-            )),
-            CachedGdnStates::Int8 { codes, .. } => Ok(recurrent_layout_int8(
+                Segment::tensor(&self.idx_tail),
+            ),
+            CachedGdnStates::Int8 { codes, .. } => recurrent_layout_int8(
                 self.pos,
                 Segment::tensor(codes),
                 self.gdn_windows.iter(),
                 self.ple.as_ref().map(|(h, w)| (*h, w)),
                 self.mtp_hidden.as_ref(),
-            )),
+                Segment::tensor(&self.idx_tail),
+            ),
+        };
+        if let Some(d) = &self.dflash2 {
+            out.extend(d.section(self.pos, self.hybrid_mtp_valid));
         }
+        Ok(out)
     }
+}
+
+/// Reads the end of a snapshot file at `pos`: the DFlash2 rings, for a load with
+/// the drafter `draft` whose rings have the given slots, and whether the MTP
+/// caches beside them are current. Nobody vouches for those when the section is
+/// unusable.
+pub(super) fn read_drafter(
+    ctx: &MetalContext,
+    draft: Option<(&DFlash2Config, usize)>,
+    pos: usize,
+    r: &mut dyn Read,
+) -> Result<(Option<DFlash2Snapshot>, bool)> {
+    let Some((cfg, slots)) = draft else {
+        crate::dflash2::skip_section(r, "Qwen4Exp graph snapshot")?;
+        return Ok((None, true));
+    };
+    Ok(match DFlash2Snapshot::read_section(ctx, cfg, slots, pos, r)? {
+        Some((rings, mtp_valid)) => (Some(rings), mtp_valid),
+        None => (None, false),
+    })
 }
 
 /// Per-session KV caches, indexer keys, GDN recurrent states, PLE state, MTP
@@ -286,10 +386,14 @@ pub(crate) struct Qwen4ExpGraphState {
     pub(super) ahead: SpecAhead,
     pub(super) draft_vocab: DraftVocab,
     pub(super) kv_format: KvFormat,
+    /// Rotary dims and theta of the attention keys.
+    pub(super) key_rope: (usize, f32),
     pub(super) cached_states: CachedStates,
     pub(super) kv_heads: usize,
     pub(super) head_dim: usize,
     pub(super) ratio: usize,
+    /// Rows of each raw-key ring.
+    pub(super) idx_rows: usize,
 }
 
 impl Qwen4ExpGraphState {
@@ -386,13 +490,12 @@ impl Qwen4ExpGraphState {
     }
 
     fn cache_bytes(&self, capacity: usize) -> usize {
-        let attn_layers =
-            self.layers.iter().filter(|l| matches!(l, LayerState::Attn { .. })).count()
-                + usize::from(self.mtp.is_some());
-        let per_token =
-            2 * self.kv_heads * self.kv_format.row_bytes(self.head_dim) + INDEXER_D * 2;
+        let attn_layers = raw_key_rings(&self.layers, self.mtp.as_ref()).count();
+        let per_token = 2 * self.kv_heads * self.kv_format.row_bytes(self.head_dim);
         let blocks = block_key_rows(capacity, self.ratio) * INDEXER_D * 2;
-        attn_layers * (capacity * per_token + blocks)
+        let fixed = 2 * self.kv_format.fixed_bytes(self.kv_heads)
+            + raw_key_bytes(self.idx_rows);
+        attn_layers * (capacity * per_token + blocks + fixed)
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -420,31 +523,24 @@ impl Qwen4ExpGraphState {
         lstate: &mut LayerState,
         capacity: usize,
     ) -> Result<()> {
-        let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } = lstate else {
+        // The raw-key ring does not depend on the capacity and stays.
+        let LayerState::Attn { k_cache, v_cache, blk_keys, .. } = lstate else {
             return Ok(());
         };
-        let LayerState::Attn { k_cache: k2, v_cache: v2, idx_keys: i2, blk_keys: b2 } =
-            alloc_attn_caches(
-                ctx,
-                self.kv_format,
-                self.kv_heads,
-                self.head_dim,
-                self.ratio,
-                capacity,
-            )?
-        else {
-            unreachable!()
+        let kv = || {
+            KvCache::zeros(ctx, self.kv_format, self.kv_heads, capacity, self.head_dim)
         };
+        let (rot, theta) = self.key_rope;
+        let (k2, v2) = (kv()?.for_keys(rot, theta)?, kv()?);
+        let b2 = alloc_block_keys(ctx, capacity, self.ratio)?;
         let mut copies = Vec::new();
         kv_copies(k_cache, &k2, self.pos, &mut copies)?;
         kv_copies(v_cache, &v2, self.pos, &mut copies)?;
-        row_copy(idx_keys, &i2, self.pos, &mut copies)?;
         row_copy(blk_keys, &b2, self.pos.div_ceil(self.ratio), &mut copies)?;
         ctx.blit_copy(&copies)?;
         drop(copies);
         *k_cache = k2;
         *v_cache = v2;
-        *idx_keys = i2;
         *blk_keys = b2;
         Ok(())
     }
@@ -581,7 +677,28 @@ impl Qwen4ExpGraphState {
                 }
             }
         };
-        let mut copies = clone_tensors(ctx, &aux_sources)?.into_iter();
+        let rings = || raw_key_rings(&self.layers, self.mtp.as_ref());
+        let idx_tail =
+            Tensor::zeros(ctx, &[rings().count(), self.ratio, INDEXER_D], DType::BF16)?;
+        let aux = aux_sources
+            .iter()
+            .map(|t| Tensor::zeros(ctx, t.shape(), t.dtype()))
+            .collect::<Result<Vec<_>>>()?;
+        let mut blits: Vec<_> = aux_sources
+            .iter()
+            .zip(&aux)
+            .map(|(&src, dst)| BlitCopy {
+                src,
+                src_offset: 0,
+                dst,
+                dst_offset: 0,
+                len: src.byte_len(),
+            })
+            .collect();
+        raw_tail_copies(rings(), &idx_tail, self.pos, false, &mut blits);
+        ctx.blit_copy(&blits)?;
+        drop(blits);
+        let mut copies = aux.into_iter();
         let mut next = || copies.next().expect("one copy per source");
         let gdn_windows = self
             .layers
@@ -598,6 +715,7 @@ impl Qwen4ExpGraphState {
             gdn_windows,
             ple,
             mtp_hidden,
+            idx_tail,
             dflash2,
             hybrid_mtp_valid,
             draft_vocab: self.draft_vocab.at(self.pos),
@@ -700,9 +818,17 @@ impl Qwen4ExpGraphState {
             (None, None) => {}
             _ => bail!("snapshot draft-head state mismatch"),
         }
+        let rings = || raw_key_rings(&self.layers, self.mtp.as_ref());
+        ensure!(
+            snapshot.idx_tail.shape() == [rings().count(), self.ratio, INDEXER_D],
+            "snapshot raw-key tail mismatch"
+        );
+        raw_tail_copies(rings(), &snapshot.idx_tail, snapshot.pos, true, &mut copies);
         ctx.blit_copy(&copies)?;
         match (&mut self.dflash2, &snapshot.dflash2) {
             (Some(dst), Some(snap)) => dst.restore(ctx, snap)?,
+            // Read from disk without a usable drafter section.
+            (Some(dst), None) => dst.reset(),
             (None, None) => {}
             _ => bail!("snapshot DFlash2 state mismatch"),
         }
@@ -726,6 +852,24 @@ impl Qwen4ExpGraphState {
         Ok(())
     }
 
+    /// The bytes of the `idx_tail` a snapshot taken now would hold.
+    fn live_raw_tail(&self) -> Vec<u8> {
+        let row_bytes = INDEXER_D * DType::BF16.size();
+        let mut out = Vec::new();
+        for ring in raw_key_rings(&self.layers, self.mtp.as_ref()) {
+            let base = out.len();
+            out.resize(base + self.ratio * row_bytes, 0);
+            for (row, tail_row, rows) in
+                raw_tail_spans(self.pos, self.ratio, ring.shape()[0])
+            {
+                let len = rows * row_bytes;
+                out[base + tail_row * row_bytes..][..len]
+                    .copy_from_slice(&ring.raw_bytes()[row * row_bytes..][..len]);
+            }
+        }
+        out
+    }
+
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
         ensure!(self.spec.is_none(), "a speculative step is still pending");
         #[cfg(target_os = "linux")]
@@ -735,13 +879,9 @@ impl Qwen4ExpGraphState {
             self.tree.as_ref().is_none_or(|t| !t.has_pending() && !t.has_deferred()),
             "tree verification or deferred tree GDN state is still pending"
         );
-        ensure!(
-            self.dflash2.is_none(),
-            "sessions with DFlash2 do not persist to the disk tier"
-        );
         let slot = self.conv_slot;
-        match self.cached_states {
-            CachedStates::Exact => Ok(recurrent_layout(
+        let mut out = match self.cached_states {
+            CachedStates::Exact => recurrent_layout(
                 self.pos,
                 self.layers.iter().filter_map(|l| match l {
                     LayerState::Gdn { state, conv_windows } => {
@@ -751,7 +891,8 @@ impl Qwen4ExpGraphState {
                 }),
                 self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
                 self.mtp.as_ref().map(|m| &m.hidden),
-            )),
+                Segment::Bytes(self.live_raw_tail()),
+            ),
             CachedStates::Int8 => {
                 let mut codes = Vec::new();
                 let mut windows = Vec::new();
@@ -770,17 +911,25 @@ impl Qwen4ExpGraphState {
                         windows.push(&conv_windows[slot]);
                     }
                 }
-                Ok(recurrent_layout_int8(
+                recurrent_layout_int8(
                     self.pos,
                     Segment::Bytes(codes),
                     windows.into_iter(),
                     self.ple.as_ref().map(|p| (p.hist, &p.conv_windows[slot])),
                     self.mtp.as_ref().map(|m| &m.hidden),
-                ))
+                    Segment::Bytes(self.live_raw_tail()),
+                )
             }
+        };
+        if let Some(d) = &self.dflash2 {
+            let mtp_valid = self.hybrid.as_ref().is_none_or(|h| h.mtp_valid());
+            out.extend(d.section(self.pos, mtp_valid));
         }
+        Ok(out)
     }
 
+    /// The per-token stores of the first `tokens` tokens. The raw indexer keys
+    /// are not among them: a snapshot carries the few a resume reads.
     pub(crate) fn visit_prefix(
         &self,
         tokens: usize,
@@ -790,17 +939,12 @@ impl Qwen4ExpGraphState {
         ensure!(tokens <= written, "prefix tokens {tokens} exceeds written {written}");
         ensure!(written <= MAX_SEQ, "invalid Qwen4 prefix length {written}");
         for lstate in self.layers.iter().chain(self.mtp.as_ref().map(|m| &m.layer)) {
-            let LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys } = lstate
-            else {
+            let LayerState::Attn { k_cache, v_cache, blk_keys, .. } = lstate else {
                 continue;
             };
             let format = Kv::pair_format(&k_cache.kv(), &v_cache.kv())?;
             let (heads, capacity, _) = k_cache.kv().shape();
             ensure!(tokens <= capacity, "prefix {tokens} exceeds capacity {capacity}");
-            ensure!(
-                idx_keys.shape()[0] == capacity,
-                "attention caches of mismatched capacity"
-            );
             let (blocks, written_blocks) =
                 (tokens.div_ceil(self.ratio), written.div_ceil(self.ratio));
             ensure!(
@@ -827,7 +971,9 @@ impl Qwen4ExpGraphState {
                     visitor.rows(vs, h * capacity, tokens, skip, vs.shape()[2])?;
                 }
             }
-            visitor.rows(idx_keys, 0, tokens, skip, idx_keys.shape()[1])?;
+            for side in k_cache.side.iter().chain(v_cache.side.iter()) {
+                visitor.rows(side, 0, 1, 0, side.numel())?;
+            }
             visitor.rows(
                 blk_keys,
                 0,
@@ -839,6 +985,9 @@ impl Qwen4ExpGraphState {
         Ok(())
     }
 
+    /// Copies the per-token stores of `from`'s first `tokens` tokens. The
+    /// caller restores a snapshot at `tokens` next, which brings the recurrent
+    /// states and the raw indexer keys behind it.
     pub(crate) fn copy_prefix_from(
         &mut self,
         ctx: &MetalContext,
@@ -854,36 +1003,24 @@ impl Qwen4ExpGraphState {
         let mut copies = Vec::new();
         for (dst, src) in self.layers.iter().zip(&from.layers) {
             if let (
-                LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
-                LayerState::Attn {
-                    k_cache: k0,
-                    v_cache: v0,
-                    idx_keys: i0,
-                    blk_keys: b0,
-                },
+                LayerState::Attn { k_cache, v_cache, blk_keys, .. },
+                LayerState::Attn { k_cache: k0, v_cache: v0, blk_keys: b0, .. },
             ) = (dst, src)
             {
                 kv_copies(k0, k_cache, tokens, &mut copies)?;
                 kv_copies(v0, v_cache, tokens, &mut copies)?;
-                row_copy(i0, idx_keys, tokens, &mut copies)?;
                 row_copy(b0, blk_keys, tokens.div_ceil(self.ratio), &mut copies)?;
             }
         }
         match (&self.mtp, &from.mtp) {
             (Some(dst), Some(src)) => {
                 if let (
-                    LayerState::Attn { k_cache, v_cache, idx_keys, blk_keys },
-                    LayerState::Attn {
-                        k_cache: k0,
-                        v_cache: v0,
-                        idx_keys: i0,
-                        blk_keys: b0,
-                    },
+                    LayerState::Attn { k_cache, v_cache, blk_keys, .. },
+                    LayerState::Attn { k_cache: k0, v_cache: v0, blk_keys: b0, .. },
                 ) = (&dst.layer, &src.layer)
                 {
                     kv_copies(k0, k_cache, tokens, &mut copies)?;
                     kv_copies(v0, v_cache, tokens, &mut copies)?;
-                    row_copy(i0, idx_keys, tokens, &mut copies)?;
                     row_copy(b0, blk_keys, tokens.div_ceil(self.ratio), &mut copies)?;
                 }
             }
@@ -1649,7 +1786,7 @@ impl PrefillScratch {
                 .transpose()?,
             kv_staging: match kv_format {
                 KvFormat::Bf16 => None,
-                KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4 => {
+                KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
                     let cap = if cfg!(target_os = "linux")
                         && (ctx.matrix_units() || qsa::qsa_attention_m8_supported(ctx))
                     {
@@ -1670,7 +1807,10 @@ impl PrefillScratch {
                 &[
                     if matches!(
                         kv_format,
-                        KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4
+                        KvFormat::Q8
+                            | KvFormat::Q4
+                            | KvFormat::Nvfp4
+                            | KvFormat::Nvfp4H
                     ) {
                         sdpa_rows_split_q8_scratch_numel(
                             m.min(SDPA_ROWS_SPLIT_MAX_ROWS),
@@ -1965,7 +2105,11 @@ impl Qwen4ExpGraphScratch {
                     let narrow = (df.config.vocab_size == QWEN38_VOCAB)
                         .then_some((DRAFT_LOW_ROWS, DRAFT_SPECIAL_FROM));
                     let rows = (exec.verify_max_drafts + 1).max(exec.max_batch_rows());
-                    DFlash2Scratch::new(ctx, &df.config, rows, narrow)
+                    let tap_rows =
+                        dflash2_tap_rows(df.config.sliding_window, exec.prefill_chunk);
+                    DFlash2Scratch::new_with_prefill_cap(
+                        ctx, &df.config, tap_rows, rows, narrow,
+                    )
                 })
                 .transpose()?,
             #[cfg(target_os = "linux")]
@@ -2122,14 +2266,16 @@ pub(super) struct RowAttnScratch {
 /// sampler slots, and lazy multimodal encoder workspace) alongside
 /// Qwen4-specific prefill and per-row attention scratch. Pre-allocates the
 /// small-batch `PrefillScratch` so [`Qwen4ExpGraphExec::encode_batch_layout`]
-/// never allocates.
+/// never allocates. A load that cannot batch rows
+/// ([`Qwen4ExpGraphExec::max_batch_rows`] is 0) holds none of the batch-only
+/// buffers: its sessions run on `scratch` and the engine's own sampler.
 pub(crate) struct Qwen4ExpGraphBatchScratch {
     /// Only a batched DFlash2 target owns a drafter and pending verify blocks.
     pub(super) draft: Option<Box<Qwen4BatchDraftScratch>>,
     pub(crate) core: UnifiedScratch,
     pub(crate) scratch: Qwen4ExpGraphScratch,
     pub(crate) sync: StepSync,
-    pub(super) prefill: PrefillScratch,
+    prefill: Option<PrefillScratch>,
     pub(super) row_attn: Vec<RowAttnScratch>,
 }
 
@@ -2145,7 +2291,11 @@ impl Qwen4ExpGraphBatchScratch {
         let vocab = cfg.vocab_size;
         let (nq, hd) = (cfg.num_attention_heads, cfg.head_dim);
         let splits = sdpa_split64_scratch_splits(cfg.indexer.dense_limit());
-        let row_attn = (0..slots)
+        // `encode_batch_runs_dflash2` attends with `prefill` and its KV staging,
+        // the pass of a load without DFlash2 with `row_attn`. Neither touches
+        // the other's.
+        let has_dflash2 = exec.dflash2.is_some();
+        let row_attn = (0..if has_dflash2 { 0 } else { max_batch })
             .map(|_| {
                 Ok(RowAttnScratch {
                     qsa: QsaScratch::new(ctx, cfg, MAX_SEQ, 1)?,
@@ -2154,18 +2304,27 @@ impl Qwen4ExpGraphBatchScratch {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let prefill = PrefillScratch::new(
-            ctx,
-            cfg,
-            slots,
-            MAX_SEQ,
-            exec.ple_table(),
-            exec.mtp.is_some(),
-            exec.kv_format,
-            false,
-            None,
-            exec.loop_sidecar.as_deref(),
-        )?;
+        let mut prefill = (max_batch > 0)
+            .then(|| {
+                PrefillScratch::new(
+                    ctx,
+                    cfg,
+                    max_batch,
+                    MAX_SEQ,
+                    exec.ple_table(),
+                    exec.mtp.is_some(),
+                    exec.kv_format,
+                    false,
+                    None,
+                    exec.loop_sidecar.as_deref(),
+                )
+            })
+            .transpose()?;
+        if let Some(p) = &mut prefill
+            && !has_dflash2
+        {
+            p.kv_staging = None;
+        }
         // Qwen4Exp ping-pongs between `next_token[0]` and `next_token[1]` during
         // pipelined GPU decode, so allocate two U32 slots instead of one.
         let next_token = Tensor::zeros(ctx, &[2], DType::U32)?;
@@ -2184,7 +2343,7 @@ impl Qwen4ExpGraphBatchScratch {
             batch_draws,
             sampler,
         );
-        core.resize_session_slots(ctx, slots)?;
+        core.resize_session_slots(ctx, max_batch)?;
         Ok(Self {
             core,
             scratch: exec.new_scratch(ctx, capacity)?,
@@ -2193,6 +2352,11 @@ impl Qwen4ExpGraphBatchScratch {
             row_attn,
             draft: exec.new_batch_draft_scratch(ctx)?,
         })
+    }
+
+    /// The scratch of a batched decode step.
+    pub(super) fn batch_prefill(&self) -> Result<&PrefillScratch> {
+        self.prefill.as_ref().context("this Qwen4Exp load cannot batch decode rows")
     }
 
     pub(crate) fn buffers(&self) -> rows::Buffers<'_> {
@@ -2213,3 +2377,11 @@ impl rows::BatchScratch for Qwen4ExpGraphBatchScratch {
         rows::BatchScratch::sampler_at(&self.core, slot)
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_disk.rs"]
+mod disk_tests;
+
+#[cfg(test)]
+#[path = "../../../tests/unit/graph_ir/qwen4exp_state.rs"]
+mod tests;

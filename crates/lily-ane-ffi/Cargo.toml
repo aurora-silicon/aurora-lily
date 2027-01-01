@@ -1,0 +1,22 @@
+[package]
+name = "lily-ane-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0"
+publish = false
+description = "C ABI wrapper around lily-ane for Apple Neural Engine HWX compilation and Linux accel/ane runtime"
+
+[lib]
+name = "lily_ane"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+# Alias avoids colliding with this crate's own `[lib] name = "lily_ane"` in
+# integration tests and rustdoc (`--extern lily_ane=...` would appear twice).
+lily_ane_core = { package = "lily-ane", path = "../lily-ane" }
+anyhow = { version = "1.0.102", features = ["backtrace"] }
+libc = "0.2.189"
+
+[dev-dependencies]
+half = { version = "2.7.1", features = ["bytemuck"] }

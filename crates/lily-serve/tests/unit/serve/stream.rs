@@ -1038,3 +1038,63 @@ fn glimmer_calls_with_an_optional_string_reach_the_client() {
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].arguments, r#"{"path":"/tmp"}"#);
 }
+
+/// The closing tag is searched from where the last search ended, so it must
+/// be found wherever the tokens cut it, also after text of several bytes a
+/// character and in a second block after a longer first one.
+#[test]
+fn a_tool_end_split_at_any_byte_is_found() {
+    const OPEN: &str = "<tool_call>";
+    const BODY: &str = "<function=f><parameter=x>za\u{17c}\u{f3}\u{142}\u{107} \u{ff5c}</parameter></function>";
+    const END: &str = "</tool_call>";
+    let schema = serde_json::json!({"type": "function", "function": {
+        "name": "f", "parameters": {"properties": {"x": {"type": "string"}}}}});
+    let tools = ToolSchema::from_request(&[schema]).unwrap();
+    for cut in 1..END.len() {
+        let table = [OPEN, BODY, &END[..cut], &END[cut..]].map(|text| text.to_owned());
+        let mut p = OutputParser::new(
+            move |ids: &[u32]| Ok(ids.iter().map(|&i| &*table[i as usize]).collect()),
+            ParserConfig {
+                thinking_open: false,
+                tools: Some(tools.clone()),
+                stop_strings: vec![],
+                raw: false,
+                tool_call_ends_thinking: false,
+            },
+        );
+        // The first block is longer by a second body.
+        let (_, _, calls) = text_of(&run(&mut p, &[0, 1, 1, 2, 3, 0, 1, 2, 3]));
+        assert_eq!(p.tool_calls_emitted(), calls.len());
+        assert_eq!(
+            calls.last().map(|c| &*c.arguments),
+            Some("{\"x\":\"za\u{17c}\u{f3}\u{142}\u{107} \u{ff5c}\"}")
+        );
+    }
+}
+
+#[test]
+fn a_tool_loop_withholds_the_repeated_call_and_stops() {
+    let schema = serde_json::json!({"type": "function", "function": {
+        "name": "f", "parameters": {"properties": {"x": {"type": "string"}}}}});
+    let config = || ParserConfig {
+        thinking_open: false,
+        tools: Some(ToolSchema::from_request(std::slice::from_ref(&schema)).unwrap()),
+        stop_strings: vec![],
+        raw: false,
+        tool_call_ends_thinking: false,
+    };
+    let block = [5, 7, 8, 15, 9, 10, 6];
+    let ids = [&block[..], &block, &block, &[0]].concat();
+
+    let mut p = OutputParser::new(detok(TABLE), config())
+        .with_tool_loop_guard(ToolLoopGuard::new(2, &[]));
+    let (_, content, calls) = text_of(&run(&mut p, &ids));
+    assert_eq!((content.as_str(), calls.len()), ("", 1));
+    assert!(p.stopped);
+    assert_eq!(p.tool_loop(), Some(("f", 2)));
+
+    let mut off = OutputParser::new(detok(TABLE), config());
+    let (_, content, calls) = text_of(&run(&mut off, &ids));
+    assert_eq!((content.as_str(), calls.len()), ("Hello", 3));
+    assert_eq!(off.tool_loop(), None);
+}

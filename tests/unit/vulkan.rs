@@ -488,3 +488,35 @@ fn spirv_needs_matrix16_distinguishes_8x8_and_16x16_kernels() {
     assert!(!spirv_needs_matrix16(&words("gemm_bf16_nt_scalar")));
     assert!(spirv_needs_matrix16(&words("gemm_bf16_nt_nax")));
 }
+
+/// A large buffer allocated while zeroing is put off is handed over for
+/// another thread to zero, unless the host used it already: what was
+/// written into it then (a table of the model's) must stay.
+#[test]
+fn deferred_zeroing_hands_over_only_untouched_large_buffers() {
+    let ctx = MetalContext::new().expect("context");
+    let len = DEFER_ZEROING_BYTES;
+    let zeroing = ctx.defer_zeroing().expect("defer");
+    assert!(ctx.defer_zeroing().is_err(), "one at a time");
+    let untouched = ctx.new_buffer(len).expect("buffer");
+    let small = ctx.new_buffer(len - 1).expect("buffer");
+    let table = ctx.new_buffer_with_bytes(&vec![7u8; len]).expect("buffer");
+    drop(ctx.new_buffer(len).expect("dropped before the end"));
+    let owed = zeroing.finish();
+    assert_eq!(owed, [(untouched.contents_unzeroed(), len)]);
+    // SAFETY: mapped buffers of these lengths, used by nothing else.
+    let bytes = |buf: &Buffer| unsafe {
+        std::slice::from_raw_parts(buf.contents().as_ptr().cast::<u8>(), buf.length())
+    };
+    assert!(bytes(&small).iter().all(|&b| b == 0));
+    assert!(bytes(&table).iter().all(|&b| b == 7));
+
+    // Given up on: nothing is owed.
+    let zeroing = ctx.defer_zeroing().expect("defer again");
+    let kept = ctx.new_buffer(len).expect("buffer");
+    drop(zeroing);
+    assert!(!kept.unzeroed.get());
+    assert!(bytes(&kept).iter().all(|&b| b == 0));
+    // Outside a deferral every buffer is zeroed at once.
+    assert!(!ctx.new_buffer(len).expect("buffer").unzeroed.get());
+}

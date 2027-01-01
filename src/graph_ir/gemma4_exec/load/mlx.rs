@@ -351,6 +351,8 @@ impl Gemma4GraphExec {
             softcap,
             swa_ring_slots,
             prefill_rows: PREFILL_CHUNK,
+            // This loader keeps every expert resident.
+            layer_group: 0,
             verify_max_rows,
             draft: loaded_draft,
             vision: MultimodalTower::None,

@@ -29,6 +29,7 @@
     defined(KERNEL_glm53_gemm_q2_0) || defined(KERNEL_glm53_gemm_iq2_xs) || \
     defined(KERNEL_glm53_gemm_iq3_xxs) || defined(KERNEL_glm53_gemm_iq1_s) || \
     defined(KERNEL_glm53_gemm_iq1_m) || defined(KERNEL_glm53_gemm_iq4_xs) || \
+    defined(KERNEL_glm53_gemm_iq3_s) || \
     defined(KERNEL_glm53_gemm_moe_q1_0) || defined(KERNEL_glm53_gemm_moe_q1_0_r128) || \
     defined(KERNEL_glm53_gemm_moe_gate_up_q1_0) || defined(KERNEL_glm53_gemm_moe_gate_up_q1_0_r128) || \
     defined(KERNEL_glm53_gemm_moe_iq1_s) || defined(KERNEL_glm53_gemm_moe_iq1_s_r128) || \
@@ -238,7 +239,8 @@ uint glm53_bf16_bits(float f) {
     defined(KERNEL_glm53_gemm_q1_0) || \
     defined(KERNEL_glm53_gemm_q2_0) || defined(KERNEL_glm53_gemm_iq2_xs) || \
     defined(KERNEL_glm53_gemm_iq3_xxs) || defined(KERNEL_glm53_gemm_iq1_s) || \
-    defined(KERNEL_glm53_gemm_iq1_m) || defined(KERNEL_glm53_gemm_iq4_xs)
+    defined(KERNEL_glm53_gemm_iq1_m) || defined(KERNEL_glm53_gemm_iq4_xs) || \
+    defined(KERNEL_glm53_gemm_iq3_s) || defined(KERNEL_glm53_gemm_iq2_xxs)
 #define GEMM_GENERIC
 #endif
 
@@ -344,6 +346,10 @@ uint gm_bf16_bits(float f) {
 #define GEMM_TYPE GLM53_IQ2_XS
 #elif defined(KERNEL_glm53_gemm_iq3_xxs)
 #define GEMM_TYPE GLM53_IQ3_XXS
+#elif defined(KERNEL_glm53_gemm_iq3_s)
+#define GEMM_TYPE GLM53_IQ3_S
+#elif defined(KERNEL_glm53_gemm_iq2_xxs)
+#define GEMM_TYPE GLM53_IQ2_XXS
 #elif defined(KERNEL_glm53_gemm_iq1_s)
 #define GEMM_TYPE GLM53_IQ1_S
 #elif defined(KERNEL_glm53_gemm_iq1_m)

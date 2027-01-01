@@ -26,6 +26,7 @@ use serde_json::{Value, json};
 use super::api::{self, Kind, Prepared};
 use super::batch::BatchStats;
 use super::dashboard::{self, Board};
+use super::disk::DiskStore;
 use super::pin::InFlight;
 use super::session::{
     CachedImage, DecodeCheckpoints, Evictions, Session, SessionStore,
@@ -566,7 +567,7 @@ impl<M: LanguageModel> PrefillChunks<M> for Alone {
         let (board, chunk) = (
             engine.board.clone(),
             match media {
-                PrefillMedia::Qwen4(_) => engine
+                PrefillMedia::Qwen4(_) | PrefillMedia::Gemma4(_) => engine
                     .model
                     .prefill_chunk_constraints()
                     .map(|c| c.max_chunk)
@@ -611,6 +612,30 @@ impl<M: LanguageModel> PrefillChunks<M> for Alone {
     }
 }
 
+/// The images of a prompt as the session cache identifies them.
+pub(super) fn cached_images(p: &Prepared) -> Vec<CachedImage> {
+    let mut images: Vec<CachedImage> =
+        p.images.iter().map(|i| CachedImage::new(i.span, i.digest)).collect();
+    for item in &p.gemma4_media {
+        for (ci, sp) in item.spans.iter().enumerate() {
+            let (grid_h, grid_w) = match &item.payload {
+                api::Gemma4MediaPayload::Image(v) => (v.grid_h, v.grid_w),
+                api::Gemma4MediaPayload::Audio(_) => (0, ci),
+            };
+            images.push(CachedImage::new(
+                lily::qwen4exp::ImageSpan {
+                    start: sp.start,
+                    len: sp.len,
+                    grid_h,
+                    grid_w,
+                },
+                item.digest,
+            ));
+        }
+    }
+    images
+}
+
 impl<M: LanguageModel> Engine<M> {
     /// Everything before a request's decode: the session cache lookup, the
     /// vision tower, the durable prefix entry, the prefill up to the last
@@ -640,27 +665,13 @@ impl<M: LanguageModel> Engine<M> {
             return Err(ContextExceeded { prompt, context }.into());
         }
         let n = p.prompt.len();
-        let mut images: Vec<CachedImage> =
-            p.images.iter().map(|i| CachedImage::new(i.span, i.digest)).collect();
-        let mut image_tokens: usize = p.images.iter().map(|i| i.span.len).sum();
-        for item in &p.gemma4_media {
-            for (ci, sp) in item.spans.iter().enumerate() {
-                let (grid_h, grid_w) = match &item.payload {
-                    api::Gemma4MediaPayload::Image(v) => (v.grid_h, v.grid_w),
-                    api::Gemma4MediaPayload::Audio(_) => (0, ci),
-                };
-                images.push(CachedImage::new(
-                    lily::qwen4exp::ImageSpan {
-                        start: sp.start,
-                        len: sp.len,
-                        grid_h,
-                        grid_w,
-                    },
-                    item.digest,
-                ));
-                image_tokens += sp.len;
-            }
-        }
+        let images = cached_images(&p);
+        let image_tokens: usize = p.images.iter().map(|i| i.span.len).sum::<usize>()
+            + p.gemma4_media
+                .iter()
+                .flat_map(|m| &m.spans)
+                .map(|s| s.len)
+                .sum::<usize>();
         let media_count = p.images.len() + p.gemma4_media.len();
         // The diagnostics' samples: the engine thread's counters and the
         // system's paging counters, here, at the end of the prefill and at
@@ -822,6 +833,12 @@ impl<M: LanguageModel> Engine<M> {
                     Ok(Some(_)) => {
                         durable = Some((b, write_started.elapsed().as_secs_f64()))
                     }
+                    // The budget logs what it refuses, but not every time.
+                    Ok(None)
+                        if self
+                            .sessions
+                            .disk()
+                            .is_some_and(DiskStore::over_daily_writes) => {}
                     Ok(None) => eprintln!(
                         "session cache: the disk tier did not keep the durable prefix at {b}"
                     ),
@@ -1050,7 +1067,8 @@ impl<M: LanguageModel> Engine<M> {
                     && self.thinking_tokens.as_ref().is_none_or(|t| t.tool_calls()),
             },
         )
-        .with_tool_grammar(tokenizer.tool_grammar());
+        .with_tool_grammar(tokenizer.tool_grammar())
+        .with_tool_loop_guard(p.tool_loop.clone());
         // A model that opens its reasoning itself may find it opened by the
         // prompt (Gemma after a tool response).
         let parser = match tokenizer.tool_grammar().think_open() {
@@ -1320,6 +1338,17 @@ pub(super) enum Ending<'e> {
     FailedUnder(&'e anyhow::Error, Option<&'e str>),
 }
 
+/// The API's name for how a decode with `calls` tool calls ended. One that
+/// the tool-loop guard ended (`looped`) is over even after other calls.
+fn finish_reason(finish: FinishReason, calls: usize, looped: bool) -> &'static str {
+    match finish {
+        _ if looped => "stop",
+        FinishReason::Length => "length",
+        _ if calls > 0 => "tool_calls",
+        _ => "stop",
+    }
+}
+
 /// Ends a response with an error: an error body when nothing was sent yet,
 /// an error event and the end of the stream when an event stream started.
 fn error_end(sink: &mut Sink, stream: bool, status: u16, message: &str) {
@@ -1502,11 +1531,18 @@ impl<M: LanguageModel> Engine<M> {
         // they are generated text the state was fed, so they count as
         // completion tokens (and, inside the block, as reasoning tokens).
         let completion_tokens = decoded.tokens.len();
-        let finish_reason = match decoded.finish {
-            FinishReason::Length => "length",
-            _ if parser.tool_calls_emitted() > 0 => "tool_calls",
-            _ => "stop",
-        };
+        if let Some((name, repeats)) = parser.tool_loop() {
+            eprintln!(
+                "warning: {}: tool loop: the model made the same {name:?} call {repeats} times in a row; \
+                 the last one was withheld and the turn ended (--tool-loop-max-repeats)",
+                out.id
+            );
+        }
+        let finish_reason = finish_reason(
+            decoded.finish,
+            parser.tool_calls_emitted(),
+            parser.tool_loop().is_some(),
+        );
         // The numbers the line below prints, as JSON: attached to the
         // response below and kept for `GET /v1/timings`. Recorded before the
         // cancellation checks so the log and the ring buffer never disagree.

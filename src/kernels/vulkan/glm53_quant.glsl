@@ -365,7 +365,7 @@ void glm53_decode_iq2_s(uint64_t row, uint t, out float w[32]) {
         const uint signs = (sg >> (8u * l)) & 0xffu;
         const float dl = l < 2u ? db0 : db1;
         [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            const float v = dl * float(((k < 4u ? lo : hi) >> (8u * (k & 3u))) & 0xffu);
+            const float v = GLM53_WEIGHT(dl, float(((k < 4u ? lo : hi) >> (8u * (k & 3u))) & 0xffu));
             w[8u * l + k] = (signs >> k & 1u) != 0u ? -v : v;
         }
     }
@@ -494,7 +494,7 @@ void glm53_decode_iq2_xs(uint64_t row, uint t, out float w[32]) {
         const uint hi = glm53_iq2xs_grid[2u * g + 1u];
         const float dl = l < 2u ? db0 : db1;
         [[unroll]] for (uint k = 0u; k < 8u; k++) {
-            const float v = dl * float(((k < 4u ? lo : hi) >> (8u * (k & 3u))) & 0xffu);
+            const float v = GLM53_WEIGHT(dl, float(((k < 4u ? lo : hi) >> (8u * (k & 3u))) & 0xffu));
             w[8u * l + k] = ((signs >> k) & 1u) != 0u ? -v : v;
         }
     }
@@ -515,8 +515,8 @@ void glm53_decode_iq3_xxs(uint64_t row, uint t, out float w[32]) {
         const uint g1 = glm53_iq3xxs_grid[pair & 0xffu];
         const uint g2 = glm53_iq3xxs_grid[pair >> 8u];
         [[unroll]] for (uint k = 0u; k < 4u; k++) {
-            const float v1 = db * float((g1 >> (8u * k)) & 0xffu);
-            const float v2 = db * float((g2 >> (8u * k)) & 0xffu);
+            const float v1 = GLM53_WEIGHT(db, float((g1 >> (8u * k)) & 0xffu));
+            const float v2 = GLM53_WEIGHT(db, float((g2 >> (8u * k)) & 0xffu));
             w[8u * l + k] = ((signs >> k) & 1u) != 0u ? -v1 : v1;
             w[8u * l + k + 4u] = ((signs >> (k + 4u)) & 1u) != 0u ? -v2 : v2;
         }
@@ -542,8 +542,8 @@ void glm53_decode_iq3_s(uint64_t row, uint t, out float w[32]) {
         const uint g1 = glm53_iq3s_grid[i1];
         const uint g2 = glm53_iq3s_grid[i2];
         [[unroll]] for (uint k = 0u; k < 4u; k++) {
-            const float v1 = dl * float((g1 >> (8u * k)) & 0xffu);
-            const float v2 = dl * float((g2 >> (8u * k)) & 0xffu);
+            const float v1 = GLM53_WEIGHT(dl, float((g1 >> (8u * k)) & 0xffu));
+            const float v2 = GLM53_WEIGHT(dl, float((g2 >> (8u * k)) & 0xffu));
             w[8u * l + k] = ((signs >> k) & 1u) != 0u ? -v1 : v1;
             w[8u * l + k + 4u] = ((signs >> (k + 4u)) & 1u) != 0u ? -v2 : v2;
         }
@@ -594,7 +594,7 @@ void glm53_decode_iq1_m(uint64_t row, uint t, out float w[32]) {
         const uint p16 = (glm53_iq1s_grid_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
         [[unroll]] for (uint k = 0u; k < 8u; k++) {
             const int g = bitfieldExtract(int(p16), int(2u * k), 2);
-            w[8u * l + k] = dl * (float(g) + delta);
+            w[8u * l + k] = GLM53_WEIGHT(dl, float(g) + delta);
         }
     }
 }

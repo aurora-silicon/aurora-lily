@@ -299,7 +299,7 @@ Key flags (`lily-bench --help` lists all):
 | `--decode-steps N` | generated tokens (default 64) |
 | `--drafts N`, `--dflash2 DIR` | speculative decoding with native MTP/DSpark or DFlash2 |
 | `--sample --seed S` | checkpoint sampling defaults instead of greedy decoding |
-| `--kv-cache FMT`, `--cached-states FMT` | attention KV (`q8`, `q4`, `nvfp4`, `bf16`) and GDN checkpoint (`int8`, `exact`) formats |
+| `--kv-cache FMT`, `--cached-states FMT` | attention KV (`q8`, `q4`, `nvfp4`, `nvfp4h`, `bf16`) and GDN checkpoint (`int8`, `exact`) formats |
 | `--batch-rows N`, `--no-park` | measure multi-session shared decode steps (with or without parking) |
 | `--tail-len N --tails K` | measure short follow-up prefill chunks after a `--prompt-len` prefix |
 | `--memory-limit-gb G` | cap GPU allocation in GiB (engages `ExpertCache` when needed) |

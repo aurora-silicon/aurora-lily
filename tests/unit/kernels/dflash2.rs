@@ -650,7 +650,7 @@ fn dflash2_pack_aux_hc_mean_and_f32_bridges_match_cpu_ref() {
 #[test]
 fn dflash2_conv_add_rmsnorm_matches_cpu_ref() {
     let ctx = MetalContext::new().unwrap();
-    for h in [2048usize, 2560, 4096] {
+    for h in [2048usize, 2560, 4096, 6656, 8192] {
         let (rows, group_size, taps, block_size) = (6, 16, 2, 6);
         let num_groups = h / group_size;
         let eps = 1e-6f32;
@@ -716,6 +716,224 @@ fn dflash2_conv_add_rmsnorm_matches_cpu_ref() {
                 );
             }
         }
+    }
+}
+
+/// Seeded inputs of one draft-layer epilogue, for running the fused kernel and
+/// the three it replaces on the same values.
+struct EpilogueInputs {
+    y: Tensor,
+    x_v: Vec<f32>,
+    delta: Tensor,
+    base: Tensor,
+    norm_w: Tensor,
+    rows: usize,
+    h: usize,
+    group_size: usize,
+}
+
+impl EpilogueInputs {
+    const TAPS: usize = 2;
+    const BLOCK: usize = 8;
+    const EPS: f32 = 1e-5;
+
+    fn new(ctx: &MetalContext, rows: usize, h: usize, group_size: usize) -> Self {
+        let mut rng = 0x6656u64 ^ ((h * 32 + group_size) as u64);
+        let mut vals = |n: usize, scale: f32, bias: f32| -> Vec<f32> {
+            (0..n).map(|_| f32_to_bf16_round(bias + scale * lcg(&mut rng))).collect()
+        };
+        let delta_cols = 2 * Self::TAPS * (h / group_size);
+        Self {
+            y: bf16_tensor(ctx, &vals(rows * h, 0.5, 0.0), &[rows, h]),
+            x_v: vals(rows * h, 0.5, 0.0),
+            delta: bf16_tensor(
+                ctx,
+                &vals(rows * delta_cols, 0.2, 0.0),
+                &[rows, delta_cols],
+            ),
+            base: bf16_tensor(
+                ctx,
+                &vals(2 * Self::TAPS * h, 1.0, 0.0),
+                &[2, Self::TAPS, h],
+            ),
+            norm_w: bf16_tensor(ctx, &vals(h, 0.1, 1.0), &[h]),
+            rows,
+            h,
+            group_size,
+        }
+    }
+
+    fn residual(&self, ctx: &MetalContext) -> Tensor {
+        bf16_tensor(ctx, &self.x_v, &[self.rows, self.h])
+    }
+
+    fn fused(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        x: &Tensor,
+        out: &Tensor,
+    ) -> Result<()> {
+        conv_add_rmsnorm_bf16(
+            ctx,
+            pass,
+            &self.y,
+            &self.delta,
+            &self.base,
+            x,
+            &self.norm_w,
+            out,
+            self.rows,
+            self.h,
+            self.group_size,
+            Self::TAPS,
+            1,
+            Self::BLOCK,
+            Self::EPS,
+        )?;
+        pass.level_barrier(&[x, out])
+    }
+
+    fn separate(
+        &self,
+        ctx: &MetalContext,
+        pass: &ComputePass<'_>,
+        conv: &Tensor,
+        x: &Tensor,
+        out: &Tensor,
+    ) -> Result<()> {
+        grouped_conv_bf16(
+            ctx,
+            pass,
+            &self.y,
+            &self.delta,
+            &self.base,
+            conv,
+            self.rows,
+            self.h,
+            self.group_size,
+            Self::TAPS,
+            1,
+            Self::BLOCK,
+        )?;
+        pass.level_barrier(&[conv])?;
+        crate::kernels::elementwise::add_bf16(ctx, pass, x, conv, x)?;
+        pass.level_barrier(&[x])?;
+        crate::kernels::norm::rmsnorm_bf16(
+            ctx,
+            pass,
+            x,
+            &self.norm_w,
+            out,
+            Self::EPS,
+            0.0,
+        )?;
+        pass.level_barrier(&[out])
+    }
+}
+
+/// BF16 bits on a line where neighbouring values differ by one.
+fn bf16_order(v: f32) -> i32 {
+    let bits = i32::from(bf16::from_f32(v).to_bits());
+    if bits & 0x8000 != 0 { 0x8000 - bits } else { bits }
+}
+
+#[test]
+fn dflash2_conv_add_rmsnorm_matches_separate_kernels() {
+    let ctx = MetalContext::new().unwrap();
+    // Glimmer's 6656 and both sides of the 4096 and 8192 register-cache limits.
+    // Groups of 2 cannot take the vec4 kernels, so they run the scalar ones.
+    for (h, group_size) in
+        [(4096usize, 16usize), (4112, 16), (6656, 16), (8192, 16), (6656, 2), (8192, 2)]
+    {
+        let rows = 16;
+        let inp = EpilogueInputs::new(&ctx, rows, h, group_size);
+        let (x_fused, x_sep) = (inp.residual(&ctx), inp.residual(&ctx));
+        let zeros = || Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
+        let (out_fused, out_sep, conv) = (zeros(), zeros(), zeros());
+
+        let pass = ctx.begin().unwrap();
+        inp.fused(&ctx, &pass, &x_fused, &out_fused).unwrap();
+        inp.separate(&ctx, &pass, &conv, &x_sep, &out_sep).unwrap();
+        pass.commit_wait().unwrap();
+
+        let (xf, xs) = (read_bf16(&x_fused), read_bf16(&x_sep));
+        let (nf, ns) = (read_bf16(&out_fused), read_bf16(&out_sep));
+        for i in 0..rows * h {
+            let at = format!("h={h} group={group_size} r={} c={}", i / h, i % h);
+            assert_eq!(xf[i].to_bits(), xs[i].to_bits(), "residual {at}");
+            assert!(
+                (bf16_order(nf[i]) - bf16_order(ns[i])).abs() <= 1,
+                "norm {at}: fused {} separate {}",
+                nf[i],
+                ns[i]
+            );
+        }
+    }
+}
+
+#[test]
+fn dflash2_conv_add_rmsnorm_rejects_rows_wider_than_its_cache() {
+    let ctx = MetalContext::new().unwrap();
+    let h = 8208;
+    let inp = EpilogueInputs::new(&ctx, 1, h, 16);
+    let (x, out) =
+        (inp.residual(&ctx), Tensor::zeros(&ctx, &[1, h], DType::BF16).unwrap());
+    let pass = ctx.begin().unwrap();
+    let err = inp.fused(&ctx, &pass, &x, &out).unwrap_err().to_string();
+    assert!(err.contains("h=8208"), "{err}");
+}
+
+/// Interleaved A/B of the fused epilogue against the three kernels it replaces,
+/// at the widths of Qwen4 and Glimmer.
+#[test]
+#[ignore = "timing only"]
+fn dflash2_conv_add_rmsnorm_timing() {
+    const ITERS: usize = 64;
+    const ROUNDS: usize = 15;
+    let ctx = MetalContext::new().unwrap();
+    for (h, rows) in [(2560usize, 6usize), (6656, 1), (6656, 6), (6656, 16)] {
+        let inp = EpilogueInputs::new(&ctx, rows, h, 16);
+        let x = inp.residual(&ctx);
+        let out = Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
+        let conv = Tensor::zeros(&ctx, &[rows, h], DType::BF16).unwrap();
+        let time = |fused: bool| -> f64 {
+            let pass = ctx.begin_concurrent().unwrap();
+            for _ in 0..ITERS {
+                if fused {
+                    inp.fused(&ctx, &pass, &x, &out).unwrap();
+                } else {
+                    inp.separate(&ctx, &pass, &conv, &x, &out).unwrap();
+                }
+            }
+            let done = pass.commit().unwrap().wait_retain().unwrap();
+            let t = done.timing().unwrap();
+            (t.gpu_end_secs - t.gpu_start_secs) * 1e6 / ITERS as f64
+        };
+        // The first round compiles the pipelines and warms the GPU up.
+        let (mut fused, mut separate) = (Vec::new(), Vec::new());
+        for round in 0..=ROUNDS {
+            let (f, s) = if round % 2 == 0 {
+                let f = time(true);
+                (f, time(false))
+            } else {
+                let s = time(false);
+                (time(true), s)
+            };
+            if round > 0 {
+                fused.push(f);
+                separate.push(s);
+            }
+        }
+        let wins = fused.iter().zip(&separate).filter(|(f, s)| f < s).count();
+        fused.sort_by(f64::total_cmp);
+        separate.sort_by(f64::total_cmp);
+        let (f, s) = (fused[ROUNDS / 2], separate[ROUNDS / 2]);
+        eprintln!(
+            "h={h} rows={rows}: fused {f:.2} us, separate {s:.2} us ({:+.1}%), \
+             fused won {wins}/{ROUNDS}",
+            (f / s - 1.0) * 100.0
+        );
     }
 }
 

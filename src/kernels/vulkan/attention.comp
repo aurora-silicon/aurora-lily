@@ -473,7 +473,7 @@ void main() {
 //          7 k_scales, 8 v_new, 9 v_vals, 10 v_scales, 11 idx_qk,
 //          12 idx_q_norm, 13 idx_q_out, 14 idx_keys.
 // Params: 15 D, 16 idx_D, 17 rot, 18 base_pos, 19 theta, 20 eps, 21 max_seq,
-//         22 rope_delta, 23 nq, 24 nkv, 25 n_idx.
+//         22 rope_delta, 23 nq, 24 nkv, 25 n_idx, 26 idx_ring_mask.
 #ifdef KERNEL_attn_qkv_qsa_prep_q8
 shared uint16_t roped_fused[256];
 void main() {
@@ -483,6 +483,7 @@ void main() {
     const uint max_seq = arg_u32(21);
     const int rope_delta = arg_i32(22);
     const uint nq = arg_u32(23), nkv = arg_u32(24), n_idx = arg_u32(25);
+    const uint idx_ring_mask = arg_u32(26);
     const uint wg = threadgroup_position_in_grid.x;
     const uint row = threadgroup_position_in_grid.y;
     const uint pos = base_pos + row;
@@ -570,7 +571,7 @@ void main() {
         return;
     }
     if (tid < idx_D) {
-        U16(arg(14) + 2u * uint64_t(pos) * idx_D).v[tid] =
+        U16(arg(14) + 2u * uint64_t(pos & idx_ring_mask) * idx_D).v[tid] =
             U16(arg(11) + 2u * (uint64_t(row) * (n_idx + 1u) * idx_D + uint64_t(n_idx) * idx_D)).v[tid];
     }
 }

@@ -55,6 +55,9 @@
     defined(KERNEL_gemma4_moe_down_q5_1)
 #define GLM53_EXT_TYPES
 #endif
+#ifdef KERNEL_gemma4_embed_iq3_xxs
+#define GLM53_INKLING_TYPES
+#endif
 #include "common.glsl"
 #include "glm53_quant.glsl"
 #include "gemma4_half.glsl"
@@ -83,7 +86,7 @@ float gemma4_gelu(float x) {
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_gemma4_embed_q8_0) || defined(KERNEL_gemma4_embed_q5_k) || \
     defined(KERNEL_gemma4_embed_q6_k) || defined(KERNEL_gemma4_embed_q4_k) || \
-    defined(KERNEL_gemma4_embed_bf16)
+    defined(KERNEL_gemma4_embed_bf16) || defined(KERNEL_gemma4_embed_iq3_xxs)
 #if defined(KERNEL_gemma4_embed_q8_0)
 #define EMBED_TYPE GLM53_Q8_0
 #elif defined(KERNEL_gemma4_embed_q5_k)
@@ -92,6 +95,8 @@ float gemma4_gelu(float x) {
 #define EMBED_TYPE GLM53_Q6_K
 #elif defined(KERNEL_gemma4_embed_bf16)
 #define EMBED_TYPE GLM53_BF16
+#elif defined(KERNEL_gemma4_embed_iq3_xxs)
+#define EMBED_TYPE GLM53_IQ3_XXS
 #else
 #define EMBED_TYPE GLM53_Q4_K
 #endif

@@ -387,6 +387,7 @@ impl Qwen4ExpGraphExec {
                 "qwen4_sdpa_tree_split_nvfp4",
                 "qwen4_kv_idx_compact_tree_nvfp4",
             ),
+            KvFormat::Nvfp4H => return Ok(()),
         };
         let pipelines: &[(&'static str, [u32; 3])] = &[
             ("dflash2_tree_selector_bf16", [256, 1, 1]),

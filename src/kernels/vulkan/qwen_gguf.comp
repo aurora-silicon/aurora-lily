@@ -26,8 +26,8 @@
     defined(KERNEL_qg_gemv_q6_k_m3) || defined(KERNEL_qg_gemv_q6_k_m4) || \
     defined(KERNEL_qg_gemv_iq4_nl_m1) || defined(KERNEL_qg_gemv_iq4_nl_m2) || \
     defined(KERNEL_qg_gemv_iq4_nl_m3) || defined(KERNEL_qg_gemv_iq4_nl_m4) || \
-    defined(KERNEL_qg_dequant_q5_k) || defined(KERNEL_qg_dequant_q6_k) || \
-    defined(KERNEL_qg_dequant_iq4_nl) || \
+    defined(KERNEL_qg_dequant_q4_0) || defined(KERNEL_qg_dequant_q5_k) || \
+    defined(KERNEL_qg_dequant_q6_k) || defined(KERNEL_qg_dequant_iq4_nl) || \
     defined(KERNEL_qg_embed_q5_k) || defined(KERNEL_qg_embed_q6_k) || \
     defined(KERNEL_qg_embed_iq4_nl) || \
     defined(KERNEL_qg_embed_narrow_q5_k) || defined(KERNEL_qg_embed_narrow_q6_k) || \
@@ -801,9 +801,10 @@ void main() {
 // ---------------------------------------------------------------------------
 #if defined(KERNEL_qg_dequant_q8_0) || defined(KERNEL_qg_dequant_f16) || \
     defined(KERNEL_qg_dequant_f32) || defined(KERNEL_qg_dequant_bf16) || \
-    defined(KERNEL_qg_dequant_q4_k) || defined(KERNEL_qg_dequant_q5_k) || \
-    defined(KERNEL_qg_dequant_q6_k) || defined(KERNEL_qg_dequant_iq4_nl) || \
-    defined(KERNEL_qg_dequant_iq4_xs) || defined(KERNEL_qg_dequant_q5_1)
+    defined(KERNEL_qg_dequant_q4_0) || defined(KERNEL_qg_dequant_q4_k) || \
+    defined(KERNEL_qg_dequant_q5_k) || defined(KERNEL_qg_dequant_q6_k) || \
+    defined(KERNEL_qg_dequant_iq4_nl) || defined(KERNEL_qg_dequant_iq4_xs) || \
+    defined(KERNEL_qg_dequant_q5_1)
 #if defined(KERNEL_qg_dequant_q8_0)
 #define QG_DQ_TYPE GLM53_Q8_0
 #elif defined(KERNEL_qg_dequant_f16)
@@ -812,6 +813,8 @@ void main() {
 #define QG_DQ_TYPE GLM53_F32
 #elif defined(KERNEL_qg_dequant_bf16)
 #define QG_DQ_TYPE GLM53_BF16
+#elif defined(KERNEL_qg_dequant_q4_0)
+#define QG_DQ_TYPE GLM53_Q4_0
 #elif defined(KERNEL_qg_dequant_q4_k)
 #define QG_DQ_TYPE GLM53_Q4_K
 #elif defined(KERNEL_qg_dequant_q5_k)

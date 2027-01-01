@@ -35,7 +35,7 @@ fn run(ctx: &MetalContext, f: impl FnOnce(&ComputePass<'_>)) {
 }
 
 /// Random blocks with small scales (Q8_0, IQ4_NL, Q4_K, Q5_K, Q6_K,
-/// IQ2_XXS, IQ2_S; F32 values in -0.1..0.1).
+/// IQ2_XXS, IQ2_S, IQ3_XXS; F32 values in -0.1..0.1).
 fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
     if ty == GgmlType::F32 {
         return (0..values)
@@ -50,9 +50,11 @@ fn random_blocks(rng: &mut StdRng, ty: GgmlType, values: usize) -> Vec<u8> {
     };
     for blk in b.chunks_exact_mut(bb) {
         match ty {
-            GgmlType::Q8_0 | GgmlType::Iq4Nl | GgmlType::Iq2Xxs | GgmlType::Iq2S => {
-                put(blk, 0, rng.gen_range(0.001..0.01))
-            }
+            GgmlType::Q8_0
+            | GgmlType::Iq4Nl
+            | GgmlType::Iq2Xxs
+            | GgmlType::Iq2S
+            | GgmlType::Iq3Xxs => put(blk, 0, rng.gen_range(0.001..0.01)),
             GgmlType::Q6K => put(blk, 208, rng.gen_range(0.001..0.01)),
             GgmlType::Q4K | GgmlType::Q5K => {
                 put(blk, 0, rng.gen_range(0.001..0.01));
@@ -734,7 +736,7 @@ fn embed_geglu_softcap_match_cpu() {
     let ctx = ctx();
     let mut rng = StdRng::seed_from_u64(13);
     let (vocab, n) = (40, 2816);
-    for ty in [GgmlType::Q8_0, GgmlType::Q5K] {
+    for ty in [GgmlType::Q8_0, GgmlType::Q5K, GgmlType::Iq3Xxs] {
         let raw = random_blocks(&mut rng, ty, vocab * n);
         let table = QWeight::from_bytes(&ctx, &raw, ty, n, vocab).unwrap();
         let w = decode(ty, &raw);

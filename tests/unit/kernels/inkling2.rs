@@ -692,6 +692,61 @@ fn glimmer_prompt_attention_matches_cpu() {
     }
 }
 
+/// With 8x8 matrices a full prompt chunk runs beside split scratch for 16 rows and
+/// leaves it alone. A decode of 16 rows stays inside it, also in the most groups.
+#[cfg(target_os = "linux")]
+#[test]
+fn glimmer_prompt_leaves_decode_scratch_alone() {
+    use crate::kernels::gated_attention::glimmer::{part_scratch, small_matrices};
+    let ctx = ctx();
+    if !small_matrices(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(20261230);
+    let (width, verify) = (32 * 128, 16);
+    let len = verify * 32 * ATTN_SPLIT_MAX_CHUNKS * 130;
+    let mark = 12345.0f32;
+    let partial = Tensor::from_f32(&ctx, &vec![mark; len], &[len]).unwrap();
+    for (rows, pos, window, slots) in
+        [(512, 64, 0, 576), (512, 300, 256, 768), (verify, 8192, 0, 8208)]
+    {
+        let (k, tk) = glimmer_cache(&ctx, &mut rng, pos + rows, slots);
+        let (v, tv) = glimmer_cache(&ctx, &mut rng, pos + rows, slots);
+        let q = f32s(&mut rng, rows * width, -4.0, 4.0);
+        let gate = f32s(&mut rng, rows * width, -2.0, 2.0);
+        let tq = Tensor::from_f32(&ctx, &q, &[rows, width]).unwrap();
+        let tg = Tensor::from_f32(&ctx, &gate, &[rows, width]).unwrap();
+        let out = Tensor::zeros(&ctx, &[rows, width], DType::F32).unwrap();
+        let prompt = rows > verify;
+        run(&ctx, |p| {
+            glimmer_attention(
+                &ctx, p, &tq, &tk, &tv, &tg, &out, &partial, &tq, rows, pos, window,
+                prompt,
+            )
+            .unwrap();
+        });
+        let scaled: Vec<_> = q.iter().map(|x| x / 128f32.sqrt()).collect();
+        let bounds: Vec<_> = (pos + 1..=pos + rows)
+            .flat_map(|end| {
+                let first = if window > 0 { end.saturating_sub(window) } else { 0 };
+                [first as u32, end as u32]
+            })
+            .collect();
+        let mut expected =
+            crate::cpu_ref::eg2_attention(&scaled, &k, &v, &bounds, 32, 2, 128, 0);
+        for (value, g) in expected.iter_mut().zip(gate) {
+            *value /= 1.0 + (-g).exp();
+        }
+        assert_close(&out.to_f32().unwrap(), &expected, 2e-3, 1e-3);
+
+        let after = partial.to_f32().unwrap();
+        let used = if prompt { 0 } else { part_scratch(verify, 32) };
+        assert!(used < len);
+        assert!(after[used..].iter().all(|x| *x == mark), "rows {rows} at {pos}");
+        assert_eq!(prompt, after[..used].iter().all(|x| *x == mark));
+    }
+}
+
 /// A node of a draft tree gets the bits that it gets as the last row of its path.
 #[cfg(target_os = "linux")]
 #[test]

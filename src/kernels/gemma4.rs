@@ -61,6 +61,7 @@ pub fn embed(
         GgmlType::Q6K => "gemma4_embed_q6_k",
         GgmlType::Q4K => "gemma4_embed_q4_k",
         GgmlType::Bf16 => "gemma4_embed_bf16",
+        GgmlType::Iq3Xxs => "gemma4_embed_iq3_xxs",
         other => anyhow::bail!("no Gemma embedding over {other:?}"),
     };
     let tasks = table.cols / 32;
@@ -1175,7 +1176,9 @@ fn moe_down_iq4_nl_xh_with_r(
     )
 }
 
-/// Scratch of [`moe_grouped`] for runs of up to `pairs` routed pairs.
+/// Scratch of [`moe_grouped`] for runs of up to `pairs` routed pairs. A clone
+/// shares the tensors.
+#[derive(Clone)]
 pub struct MoeGroupScratch {
     pairs: Tensor,
     tiles: Tensor,

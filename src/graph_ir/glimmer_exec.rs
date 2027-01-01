@@ -94,6 +94,20 @@ const DEFAULT_LOGIT_SOFTCAP: f32 = 20.0;
 
 const CANONICAL_PARTIAL_ROW: usize =
     CANONICAL_NQ * ATTN_SPLIT_MAX_CHUNKS * (CANONICAL_HD + 2);
+
+/// Rows of split scratch to hold. A decode or verify pass has at most [`VERIFY`].
+const fn partial_rows(prompt_uses_partial: bool) -> usize {
+    if prompt_uses_partial { PREFILL_CHUNK } else { VERIFY }
+}
+
+/// Whether each layer of a pass over `rows` rows is a GPU job of its own. A
+/// layer is about 13 dispatches, so a batch of 128 holds nine or ten: without
+/// matrix units, a 512-row prompt over low-bit weights can keep an M1 on one
+/// such job for longer than the kernel driver allows, and the device is lost.
+const fn layer_jobs(rows: usize, matrix_units: bool) -> bool {
+    rows > VERIFY && !matrix_units
+}
+
 const CANONICAL_DRAFT_WIDTH: usize = 1024;
 const CANONICAL_DRAFT_LAYERS: usize = 5;
 const CANONICAL_TARGET: DFlash2TargetInfo = DFlash2TargetInfo {
@@ -285,8 +299,40 @@ impl GlimmerGraphSnapshot {
     }
 
     pub(crate) fn layout(&self) -> Result<Vec<Segment>> {
-        ensure!(self.draft.is_none(), "Glimmer DFlash2 snapshot cannot be persisted");
-        self.core.layout()
+        let mut out = self.core.layout()?;
+        if let Some(d) = &self.draft {
+            out.extend(d.section(self.pos(), false));
+        }
+        Ok(out)
+    }
+
+    /// Reads what [`Self::layout`] wrote, for a load with the drafter `draft`
+    /// whose rings have the given slots.
+    pub(crate) fn read(
+        ctx: &MetalContext,
+        plans: &[LayerStatePlan],
+        max_seq: usize,
+        draft: Option<(&DFlash2Config, usize)>,
+        r: &mut dyn Read,
+    ) -> Result<Self> {
+        let core = UnifiedState::read_snapshot_head(
+            ctx,
+            plans,
+            max_seq,
+            crate::kernels::state_codec::CachedStates::Exact,
+            r,
+        )?;
+        let draft = match draft {
+            Some((cfg, slots)) => {
+                DFlash2Snapshot::read_section(ctx, cfg, slots, core.pos(), r)?
+                    .map(|(d, _)| Rc::new(d))
+            }
+            None => {
+                crate::dflash2::skip_section(r, "Glimmer snapshot")?;
+                None
+            }
+        };
+        Ok(Self { core, draft })
     }
 }
 
@@ -301,7 +347,17 @@ pub(crate) struct GlimmerGraphState {
 impl GlimmerGraphState {
     #[cfg(test)]
     pub(crate) fn from_core(core: UnifiedState) -> Self {
-        Self { core, draft: None, pending: None }
+        Self::from_parts(core, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_parts(core: UnifiedState, draft: Option<DFlash2State>) -> Self {
+        Self { core, draft, pending: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft(&self) -> Option<&DFlash2State> {
+        self.draft.as_ref()
     }
 
     pub(crate) fn pos(&self) -> usize {
@@ -411,6 +467,8 @@ impl GlimmerGraphState {
         self.core.restore(ctx, &snapshot.core)?;
         match (&mut self.draft, &snapshot.draft) {
             (Some(d), Some(snap)) => d.restore(ctx, snap)?,
+            // Read from disk without a usable drafter section.
+            (Some(d), None) => d.reset(),
             (None, None) => {}
             _ => bail!("incompatible Glimmer draft snapshot"),
         }
@@ -420,8 +478,11 @@ impl GlimmerGraphState {
     }
 
     pub(crate) fn live_layout(&self) -> Result<Vec<Segment>> {
-        ensure!(self.draft.is_none(), "Glimmer DFlash2 state cannot be persisted");
-        self.core.live_layout()
+        let mut out = self.core.live_layout()?;
+        if let Some(d) = &self.draft {
+            out.extend(d.section(self.pos(), false));
+        }
+        Ok(out)
     }
 
     pub(crate) fn copy_prefix_from(
@@ -503,8 +564,7 @@ impl GlimmerGraphScratch {
             .map_or(1, |d| d.config.dequant_scratch_elems(PREFILL_CHUNK));
         let logits_buf = f(VERIFY * exec.vocab_size)?;
         let partial_len = if exec.canonical {
-            let partial_rows = if ctx.matrix_units() { VERIFY } else { PREFILL_CHUNK };
-            partial_rows * CANONICAL_PARTIAL_ROW
+            partial_rows(attn::prompt_uses_partial(ctx)) * CANONICAL_PARTIAL_ROW
         } else {
             1
         };
@@ -856,10 +916,28 @@ fn select_repack_tensors(
     (repack_names, extra_bytes)
 }
 
+/// Embedding tables that [`gemma4::embed`] decodes on the GPU.
+fn supported_embedding(ty: GgmlType) -> bool {
+    use GgmlType::*;
+    matches!(ty, Q4K | Q5K | Q6K | Q8_0 | Bf16 | Iq3Xxs)
+}
+
+/// Projection weights with a GEMV and both prompt GEMMs in [`glm53`].
 fn supported_canonical_weight(ty: GgmlType) -> bool {
+    use GgmlType::*;
     matches!(
         ty,
-        GgmlType::Q4K | GgmlType::Q5K | GgmlType::Q6K | GgmlType::Q8_0 | GgmlType::Bf16
+        Q4K | Q5K
+            | Q6K
+            | Q8_0
+            | Bf16
+            | Iq1M
+            | Iq2Xxs
+            | Iq2Xs
+            | Iq2S
+            | Iq3Xxs
+            | Iq3S
+            | Iq4Xs
     )
 }
 
@@ -1280,21 +1358,20 @@ impl GlimmerGraphExec {
             && logit_softcap.is_some_and(|c| (c - DEFAULT_LOGIT_SOFTCAP).abs() < 1e-6);
 
         if canonical {
-            for name in [&embed_name, &lm_head_name] {
-                let t = gguf.require(name)?;
-                ensure!(
-                    supported_canonical_weight(t.ty),
-                    "expected {name} in {{Q4K, Q5K, Q6K, Q8_0, Bf16}}, got {:?}",
-                    t.ty
-                );
-            }
+            // A tied table has to pass both checks.
+            let ty = gguf.require(&embed_name)?.ty;
+            ensure!(supported_embedding(ty), "no Glimmer embedding over {ty:?}");
+            let ty = gguf.require(&lm_head_name)?.ty;
+            ensure!(
+                supported_canonical_weight(ty),
+                "no Glimmer kernels for {lm_head_name} in {ty:?}"
+            );
             for ls in &layer_specs {
                 for name in LayerWeights::repackable_names(ls) {
-                    let t = gguf.require(name)?;
+                    let ty = gguf.require(name)?.ty;
                     ensure!(
-                        supported_canonical_weight(t.ty),
-                        "expected {name} in {{Q4K, Q5K, Q6K, Q8_0, Bf16}}, got {:?}",
-                        t.ty
+                        supported_canonical_weight(ty),
+                        "no Glimmer kernels for {name} in {ty:?}"
                     );
                 }
             }
@@ -1499,15 +1576,8 @@ impl GlimmerGraphExec {
             buffers.extend(lora.buffers());
         }
 
-        let embed_gpu_ok = d.hidden_size.is_multiple_of(32)
-            && matches!(
-                embed.ty,
-                GgmlType::Q8_0
-                    | GgmlType::Q5K
-                    | GgmlType::Q6K
-                    | GgmlType::Q4K
-                    | GgmlType::Bf16
-            );
+        let embed_gpu_ok =
+            d.hidden_size.is_multiple_of(32) && supported_embedding(embed.ty);
         let embed_host = if embed_gpu_ok {
             None
         } else {
@@ -1746,10 +1816,9 @@ impl GlimmerGraphExec {
         if self.max_batch_rows() > 0 { VERIFY - 1 } else { 0 }
     }
 
+    /// The tag of the target's state. The drafter section behind it carries
+    /// its own identity, so loads with and without a drafter share entries.
     pub(crate) fn persistence_format(&self) -> Option<String> {
-        if self.draft.is_some() {
-            return None;
-        }
         if self.canonical
             && self.layers.len() == CANONICAL_LAYERS
             && self.window == CANONICAL_WINDOW
@@ -1794,10 +1863,13 @@ impl GlimmerGraphExec {
         ctx: &MetalContext,
         r: &mut dyn Read,
     ) -> Result<GlimmerGraphSnapshot> {
-        ensure!(self.draft.is_none(), "invalid Glimmer snapshot");
-        let core =
-            UnifiedState::read_snapshot(ctx, &self.state_plans(), self.max_seq, r)?;
-        Ok(GlimmerGraphSnapshot { core, draft: None })
+        // As many slots as `new_state` gives them: a restore takes the
+        // snapshot's rings, and a prefill chunk has to fit past the window.
+        let draft = self
+            .draft
+            .as_ref()
+            .map(|d| (&d.config, d.config.ring_slots.max(self.ring_slots)));
+        GlimmerGraphSnapshot::read(ctx, &self.state_plans(), self.max_seq, draft, r)
     }
 
     pub(crate) fn new_state(
@@ -1860,7 +1932,7 @@ impl GlimmerGraphExec {
         media: &[crate::engine::media::PreparedMedia],
         reused: usize,
     ) -> Result<Vec<(crate::engine::media::MediaSpan, Vec<f32>)>> {
-        self.vision.encode_media(ctx, &mut scratch.core.vision, media, reused)
+        self.vision.encode_media(ctx, &mut scratch.core.vision, media, reused, true)
     }
 
     /// Runs chunked multimodal prefill with soft-token embedding spans
@@ -2383,6 +2455,7 @@ impl GlimmerGraphExec {
 
         let qkv_pipe = ctx.pipeline("glimmer_qkv", "", MslVersion::V3_1)?;
         let res_pipe = ctx.pipeline("glimmer_residual", "", MslVersion::V3_1)?;
+        let layer_jobs = layer_jobs(m, ctx.matrix_units());
 
         for (i, l) in self.layers.iter().enumerate() {
             Self::project_linear(
@@ -2523,6 +2596,9 @@ impl GlimmerGraphExec {
                     0,
                     m,
                 )?;
+            }
+            if layer_jobs {
+                p.end_job()?;
             }
         }
 
@@ -4057,3 +4133,7 @@ impl GlimmerGraphExec {
         Ok(Some(results))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/graph_ir/glimmer_exec.rs"]
+mod tests;

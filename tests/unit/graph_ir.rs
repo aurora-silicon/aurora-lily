@@ -14,10 +14,10 @@ use crate::safetensors::Checkpoint;
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new(prefix: &str) -> Self {
+    pub(super) fn new(prefix: &str) -> Self {
         let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir()
             .join(format!("lily-graph-ir-{prefix}-{}-{id}", std::process::id()));
@@ -26,7 +26,7 @@ impl TempDir {
         Self(dir)
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -4757,7 +4757,7 @@ fn generic_mtp_snapshot_omits_kv_and_preserves_hybrid_valid() {
     let hidden = 256usize;
     let pending_bytes = hidden * std::mem::size_of::<f32>();
     let mut dv = DraftVocab::default();
-    dv.note(12, &[200_000]);
+    dv.note(11, &[200_000, 200_000]);
 
     let snap_small = GenericMtpSnapshot {
         pos: 0,
@@ -4842,14 +4842,14 @@ fn plan_draft_limits_and_mtp_pairs_edge_cases() {
     assert_eq!(plan_draft_limits(true, 4, Some(1u64 << 30), huge_mem), (4, 4));
 }
 
-enum SyntheticGgufMeta<'a> {
+pub(super) enum SyntheticGgufMeta<'a> {
     Str(&'a str),
     U32(u32),
     F32(f32),
     BoolArray(&'a [bool]),
 }
 
-fn write_synthetic_gguf_with_meta(
+pub(super) fn write_synthetic_gguf_with_meta(
     dir: &Path,
     filename: &str,
     meta: &[(&str, SyntheticGgufMeta<'_>)],

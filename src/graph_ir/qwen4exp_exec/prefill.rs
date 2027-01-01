@@ -63,6 +63,8 @@ impl Qwen4ExpGraphExec {
 
         let mut pending_inject = false;
         let num_layers = self.layers.len();
+        let last_rows_unread =
+            self.last_rows_unread(logits, draw.is_some(), dflash2_tail);
         for (li, (layer, lstate)) in self.layers.iter().zip(&state.layers).enumerate() {
             if let (Some(w), Some(p), Some(pst)) = (&layer.ple, &ps.ple, &state.ple) {
                 if pending_inject {
@@ -339,6 +341,23 @@ impl Qwen4ExpGraphExec {
                         pass.level_barrier(&[
                             &ps.qg, &ps.k_new, &ps.v_new, &ps.idx_qk,
                         ])?;
+                    }
+                    if last_rows_unread && li + 1 == num_layers {
+                        self.attn_batched_fill_caches(
+                            ctx,
+                            &pass,
+                            w,
+                            ps,
+                            k_cache,
+                            v_cache,
+                            idx_keys,
+                            blk_keys,
+                            AttnPos::host(pos),
+                            cfg.rope_parameters.rope_theta,
+                            rope,
+                        )?;
+                        pending_inject = false;
+                        break;
                     }
                     self.attn_batched_core(
                         ctx,
@@ -1739,6 +1758,7 @@ impl Qwen4ExpGraphExec {
             hyper: Tensor,
             aux: Option<Tensor>,
             tail: usize,
+            last_rows_unread: bool,
         }
         let wide = self.cfg.hc_width();
         let window = self.dflash2.as_ref().map_or(0, |df| df.config.sliding_window);
@@ -1763,6 +1783,11 @@ impl Qwen4ExpGraphExec {
                 hyper: group.hyper.view(off * wide, &[part.len(), wide])?,
                 aux,
                 tail,
+                last_rows_unread: {
+                    let last = off + part.len() == tokens.len();
+                    let logits = if last { want } else { Logits::None };
+                    self.last_rows_unread(logits, last && draw.is_some(), tail)
+                },
             });
             off += part.len();
         }
@@ -1796,6 +1821,7 @@ impl Qwen4ExpGraphExec {
                 prologue: true,
                 epilogue: false,
                 aux: c.aux.as_ref(),
+                last_rows_unread: c.last_rows_unread,
             };
             self.encode_batch_span(
                 ctx,
@@ -1836,6 +1862,7 @@ impl Qwen4ExpGraphExec {
                     prologue: false,
                     epilogue: false,
                     aux: c.aux.as_ref(),
+                    last_rows_unread: c.last_rows_unread,
                 };
                 self.encode_batch_span(
                     ctx,
@@ -1878,6 +1905,7 @@ impl Qwen4ExpGraphExec {
                 prologue: false,
                 epilogue: true,
                 aux: c.aux.as_ref(),
+                last_rows_unread: c.last_rows_unread,
             };
             let mode = BatchMode::Prefill {
                 logits: if last { want } else { Logits::None },

@@ -150,7 +150,7 @@ pub(super) fn generic_gemv_names(ty: GgmlType) -> &'static [&'static str] {
         GgmlType::Q2_0 => narrow!("q2_0"),
         GgmlType::Iq2Xs => narrow!("iq2_xs"),
         GgmlType::Iq3Xxs => narrow!("iq3_xxs"),
-        GgmlType::Iq3S => &[],
+        GgmlType::Iq3S => narrow!("iq3_s"),
         GgmlType::Iq1S => narrow!("iq1_s"),
         GgmlType::Iq4Xs => narrow!("iq4_xs"),
         GgmlType::Iq1M => narrow!("iq1_m"),

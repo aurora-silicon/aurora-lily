@@ -60,7 +60,10 @@ pub(super) fn read_recurrent(
     let bytes = snapshot_bytes_for_cfg(cfg, pos, kv_format);
     let recurrent = checkpoint::read_tensor(ctx, r, bytes, DType::I8)?;
     let dflash2 = dflash2
-        .map(|df| crate::dflash2::DFlash2Snapshot::read(ctx, df, pos, r).map(Rc::new))
+        .map(|df| {
+            crate::dflash2::DFlash2Snapshot::read(ctx, df, df.ring_slots, pos, r)
+                .map(Rc::new)
+        })
         .transpose()?;
     expect_layout_end(r, "Inkling snapshot")?;
     Ok(Inkling2GraphSnapshot {

@@ -656,7 +656,7 @@ fn paged_cold_chunk_timing() {
 
 /// GGUF-backed `PagedTable::open_gguf` gathers rows and GPU-dequantizes them
 /// bit-for-bit to match CPU `crate::gguf::dequantize` rounded to BF16 for
-/// every supported engram storage type (`BF16`, `Q8_0`, `Q5_1`, `IQ4_NL`).
+/// every supported engram storage type (`BF16`, `Q8_0`, `Q5_1`, `Q4_0`, `IQ4_NL`).
 #[test]
 fn gguf_paged_table_gathers_and_dequants_every_supported_type() {
     use crate::gguf::{GgmlType, dequantize};
@@ -669,9 +669,15 @@ fn gguf_paged_table_gathers_and_dequants_every_supported_type() {
         std::env::temp_dir().join(format!("lily-ngram-gguf-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
-    for (idx, ty) in [GgmlType::Bf16, GgmlType::Q8_0, GgmlType::Q5_1, GgmlType::Iq4Nl]
-        .into_iter()
-        .enumerate()
+    for (idx, ty) in [
+        GgmlType::Bf16,
+        GgmlType::Q8_0,
+        GgmlType::Q5_1,
+        GgmlType::Q4_0,
+        GgmlType::Iq4Nl,
+    ]
+    .into_iter()
+    .enumerate()
     {
         let rb = ty.row_bytes(width).unwrap();
         let mut payload = vec![0u8; rows * rb];
@@ -688,7 +694,9 @@ fn gguf_paged_table_gathers_and_dequants_every_supported_type() {
                     let v = bf16::from_f32(((bi % 31) as f32 - 15.0) * 0.1).to_bits();
                     blk.copy_from_slice(&v.to_le_bytes());
                 }
-                GgmlType::Q8_0 | GgmlType::Iq4Nl => blk[0..2].copy_from_slice(&s),
+                GgmlType::Q8_0 | GgmlType::Q4_0 | GgmlType::Iq4Nl => {
+                    blk[0..2].copy_from_slice(&s);
+                }
                 GgmlType::Q5_1 => {
                     blk[0..2].copy_from_slice(&s);
                     let m = f16::from_f32(-0.05).to_bits().to_le_bytes();
@@ -720,6 +728,26 @@ fn gguf_paged_table_gathers_and_dequants_every_supported_type() {
         let table =
             PagedTable::open_gguf(&path, "per_layer_token_embd.weight").unwrap();
         assert_eq!((table.rows(), table.width()), (rows, width));
+        // DeepSeek shares the pager but has its own F32 dequantizer.
+        // Unsupported rows must fail before a server accepts requests.
+        let cfg = crate::deepseek4::config::EngramConfig {
+            layers: vec![1],
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            head_dim: width,
+            multipliers: vec![1, 3],
+            head_offsets: vec![0],
+            head_vocab_sizes: vec![rows as u32],
+            pad_token_id: 0,
+            token_map: vec![0],
+        };
+        let ds = crate::deepseek4::engram::EngramTable::open(&path, &cfg);
+        if matches!(ty, GgmlType::Q4_0 | GgmlType::Q5_1) {
+            let err = ds.err().expect("unsupported DeepSeek engram type");
+            assert!(err.to_string().contains("unsupported Engram table type"));
+        } else {
+            assert_eq!(ds.unwrap().gguf_type(), ty);
+        }
         let pick = [0u32, 16, 5, 5, 9];
         let staged = StagedRows::new(&ctx, &table, pick.len()).unwrap();
         assert!(staged.is_gguf());
@@ -748,6 +776,93 @@ fn gguf_paged_table_gathers_and_dequants_every_supported_type() {
             );
         }
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// CPU-only verification of `PagedTable::open_gguf` + `gather_raw` + `Q4_0`
+/// dequantization (Agnes-3.1-Flash's `per_layer_token_embd.weight` shape:
+/// width 128, 4 blocks of 18 bytes = 72 bytes/row) against an explicit
+/// `(nibble - 8) * f16_scale` reference with ggml's low/high nibble split.
+#[test]
+fn gguf_paged_table_q4_0_cpu_gather_and_dequant_matches_reference() {
+    use crate::gguf::{GgmlType, dequantize};
+    use half::f16;
+
+    let (rows, width) = (17usize, 128usize);
+    let rb = GgmlType::Q4_0.row_bytes(width).unwrap();
+    assert_eq!(rb, 72);
+    let mut payload = vec![0u8; rows * rb];
+    for r in 0..rows {
+        for blk_idx in 0..(width / 32) {
+            let off = r * rb + blk_idx * 18;
+            let scale = f16::from_f32(0.015 * ((r + blk_idx * 3) % 11 + 1) as f32);
+            payload[off..off + 2].copy_from_slice(&scale.to_bits().to_le_bytes());
+            for j in 0..16 {
+                let lo = ((r * 7 + blk_idx * 5 + j) & 0x0f) as u8;
+                let hi = ((r * 3 + blk_idx * 11 + j * 2 + 1) & 0x0f) as u8;
+                payload[off + 2 + j] = lo | (hi << 4);
+            }
+        }
+    }
+
+    let mut file_bytes = Vec::new();
+    file_bytes.extend(b"GGUF");
+    file_bytes.extend(3u32.to_le_bytes());
+    file_bytes.extend(1u64.to_le_bytes());
+    file_bytes.extend(0u64.to_le_bytes());
+    let name = b"per_layer_token_embd.weight";
+    file_bytes.extend((name.len() as u64).to_le_bytes());
+    file_bytes.extend(name);
+    file_bytes.extend(2u32.to_le_bytes());
+    file_bytes.extend((width as u64).to_le_bytes());
+    file_bytes.extend((rows as u64).to_le_bytes());
+    file_bytes.extend((GgmlType::Q4_0 as u32).to_le_bytes());
+    file_bytes.extend(0u64.to_le_bytes());
+    while file_bytes.len() % 32 != 0 {
+        file_bytes.push(0);
+    }
+    file_bytes.extend(&payload);
+
+    let dir = std::env::temp_dir()
+        .join(format!("lily-ngram-gguf-q4-0-cpu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("engram-q4-0.gguf");
+    std::fs::write(&path, &file_bytes).unwrap();
+
+    let table = PagedTable::open_gguf(&path, "per_layer_token_embd.weight").unwrap();
+    assert_eq!(table.rows(), rows);
+    assert_eq!(table.width(), width);
+    assert_eq!(table.group_size(), 32);
+    assert_eq!(table.gguf_type(), Some(GgmlType::Q4_0));
+    assert_eq!(table.bytes(), (rows * rb) as u64);
+
+    let pick = [0u32, 16, 5, 5, 9, 1];
+    let mut gathered = vec![0u8; pick.len() * rb];
+    table.gather_raw(&pick, &mut gathered).unwrap();
+
+    let mut got = vec![0.0f32; width];
+    for (i, &id) in pick.iter().enumerate() {
+        let row_bytes = &gathered[i * rb..(i + 1) * rb];
+        assert_eq!(row_bytes, &payload[id as usize * rb..(id as usize + 1) * rb]);
+        dequantize(GgmlType::Q4_0, row_bytes, &mut got).unwrap();
+
+        let mut want = vec![0.0f32; width];
+        for blk_idx in 0..(width / 32) {
+            let blk = &row_bytes[blk_idx * 18..(blk_idx + 1) * 18];
+            let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+            for j in 0..16 {
+                let b = blk[2 + j];
+                want[blk_idx * 32 + j] = ((b & 0x0f) as i32 - 8) as f32 * d;
+                want[blk_idx * 32 + j + 16] = ((b >> 4) as i32 - 8) as f32 * d;
+            }
+        }
+        assert_eq!(
+            got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            want.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "Q4_0 bit-exact dequant mismatch on gathered row {i} (id {id})"
+        );
+    }
+    assert!(table.gather_raw(&[rows as u32], &mut gathered[..rb]).is_err());
     std::fs::remove_dir_all(&dir).ok();
 }
 

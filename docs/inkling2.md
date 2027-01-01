@@ -165,7 +165,7 @@ Optional add-ons (automatically discovered beside the model GGUF, or inside the 
   `attention_fused` (`attention_split_rel` stays F16-only), keeping separate
   disk-tier checkpoints from F16 runs. Pass `--kv-cache bf16` (or
   `LILY_KV_CACHE=bf16`) for F16 caches. Matrix-unit GPUs keep F16 caches
-  (`q8` is ignored there); `--kv-cache nvfp4` is refused.
+  (`q8` is ignored there); `--kv-cache nvfp4` and `nvfp4h` are refused.
 - `src/kernels/inkling2.rs` and the `inkling2` Vulkan compute shaders in
   `src/kernels/vulkan/` (`inkling2_norm_mix.comp`, `inkling2_attn.comp`,
   `inkling2_gemm.comp`, `inkling2_moe_decode.comp`, `inkling2_ctrl_dspark.comp`,

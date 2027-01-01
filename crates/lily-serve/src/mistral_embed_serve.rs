@@ -56,7 +56,7 @@ use crate::api::{EmbeddingFormat, embedding_options, embedding_response};
 pub use crate::data_uri::encode_base64;
 use crate::data_uri::{decode_base64, parse_image_data_uri};
 pub use crate::embedding::{BatchCaps, BatchCost, ReplyRx, ReplyTx, reply_channel};
-use crate::{ServeOptions, dashboard, embedding, http};
+use crate::{ServeOptions, dashboard, embedding, http, lenient_json};
 
 const MAX_EMBED_BODY_BYTES: usize = 256 << 20;
 const MAX_BATCH_ITEMS: usize = 1024;
@@ -921,7 +921,7 @@ fn handle_connection(stream: TcpStream, st: &ServerState) {
             }
             let (reply_tx, reply_rx) = embedding::reply_channel();
             let (job, encoding, model_name) =
-                match parse_and_prepare(&req.body, st, reply_tx) {
+                match parse_and_prepare(&mut req.body, st, reply_tx) {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = send_err(
@@ -975,12 +975,12 @@ fn handle_connection(stream: TcpStream, st: &ServerState) {
 }
 
 fn parse_and_prepare(
-    body: &[u8],
+    body: &mut [u8],
     st: &ServerState,
     reply: ReplyTx<Result<EmbedReply>>,
 ) -> Result<(EmbedJob, EmbeddingFormat, String)> {
     let req: EmbedRequest =
-        serde_json::from_slice(body).context("parsing /v1/embeddings JSON")?;
+        lenient_json::from_slice(body).context("parsing /v1/embeddings JSON")?;
     let max_dim = st.cfg.projection_dim;
     let (encoding, dimensions, normalize) = embedding_options(
         req.encoding_format.as_deref(),

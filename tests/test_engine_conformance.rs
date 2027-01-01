@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use anyhow::{Context, Result, ensure};
 use lily::engine::{
     DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, SnapshotApi,
-    VisionMode,
+    VisionMode, new_state_to_fill,
 };
 use lily::kernels::sample::SamplingParams;
 use lily::metal::MetalContext;
@@ -451,6 +451,28 @@ impl<M: LanguageModel> Engine<'_, M> {
                 disk.write_prefix(prefix.len(), &mut actual)?;
                 assert!(actual == exact, "cache bytes from {written}-token entry");
                 expected.check(&self.continuation(&mut disk)?, "disk restore");
+
+                // The same in the split form: allocated here, filled by a
+                // thread that knows only addresses. Room for a long session
+                // makes the buffers large enough to put their zero fill off,
+                // and whatever the model itself wrote into one must survive.
+                let path = std::env::temp_dir()
+                    .join(format!("lily-conformance-{}", std::process::id()));
+                std::fs::write(&path, bytes)?;
+                let file = std::fs::File::open(&path)?;
+                std::fs::remove_file(&path)?;
+                let (mut filled, fill) =
+                    new_state_to_fill(ctx, model, 4096, written, prefix.len())?;
+                let done = std::thread::scope(|s| {
+                    // SAFETY: `filled` is used only after the thread ended.
+                    s.spawn(move || unsafe { fill.read(file, &|| false) }).join()
+                });
+                assert!(done.expect("fill thread")?);
+                filled.restore(ctx, &restored)?;
+                let mut actual = Vec::new();
+                filled.write_prefix(prefix.len(), &mut actual)?;
+                assert!(actual == exact, "filled bytes from {written}-token entry");
+                expected.check(&self.continuation(&mut filled)?, "threaded restore");
             }
         }
         Ok(())

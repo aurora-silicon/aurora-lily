@@ -22,6 +22,8 @@ use std::collections::HashMap;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::{Map, Value};
 
+use crate::lenient_json;
+
 /// One function the request offered, reduced to what parsing needs.
 #[derive(Debug, Clone)]
 pub struct ToolSchema {
@@ -706,7 +708,12 @@ pub fn template_tool_calls(calls: &[Value]) -> Result<Vec<Value>> {
                     if text.trim().is_empty() {
                         Value::Object(Map::new())
                     } else {
-                        serde_json::from_str::<Value>(text).with_context(|| {
+                        // JSON in a JSON string: half an emoji can be escaped
+                        // here even though the request itself parsed.
+                        lenient_json::from_slice::<Value>(
+                            &mut text.clone().into_bytes(),
+                        )
+                        .with_context(|| {
                             format!("tool call {name}: arguments are not valid JSON")
                         })?
                     }

@@ -54,7 +54,8 @@ struct Cli {
     drafts_arg: Option<usize>,
     #[arg(skip)]
     drafts: usize,
-    /// Element format of the attention K/V caches (`bf16`, `q8`, `q4`, or `nvfp4`).
+    /// Element format of the attention K/V caches (`bf16`, `q8`, `q4`, `nvfp4`, or
+    /// `nvfp4h`).
     #[arg(long, default_value = "q8")]
     kv_cache: lily::kernels::attention::KvFormat,
     /// Storage format for cached GDN recurrent-state checkpoints (`exact` or `int8`).
@@ -301,9 +302,8 @@ fn main() -> std::process::ExitCode {
     lily::instance::exit_code(run())
 }
 
-fn run() -> Result<()> {
-    let mut cli = Cli::parse();
-    lily::env_tuning::log_active_overrides();
+/// Sets [`Cli::drafts`] from `--drafts`, or its default when the flag is absent.
+fn resolve_drafts(cli: &mut Cli) -> Result<()> {
     let dflash2_active = cli.dflash2.is_some()
         || std::env::var_os("LILY_DFLASH2").is_some_and(|v| !v.is_empty());
     cli.drafts = match cli.drafts_arg {
@@ -314,6 +314,13 @@ fn run() -> Result<()> {
         None if dflash2_active => 5,
         None => 0,
     };
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let mut cli = Cli::parse();
+    lily::env_tuning::log_active_overrides();
+    resolve_drafts(&mut cli)?;
     let _activity = lily::activity::Activity::begin("lily-bench");
     if let Some(ref url) = cli.auto_wire {
         if lily::registry::needs_auto_wire(&cli.model) {
@@ -576,6 +583,38 @@ fn deliver<'a, M: LanguageModel>(
     Ok((token, next))
 }
 
+/// The load every mode shares.
+fn load_options(cli: &Cli) -> Result<LoadOptions> {
+    Ok(LoadOptions {
+        mtp_drafts: cli.drafts,
+        vision: lily::engine::resolve_vision_mode(cli.vision, cli.no_vision)?,
+        dflash2: cli.dflash2.clone(),
+        loop_sidecar: lily::engine::sidecar::LoopSidecarOptions::from_cli_and_env(
+            cli.loop_sidecar.clone(),
+            cli.loop_passes,
+            cli.loop_adaptive,
+            None,
+            None,
+        )?,
+        memory_limit: lily::engine::memory_limit_bytes(
+            cli.memory_limit_gb,
+            cli.memory_gb,
+        )?,
+        expert_usage_out: cli.expert_usage_out.clone(),
+        kv_format: cli.kv_cache,
+        ngram_checkpoint: cli.ngram_checkpoint.clone(),
+        repack_q8: cli.repack_q8,
+        repack_q4k: cli.repack_q4k,
+        lora: cli.lora.clone(),
+        cached_states: cli.cached_states,
+        // No mode takes a session snapshot, and speculative rollback runs on
+        // the live state and scratch. The server's default count would only
+        // take room from the fit under a memory limit.
+        session_checkpoints: Some(0),
+        ..LoadOptions::default()
+    })
+}
+
 fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     ensure!(cli.prompt_len > 0, "--prompt-len must be positive");
     ensure!(cli.decode_steps > 0, "--decode-steps must be positive");
@@ -611,30 +650,7 @@ fn bench<M: LanguageModel>(cli: &Cli) -> Result<()> {
     let model = lily::engine::load_for_inference::<M>(
         &mut ctx,
         &cli.model,
-        &LoadOptions {
-            mtp_drafts: cli.drafts,
-            vision: lily::engine::resolve_vision_mode(cli.vision, cli.no_vision)?,
-            dflash2: cli.dflash2.clone(),
-            loop_sidecar: lily::engine::sidecar::LoopSidecarOptions::from_cli_and_env(
-                cli.loop_sidecar.clone(),
-                cli.loop_passes,
-                cli.loop_adaptive,
-                None,
-                None,
-            )?,
-            memory_limit: lily::engine::memory_limit_bytes(
-                cli.memory_limit_gb,
-                cli.memory_gb,
-            )?,
-            expert_usage_out: cli.expert_usage_out.clone(),
-            kv_format: cli.kv_cache,
-            ngram_checkpoint: cli.ngram_checkpoint.clone(),
-            repack_q8: cli.repack_q8,
-            repack_q4k: cli.repack_q4k,
-            lora: cli.lora.clone(),
-            cached_states: cli.cached_states,
-            ..LoadOptions::default()
-        },
+        &load_options(cli)?,
     )?;
     let window = model.max_position_embeddings();
     let needed = match cli.tail_len {

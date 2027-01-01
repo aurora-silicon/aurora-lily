@@ -47,6 +47,7 @@ pub mod data_uri;
 pub mod disk;
 pub(crate) mod embedding;
 pub mod http;
+mod lenient_json;
 pub mod machine;
 pub mod mistral_embed_serve;
 pub mod pin;
@@ -57,8 +58,10 @@ pub mod session;
 pub mod stream;
 pub mod structured;
 pub mod timings;
+pub mod tool_loop;
 pub mod tools;
 pub mod transcript;
+mod write_budget;
 
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs,
@@ -68,7 +71,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{
     self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError,
 };
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
@@ -168,8 +171,8 @@ fn check_memory_options(
 ) -> Result<()> {
     if small_machine {
         ensure!(
-            matches!(kv_format, KvFormat::Q8 | KvFormat::Q4 | KvFormat::Nvfp4),
-            "--kv-cache bf16: the expert cache (small-machine mode) runs q8, q4, or nvfp4 K/V caches only"
+            kv_format != KvFormat::Bf16,
+            "--kv-cache bf16: the expert cache (small-machine mode) runs q8, q4, nvfp4, or nvfp4h K/V caches only"
         );
         if let Some(n) = max_batch {
             ensure!(
@@ -306,6 +309,8 @@ pub struct ServeOptions {
     pub disk_cache_dir: Option<std::path::PathBuf>,
     /// Most bytes the disk tier may hold.
     pub disk_cache_bytes: u64,
+    /// Most bytes the disk tier may write in any 24 hours (0: no limit).
+    pub disk_cache_daily_writes: u64,
     /// Seconds an entry may go unused on disk before it is deleted (0: never).
     pub disk_cache_ttl_secs: u64,
     /// A prefix at least this long that two prompts shared without either
@@ -324,6 +329,9 @@ pub struct ServeOptions {
     /// The thinking controls' defaults for chat requests
     /// ([`lily::thinking`]; all off by default).
     pub thinking_controls: api::ThinkingDefaults,
+    /// Identical tool calls in a row that end a chat turn ([`tool_loop`];
+    /// 0: off).
+    pub tool_loop_max_repeats: usize,
     /// A JSON file replacing the texts the thinking controls insert.
     pub thinking_texts: Option<std::path::PathBuf>,
     pub queue: usize,
@@ -778,9 +786,22 @@ enum Out {
     End,
 }
 
+/// Messages a response may have waiting for its client. A token is about one,
+/// so this is some 40 s of a fast decode on top of the socket's buffers: a
+/// client that far behind is given up, instead of growing the queue and
+/// holding a batch slot until its blocked write fails.
+const SINK_CAPACITY: usize = 4096;
+
+/// How long an event stream may stay silent before [`relay`] writes a
+/// comment: a tool call is sent whole once it is complete, and clients give
+/// up on a stream without bytes, commonly after 30 to 60 s.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+/// A server-sent-events comment, which clients skip.
+const KEEPALIVE: &[u8] = b": keepalive\n\n";
+
 /// The engine's handle on a request's response.
 struct Sink {
-    tx: Sender<Out>,
+    tx: SyncSender<Out>,
     cancelled: Arc<AtomicBool>,
     started: bool,
     /// The lineage id of the request's session once admission acquired it,
@@ -789,15 +810,30 @@ struct Sink {
 }
 
 impl Sink {
+    /// Queues `out` without ever blocking the engine. A full queue cancels
+    /// the request, and a cancelled one gets nothing more, so the client
+    /// never reads past a gap.
+    fn push(&self, out: Out) {
+        if self.cancelled() {
+            return;
+        }
+        if let Err(TrySendError::Full(_)) = self.tx.try_send(out) {
+            eprintln!(
+                "warning: a client is {SINK_CAPACITY} messages behind its response; giving it up"
+            );
+            self.cancelled.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn start(&mut self, status: u16, content_type: &'static str) {
         if !self.started {
             self.started = true;
-            let _ = self.tx.send(Out::Start { status, content_type });
+            self.push(Out::Start { status, content_type });
         }
     }
 
     fn send(&self, body: Vec<u8>) {
-        let _ = self.tx.send(Out::Body(body));
+        self.push(Out::Body(body));
     }
 
     fn sse(&self, value: &Value) {
@@ -814,7 +850,7 @@ impl Sink {
     }
 
     fn end(&self) {
-        let _ = self.tx.send(Out::End);
+        self.push(Out::End);
     }
 }
 
@@ -831,6 +867,23 @@ impl Job {
         sink.start(status, "application/json");
         sink.send(error_json("server_error", message));
         sink.end();
+    }
+
+    /// Answers a request the engine took and could not start because the GPU
+    /// had faulted: the 503 and the failed row a started one gets.
+    fn fail_unstarted(
+        mut self,
+        board: &dashboard::Board,
+        fault: &str,
+        error: &anyhow::Error,
+    ) {
+        board.record(dashboard::failed_row(now_ms(), self.sink.lineage));
+        request::answer_failure(
+            &mut self.sink,
+            self.prepared.stream,
+            Some(fault),
+            error,
+        );
     }
 }
 
@@ -854,8 +907,13 @@ enum Cmd {
 /// waiting in it, which the channel's capacity no longer does because it
 /// also carries control messages: its capacity is the limit plus one
 /// arrival, one stop wake and one settings nudge, and this counts the jobs.
+/// The batch scheduler takes jobs out of the channel that it cannot start
+/// yet ([`batch::Held`]). They wait here, still counted, so that whoever
+/// refuses the queue or reloads the engine finds them. Only the engine
+/// thread takes that lock.
 struct EngineQueue {
     limit: usize,
+    held: Mutex<batch::Held>,
     waiting: AtomicUsize,
     arrival_pending: AtomicBool,
     settings_pending: AtomicBool,
@@ -865,6 +923,7 @@ impl EngineQueue {
     fn new(limit: usize) -> Self {
         Self {
             limit: limit.max(1),
+            held: Mutex::default(),
             waiting: AtomicUsize::new(0),
             arrival_pending: AtomicBool::new(false),
             settings_pending: AtomicBool::new(false),
@@ -897,7 +956,7 @@ impl EngineQueue {
 
     /// Reserves a place for one job; false when the queue is full. A
     /// reservation is given back by [`Self::left`] once the job is received,
-    /// or when sending it failed.
+    /// or when sending it failed. A job the scheduler holds keeps its place.
     fn admit(&self) -> bool {
         if self.waiting.fetch_add(1, Ordering::AcqRel) < self.limit {
             true
@@ -925,7 +984,11 @@ impl EngineQueue {
     /// Whether a job is waiting in the channel (the batch scheduler's cue to
     /// stop a request decoding alone at its next token and admit the job).
     fn has_waiting(&self) -> bool {
-        self.waiting.load(Ordering::Acquire) > 0
+        self.waiting.load(Ordering::Acquire) > self.held().len()
+    }
+
+    fn held(&self) -> MutexGuard<'_, batch::Held> {
+        self.held.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
@@ -935,13 +998,8 @@ impl EngineQueue {
 /// the response has started: a failed write, a reset or a confirmed EOF
 /// flags cancellation for the engine, which stops at the next prefill chunk
 /// or decoded token.
-fn relay(
-    stream: TcpStream,
-    http11: bool,
-    rx: Receiver<Out>,
-    cancelled: Arc<AtomicBool>,
-) {
-    let watched = http::Watched::new(stream, http11, cancelled.clone());
+fn relay(stream: TcpStream, rx: Receiver<Out>, cancelled: Arc<AtomicBool>) {
+    let watched = http::Watched::new(stream, cancelled.clone());
     let (status, content_type) = match rx.recv() {
         Ok(Out::Start { status, content_type }) => (status, content_type),
         // The engine ended the request without a response: the client is
@@ -964,24 +1022,37 @@ fn relay(
             return;
         }
     };
-    while let Ok(message) = rx.recv() {
-        match message {
-            Out::Body(bytes) => {
-                if response.write_chunk(&bytes).is_err() {
-                    // Keep draining so the engine's sends never block.
-                    for _ in rx.iter() {}
-                    return;
-                }
-            }
-            Out::End => break,
-            Out::Start { .. } => {}
-        }
+    let events = content_type.starts_with("text/event-stream");
+    let next = || rx.recv_timeout(KEEPALIVE_INTERVAL);
+    // A failed write closes the connection here; the engine never waits for
+    // this thread, so what it still sends needs no reader.
+    if pump(next, |bytes| response.write_chunk(bytes), events).is_err() {
+        return;
     }
     if cancelled.load(Ordering::Relaxed) {
         return;
     }
     if let Err(error) = response.finish() {
         eprintln!("response error: {error:#}");
+    }
+}
+
+/// Writes the body messages `next` yields until the response ends. A timeout
+/// of `next` is a silent interval, filled with a comment in an event stream
+/// (`events`).
+fn pump(
+    mut next: impl FnMut() -> Result<Out, RecvTimeoutError>,
+    mut write: impl FnMut(&[u8]) -> Result<()>,
+    events: bool,
+) -> Result<()> {
+    loop {
+        match next() {
+            Ok(Out::Body(bytes)) => write(&bytes)?,
+            Ok(Out::Start { .. }) => {}
+            Ok(Out::End) | Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            Err(RecvTimeoutError::Timeout) if events => write(KEEPALIVE)?,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
     }
 }
 
@@ -1347,13 +1418,14 @@ impl<M: LanguageModel> Engine<M> {
                 Some(format) => {
                     // No expiry pass before the database's TTL is known:
                     // the flag's could delete what the stored one keeps.
-                    let disk = disk::DiskStore::open_gated(
+                    let mut disk = disk::DiskStore::open_gated(
                         dir,
                         &format,
                         options.disk_cache_bytes,
                         settings.disk_cache_ttl_handle(),
                         settings.expiry_gate(),
-                    )?;
+                    )?
+                    .with_daily_writes(options.disk_cache_daily_writes);
                     eprintln!(
                         "session cache: disk tier at {} ({} entries, {} durable, {:.1}/{:.1} GB, entries expire after {}{}; \
                          durable prefix entries {})",
@@ -1376,6 +1448,13 @@ impl<M: LanguageModel> Engine<M> {
                             n => format!("from {n} shared tokens"),
                         },
                     );
+                    if let Some((limit, used)) = disk.daily_writes() {
+                        eprintln!(
+                            "session cache: at most {:.1} GB written to disk in 24 hours, {:.1} GB used",
+                            limit as f64 / 1e9,
+                            used as f64 / 1e9
+                        );
+                    }
                     sessions = sessions
                         .with_disk(disk)
                         .with_durable_min_tokens(settings.durable_min_tokens_handle());
@@ -1563,9 +1642,10 @@ impl<M: LanguageModel> Engine<M> {
         next_id
     }
 
-    /// Between requests: lets the session cache write the next evictions
-    /// ahead (see [`SessionStore::write_ahead`]), and publishes the cache
-    /// when a write started or finished. Returns whether a write is in
+    /// Between requests, and between batched stretches: lets the session
+    /// cache write the next evictions ahead (see
+    /// [`SessionStore::write_ahead`]), and publishes the cache when a write
+    /// started or finished. Returns whether a write is in
     /// flight, which the engine loop then polls for (every 50 ms: unchanged
     /// polls publish nothing).
     fn write_ahead(&mut self) -> bool {
@@ -2791,7 +2871,7 @@ fn answer_embedding(
     held: BodyHeld<'_>,
 ) -> std::result::Result<Value, EmbedError> {
     let refused = |status, kind, why: &str| (status, kind, why.to_owned());
-    let parsed = serde_json::from_slice::<api::EmbeddingRequest>(&request.body)
+    let parsed = lenient_json::from_slice::<api::EmbeddingRequest>(&mut request.body)
         .context("parsing the embedding request")
         .and_then(|r| {
             let _media = r.may_decode_media().then(|| {
@@ -3112,9 +3192,14 @@ fn engine_loop<M: LanguageModel>(
         // the next one started while the engine is still idle. While the
         // pin is held, the wait also keeps the GPU's residency warm.
         let now = Instant::now();
-        let cmd = match engine.as_ref() {
-            None => recv_keeping_warm(&rx, None, &mut keep_alive, |_| None, || Ok(())),
-            Some(loaded) => {
+        // Jobs held back when a GPU fault ended their batch go first.
+        let held = queue.held().pop();
+        let cmd = match (held, engine.as_ref()) {
+            (Some(job), _) => Ok(Cmd::Job(Box::new(job))),
+            (None, None) => {
+                recv_keeping_warm(&rx, None, &mut keep_alive, |_| None, || Ok(()))
+            }
+            (None, Some(loaded)) => {
                 let writing = loaded.sessions.writing().then_some(WRITE_AHEAD_POLL);
                 let deadline = earliest_deadline(
                     now,
@@ -3272,8 +3357,8 @@ fn nudge_engine(queue: &EngineQueue, jobs: &SyncSender<Cmd>) {
     }
 }
 
-/// Answers every job still in the channel with `status` and skips the
-/// control messages between them; returns how many were refused.
+/// Answers every job still held or in the channel with `status` and skips
+/// the control messages between them; returns how many were refused.
 fn refuse_queued(
     rx: &Receiver<Cmd>,
     queue: &EngineQueue,
@@ -3281,6 +3366,11 @@ fn refuse_queued(
     message: &str,
 ) -> usize {
     let mut refused = 0usize;
+    while let Some(job) = queue.held().pop() {
+        queue.left();
+        job.reject(status, message);
+        refused += 1;
+    }
     while let Ok(cmd) = rx.try_recv() {
         match cmd {
             Cmd::Job(job) => {
@@ -3494,6 +3584,7 @@ fn run_with<M: LanguageModel + 'static>(
         thinking: default_thinking(options.thinking, thinking_given, has_reasoning),
         reasoning_effort: options.reasoning_effort.clone(),
         thinking_controls: options.thinking_controls,
+        tool_loop_max_repeats: options.tool_loop_max_repeats,
     };
     // The settings view's listing and the runtime settings from the same
     // command line; the database's overrides come over them once the
@@ -3892,7 +3983,7 @@ fn handle(front: &Front, stream: TcpStream) {
             // change made while it runs never reaches it.
             let snapshot = front.shared.settings.snapshot();
             let prepared = if path == "/v1/chat/completions" {
-                serde_json::from_slice::<api::ChatRequest>(&request.body)
+                lenient_json::from_slice::<api::ChatRequest>(&mut request.body)
                     .context("parsing the chat request")
                     .and_then(|r| {
                         api::prepare_chat(
@@ -3905,7 +3996,7 @@ fn handle(front: &Front, stream: TcpStream) {
                         )
                     })
             } else {
-                serde_json::from_slice::<api::CompletionRequest>(&request.body)
+                lenient_json::from_slice::<api::CompletionRequest>(&mut request.body)
                     .context("parsing the completion request")
                     .and_then(|r| {
                         api::prepare_completion(
@@ -3940,7 +4031,7 @@ fn handle(front: &Front, stream: TcpStream) {
                     front.max_seq
                 );
             }
-            let (tx, rx) = mpsc::channel();
+            let (tx, rx) = mpsc::sync_channel(SINK_CAPACITY);
             let cancelled = Arc::new(AtomicBool::new(false));
             let job = Job {
                 prepared,
@@ -3963,7 +4054,7 @@ fn handle(front: &Front, stream: TcpStream) {
                 return;
             }
             match front.jobs.try_send(Cmd::Job(Box::new(job))) {
-                Ok(()) => relay(stream, request.http11, rx, cancelled),
+                Ok(()) => relay(stream, rx, cancelled),
                 Err(TrySendError::Full(_)) => {
                     queue.left();
                     refuse(

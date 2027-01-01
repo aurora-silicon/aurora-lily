@@ -80,17 +80,38 @@ impl DFlash2BatchScratch {
         narrow_range: Option<(usize, usize)>,
         use_strided_narrow: bool,
     ) -> Result<Self> {
-        let max_batch = max_batch.max(1);
-        let max_total_pred = max_batch * cfg.max_drafts();
-        ensure!(max_total_pred > 0, "DFlash2 max_drafts must be positive");
-        let inner = DFlash2Scratch::new_with_batch(
+        Self::new_with_max_pred(
             ctx,
             cfg,
-            cfg.block_size,
-            cfg.block_size,
             max_batch,
+            max_batch.max(1) * cfg.max_drafts(),
             narrow_range,
-        )?;
+            use_strided_narrow,
+        )
+    }
+
+    /// Like [`Self::new`] for a caller that never asks for more than
+    /// `max_total_pred` prediction rows in one pass.
+    /// [`run_dflash2_draft_batch`] refuses a larger request.
+    pub fn new_with_max_pred(
+        ctx: &MetalContext,
+        cfg: &DFlash2Config,
+        max_batch: usize,
+        max_total_pred: usize,
+        narrow_range: Option<(usize, usize)>,
+        use_strided_narrow: bool,
+    ) -> Result<Self> {
+        let max_batch = max_batch.max(1);
+        ensure!(max_total_pred > 0, "DFlash2 max_drafts must be positive");
+        // The batched pass neither packs taps nor materializes context, and it
+        // projects into the `batch_pred_logits*` buffers below, so `inner` gets
+        // one tap row and no narrow logits of its own.
+        let mut inner =
+            DFlash2Scratch::new_with_batch(ctx, cfg, 1, 1, max_batch, None)?;
+        inner.narrow_range = narrow_range;
+        if !needs_compact_logits(narrow_range, use_strided_narrow) {
+            inner.pred_logits = Tensor::zeros(ctx, &[1], DType::F32)?;
+        }
         let batch_pred_hs =
             Tensor::zeros(ctx, &[max_total_pred, cfg.hidden_size], DType::BF16)?;
         let batch_pred_logits =
@@ -122,6 +143,15 @@ impl DFlash2BatchScratch {
             dequant,
         })
     }
+}
+
+/// Only an affine narrow head gathers each session's two logit ranges in
+/// `inner.pred_logits`. The other heads leave them in the batch buffers.
+fn needs_compact_logits(
+    narrow_range: Option<(usize, usize)>,
+    use_strided_narrow: bool,
+) -> bool {
+    narrow_range.is_some() && !use_strided_narrow
 }
 
 /// Runs DFlash2's transformer layers across `states.len()` concurrent sessions
@@ -396,7 +426,7 @@ fn encode_draft_block_body_batch_lanes(
         pass.level_barrier(&[&o_out])?;
 
         if let Some(aconv) = &layer.attention_conv {
-            if h <= 4096 {
+            if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                 kd::conv_add_rmsnorm_bf16(
                     ctx,
                     pass,
@@ -496,7 +526,7 @@ fn encode_draft_block_body_batch_lanes(
             &weights.norm
         };
         if let Some(mconv) = &layer.mlp_conv {
-            if h <= 4096 {
+            if h <= kd::CONV_ADD_RMSNORM_MAX_H {
                 kd::conv_add_rmsnorm_bf16(
                     ctx,
                     pass,

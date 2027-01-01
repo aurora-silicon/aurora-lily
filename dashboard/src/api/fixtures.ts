@@ -796,6 +796,24 @@ export const settings: SettingsResponse = {
       "applies": null
     },
     {
+      "name": "disk_cache_daily_writes",
+      "group": "Caches",
+      "type": "string",
+      "editable": false,
+      "flag": "--disk-cache-daily-writes",
+      "default": null,
+      "flag_value": null,
+      "value": null,
+      "value_s": null,
+      "source": "default",
+      "min": null,
+      "max": null,
+      "step": null,
+      "options": null,
+      "help": "GB written in any 24 hours; 0 sets no limit.",
+      "applies": null
+    },
+    {
       "name": "durable_min_tokens",
       "group": "Caches",
       "type": "int",
@@ -960,6 +978,7 @@ export const settings: SettingsResponse = {
         "q8",
         "bf16",
         "nvfp4",
+        "nvfp4h",
         "q4"
       ],
       "help": null,

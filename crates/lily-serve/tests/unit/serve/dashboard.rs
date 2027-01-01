@@ -276,7 +276,6 @@ fn request(method: &str, path: &str, headers: &[(&str, &str)]) -> Request {
     all.extend(headers.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())));
     Request {
         method: method.to_owned(),
-        http11: true,
         path: path.to_owned(),
         headers: all,
         body: Vec::new(),

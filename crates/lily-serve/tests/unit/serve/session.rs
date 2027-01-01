@@ -1,7 +1,7 @@
 use super::{
     CachedImage, agreement, boundary_position, common_prefix_len,
-    decode_checkpoints_within, images_within, last_user_turn, resume_position,
-    shared_prefix,
+    decode_checkpoints_within, images_within, last_user_turn, next_write,
+    resume_position, shared_prefix,
 };
 
 /// No images: the lineages are text.
@@ -20,6 +20,25 @@ fn image_prompt(before: usize, len: usize, after: &[u32]) -> Vec<u32> {
         .chain(std::iter::repeat_n(99, len))
         .chain(after.iter().copied())
         .collect()
+}
+
+#[test]
+fn a_write_ahead_counts_the_sessions_in_flight_as_taken() {
+    let sessions = [(3, true), (3, true)];
+    // Budget 20, 6 of it resident: room for a new session of 3.
+    assert_eq!(next_write(20, 6, 3, sessions), None);
+    // Running requests hold 12 more: the first eviction would write.
+    assert_eq!(next_write(20, 6 + 12, 3, sessions), Some(0));
+    // Already on disk, its eviction is a drop that makes the room ...
+    assert_eq!(next_write(20, 6 + 12, 3, [(3, false), (3, true)]), None);
+    // ... unless the new session is larger than that.
+    assert_eq!(next_write(20, 6 + 12, 6, [(3, false), (3, true)]), Some(1));
+    // Over budget, as rows grow past their estimate.
+    assert_eq!(next_write(20, 25, 3, sessions), Some(0));
+    // The first drop only pays part of what is over: 22 of 20 are taken.
+    assert_eq!(next_write(20, 25, 3, [(3, false), (3, true)]), Some(1));
+    // A drop that pays it all and makes the room is enough.
+    assert_eq!(next_write(20, 25, 3, [(8, false), (3, true)]), None);
 }
 
 #[test]
@@ -334,10 +353,11 @@ fn a_generation_holds_one_decode_checkpoint_per_interval_up_to_the_maximum() {
 // --- the store, with a model whose state lives in host memory -----------------
 
 mod store {
+    use std::cell::Cell;
     use std::io::Read;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Duration;
 
     use anyhow::{Result, bail};
@@ -348,8 +368,8 @@ mod store {
     };
     use crate::disk::DiskStore;
     use lily::engine::{
-        DecodeStateApi, Draw, LanguageModel, LoadOptions, ScratchApi, Segment,
-        SnapshotApi,
+        DecodeStateApi, Draw, FileRegion, LanguageModel, LoadOptions, ScratchApi,
+        Segment, SnapshotApi,
     };
     use lily::generate::DecodeCheckpointer;
     use lily::metal::{EncodedPass, MetalContext};
@@ -365,6 +385,29 @@ mod store {
         data: Vec<u8>,
         recurrent: u64,
         capacity: usize,
+    }
+
+    /// Where the fake model can meet a GPU fault.
+    #[derive(Clone, Copy, PartialEq)]
+    enum FaultAt {
+        NewState,
+        Restore,
+    }
+
+    thread_local! {
+        /// The GPU fails there the next time this thread gets to it.
+        static FAULT_AT: Cell<Option<FaultAt>> = const { Cell::new(None) };
+        /// How often this thread read a session's per-token caches.
+        static PREFIX_READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// GPU work at `at`: fails on a context with a fault.
+    fn gpu_work(ctx: &MetalContext, at: FaultAt) -> Result<()> {
+        if FAULT_AT.get() == Some(at) {
+            FAULT_AT.set(None);
+            ctx.inject_fault("injected");
+        }
+        ctx.wake()
     }
 
     struct Snap {
@@ -426,7 +469,8 @@ mod store {
         fn snapshot(&self, _: &MetalContext) -> Result<Snap> {
             Ok(Snap { pos: self.data.len(), recurrent: self.recurrent, size: 0 })
         }
-        fn restore(&mut self, _: &MetalContext, snapshot: &Snap) -> Result<()> {
+        fn restore(&mut self, ctx: &MetalContext, snapshot: &Snap) -> Result<()> {
+            gpu_work(ctx, FaultAt::Restore)?;
             self.data.truncate(snapshot.pos);
             self.recurrent = snapshot.recurrent;
             Ok(())
@@ -453,11 +497,22 @@ mod store {
             tokens: usize,
             r: &mut dyn Read,
         ) -> Result<()> {
+            PREFIX_READS.set(PREFIX_READS.get() + 1);
             let mut all = vec![0u8; written];
             r.read_exact(&mut all)?;
             self.data = all[..tokens].to_vec();
             self.capacity = self.capacity.max(tokens);
             Ok(())
+        }
+        fn prefix_fill(
+            &mut self,
+            _: &MetalContext,
+            written: usize,
+            tokens: usize,
+        ) -> Result<Vec<FileRegion>> {
+            self.data = vec![0; tokens];
+            self.capacity = self.capacity.max(tokens);
+            Ok(vec![FileRegion::new(&mut self.data, (written - tokens) as u64)])
         }
     }
 
@@ -529,7 +584,11 @@ mod store {
         fn vocab_size(&self) -> usize {
             256
         }
-        fn new_state(&self, _: &MetalContext, capacity: usize) -> Result<State> {
+        fn new_state(&self, ctx: &MetalContext, capacity: usize) -> Result<State> {
+            // Without GPU work, as here, it succeeds even after a fault.
+            if FAULT_AT.get() == Some(FaultAt::NewState) {
+                gpu_work(ctx, FaultAt::NewState)?;
+            }
             Ok(State { data: Vec::new(), recurrent: 0, capacity })
         }
         fn new_scratch_with_capacity(
@@ -606,9 +665,19 @@ mod store {
         prompt: &[u32],
         check: impl FnOnce(&SessionStore<Model>),
     ) -> (Acquired<Model>, Evictions) {
+        serve_keyed(f, prompt, None, check)
+    }
+
+    /// [`serve_then`] for a request with a `cache_key`.
+    fn serve_keyed(
+        f: &mut Fixture,
+        prompt: &[u32],
+        cache_key: Option<&str>,
+        check: impl FnOnce(&SessionStore<Model>),
+    ) -> (Acquired<Model>, Evictions) {
         let n = prompt.len();
         let mut acquired =
-            f.store.acquire(&f.ctx, &Model, prompt, &[], None).expect("acquire");
+            f.store.acquire(&f.ctx, &Model, prompt, &[], cache_key).expect("acquire");
         check(&f.store);
         let reused = acquired.reused;
         let mut session = std::mem::replace(
@@ -625,7 +694,7 @@ mod store {
         session.state.feed(&prompt[n - 1..]);
         session.tokens.truncate(reused);
         session.tokens.extend_from_slice(&prompt[reused..]);
-        let released = f.store.release(&f.ctx, session, &[], None);
+        let released = f.store.release(&f.ctx, session, &[], cache_key);
         (acquired, released)
     }
 
@@ -1018,6 +1087,27 @@ mod store {
     }
 
     #[test]
+    fn sessions_in_flight_take_from_the_room_of_a_write_ahead() {
+        let mut f = fixture("inflight", 2_000_000, Some(300_000));
+        serve(&mut f, &prompt(1, 300));
+        serve(&mut f, &prompt(2, 300));
+        assert_eq!(settle(&mut f), 0, "1 400 000 free");
+        // Running requests hold all but 200 000 of it: the next new session
+        // evicts A, which is written while they run.
+        f.store.set_in_flight_bytes(1_200_000);
+        assert_eq!(settle(&mut f), 1);
+        assert!(matches!(copy_of(&f, 1), Some(DiskCopy::Written(_))));
+        let acquired = f
+            .store
+            .acquire(&f.ctx, &Model, &prompt(3, 300), &[], None)
+            .expect("acquire");
+        assert_eq!(
+            (acquired.evictions.spilled, acquired.evictions.written_ahead),
+            (0, 1)
+        );
+    }
+
+    #[test]
     fn the_headroom_follows_the_largest_recent_new_session() {
         // A 600-token session was created: the next new one is expected to
         // be as large, so two sessions are written ahead, not one.
@@ -1184,6 +1274,66 @@ mod store {
         let disk = store.disk().expect("disk");
         assert_eq!(disk.len(), 1);
         assert_eq!(disk.entries()[0].tokens, b, "real spill replaces A with B");
+
+        store.drop_all();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// With the daily writes used up the write ahead settles, an eviction
+    /// drops the session without writing it, and both work again a day later.
+    #[test]
+    fn used_up_daily_writes_cost_only_the_copies() {
+        let root = std::env::temp_dir()
+            .join(format!("lily-session-test-daily-writes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let time = Arc::new(AtomicU64::new(1_800_000_000));
+        let clock = time.clone();
+        // Room for the 316 bytes of one session, not for two.
+        let disk = DiskStore::open(&root, "fake", 1 << 30, 0)
+            .expect("disk")
+            .with_daily_writes_at(600, Box::new(move || clock.load(Ordering::Relaxed)));
+        let mut store = SessionStore::<Model>::new(2_000_000, 16, 3)
+            .with_disk(disk)
+            .with_write_ahead(2_000_000);
+        for seed in 1..=4 {
+            store.entries.push(resident_session(
+                prompt(seed, 300),
+                seed.into(),
+                seed.into(),
+            ));
+        }
+
+        assert!(store.write_ahead_when(true), "A fits");
+        store.join_write_ahead();
+        // B and C are refused once each, then nothing is left to try.
+        for _ in 0..3 {
+            assert!(!store.write_ahead_when(true));
+        }
+        assert_eq!(store.len(), 4, "every session stays in memory");
+        let deferred = |store: &SessionStore<Model>| {
+            store.entries.iter().filter(|s| s.disk == DiskCopy::Deferred).count()
+        };
+        assert_eq!(deferred(&store), 2);
+
+        // A is on disk, B is dropped unwritten.
+        assert!(store.evict_lru_when(true));
+        assert!(store.evict_lru_when(true));
+        let evictions = store.evictions;
+        assert_eq!(
+            (evictions.evicted, evictions.written_ahead, evictions.spilled),
+            (2, 1, 0)
+        );
+        let on_disk = |store: &SessionStore<Model>| -> Vec<Vec<u32>> {
+            let disk = store.disk().expect("disk");
+            disk.entries().iter().map(|e| e.tokens.clone()).collect()
+        };
+        assert_eq!(on_disk(&store), vec![prompt(1, 300)]);
+
+        // A day later C, once deferred, spills.
+        time.fetch_add(25 * 3600, Ordering::Relaxed);
+        assert!(store.evict_lru_when(true));
+        assert_eq!(store.evictions.spilled, 1);
+        assert_eq!(on_disk(&store), vec![prompt(1, 300), prompt(3, 300)]);
 
         store.drop_all();
         let _ = std::fs::remove_dir_all(&root);
@@ -1613,6 +1763,343 @@ mod store {
         assert!(parent.from_disk.is_some());
         assert_eq!(parent.reused, lineage.len());
         assert_holds(&parent.session.state, &lineage);
+    }
+
+    // --- restoring beside running requests --------------------------------------
+
+    /// Starts the restore for `prompt` with a client that leaves when
+    /// `left` rises.
+    fn start_restore(
+        f: &mut Fixture,
+        prompt: &[u32],
+        left: &Arc<AtomicBool>,
+    ) -> Option<Arc<AtomicBool>> {
+        let left = left.clone();
+        let stop = Arc::new(move || left.load(Ordering::Relaxed));
+        f.store.start_restore(&f.ctx, &Model, prompt, &[], None, stop)
+    }
+
+    /// Holds the next restore's thread before it reads, until the returned
+    /// sender is dropped.
+    fn hold_restore(f: &mut Fixture) -> std::sync::mpsc::Sender<()> {
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        f.store.restore_gate = Some(Box::new(move |_| {
+            let _ = gate.recv();
+        }));
+        open
+    }
+
+    /// Waits for the thread as the scheduler does, then ends the restore.
+    fn finish_restore(f: &mut Fixture, ready: &AtomicBool) {
+        while !ready.load(Ordering::Acquire) {
+            std::thread::park();
+        }
+        f.store.finish_restore(&f.ctx, &Model);
+        assert_eq!(f.store.restoring_bytes(), None);
+    }
+
+    /// A store of one resident session beside a spilled one of 899 tokens
+    /// with checkpoints at 299, 499 and 699 ([`answered`]), its lineage.
+    fn answered_and_spilled(tag: &str) -> (Fixture, Vec<u32>) {
+        let mut f = fixture(tag, 1_000_000, None);
+        let lineage = answered(&mut f);
+        serve(&mut f, &prompt(2, 300));
+        assert!(entry_of(&f, &lineage).is_some(), "spilled");
+        (f, lineage)
+    }
+
+    fn entry_of(f: &Fixture, tokens: &[u32]) -> Option<String> {
+        let entries = f.store.disk().expect("disk").entries();
+        entries.iter().find(|e| e.tokens == tokens).map(|e| e.id.clone())
+    }
+
+    #[test]
+    fn a_session_restored_ahead_is_what_the_acquire_would_have_restored() {
+        let (mut f, lineage) = answered_and_spilled("restore-live");
+        let id = f.store.disk().unwrap().entries()[0].lineage.expect("lineage").id;
+        let next = [lineage.clone(), prompt(7, 20)].concat();
+        let never = Arc::new(AtomicBool::new(false));
+        let ready = start_restore(&mut f, &next, &never).expect("only on disk");
+        finish_restore(&mut f, &ready);
+        assert!(entry_of(&f, &lineage).is_some(), "kept until the request is done");
+        let (acquired, _) = serve_then(&mut f, &next, |_| {});
+        assert_eq!((acquired.reused, acquired.forked), (lineage.len(), false));
+        assert!(acquired.from_disk.is_some());
+        assert_eq!(acquired.evictions.evicted, 1, "what making room for it cost");
+        let resident = f.store.entries.iter().find(|s| s.tokens == next).unwrap();
+        assert_holds(&resident.state, &next);
+        assert_eq!(resident.lineage.id, id, "the lineage came back with it");
+        assert_eq!(entry_of(&f, &lineage), None, "the stale copy went");
+
+        // Resident now: nothing to restore for the next turn.
+        let more = [next, prompt(8, 20)].concat();
+        assert!(start_restore(&mut f, &more, &never).is_none());
+    }
+
+    #[test]
+    fn a_restore_from_an_earlier_checkpoint_or_a_durable_entry_is_a_fork() {
+        let (mut f, lineage) = answered_and_spilled("restore-fork");
+        let id = f.store.disk().unwrap().entries()[0].lineage.expect("lineage").id;
+        let next = diverging(&lineage, 750);
+        let never = Arc::new(AtomicBool::new(false));
+        let ready = start_restore(&mut f, &next, &never).expect("only on disk");
+        finish_restore(&mut f, &ready);
+        let acquired = f.store.acquire(&f.ctx, &Model, &next, &[], None).expect("next");
+        assert_eq!((acquired.reused, acquired.forked), (699, true));
+        assert!(acquired.from_disk.is_some());
+        assert_holds(&acquired.session.state, &lineage[..699]);
+        assert_ne!(acquired.session.lineage.id, id);
+        assert!(entry_of(&f, &lineage).is_some(), "a fork leaves the entry");
+
+        let preamble = prompt(5, 400);
+        let mut state = State { data: vec![], recurrent: 0, capacity: 0 };
+        state.feed(&preamble);
+        let snapshot = state.snapshot(&f.ctx).expect("snapshot");
+        f.store
+            .store_durable(&preamble, &[], None, &state, &snapshot)
+            .expect("store")
+            .expect("kept");
+        let task = [preamble.clone(), prompt(6, 20)].concat();
+        let ready = start_restore(&mut f, &task, &never).expect("only on disk");
+        finish_restore(&mut f, &ready);
+        let (acquired, _) = serve(&mut f, &task);
+        assert_eq!((acquired.reused, acquired.forked), (400, true));
+        assert!(entry_of(&f, &preamble).is_some(), "made to be hit again");
+    }
+
+    #[test]
+    fn a_session_being_restored_is_out_of_sight_and_counts_in_the_budget() {
+        let (mut f, lineage) = answered_and_spilled("restore-budget");
+        let next = [lineage.clone(), prompt(7, 20)].concat();
+        let never = Arc::new(AtomicBool::new(false));
+        let open = hold_restore(&mut f);
+        let ready = start_restore(&mut f, &next, &never).expect("started");
+        let bytes = f.store.restoring_bytes().expect("reading");
+        assert!(bytes >= next.len() * BYTES_PER_TOKEN);
+        assert_eq!((f.store.len(), f.store.used_bytes()), (0, 0), "room was made");
+        assert!(start_restore(&mut f, &next, &never).is_none(), "one at a time");
+
+        // Of the 1 MB budget less than one 300-token session is left, where
+        // two would fit without the restore: the second evicts the first.
+        serve(&mut f, &prompt(3, 300));
+        let (acquired, released) = serve(&mut f, &prompt(4, 300));
+        assert_eq!(acquired.evictions.evicted + released.evicted, 1);
+        assert_eq!(f.store.len(), 1);
+
+        drop(open);
+        finish_restore(&mut f, &ready);
+        assert_eq!(f.store.len(), 2);
+        let (acquired, _) = serve(&mut f, &next);
+        assert_eq!(acquired.reused, lineage.len());
+    }
+
+    #[test]
+    fn a_session_being_restored_takes_from_the_room_of_a_write_ahead() {
+        let mut f = fixture("restore-write-ahead", 1_800_000, Some(300_000));
+        let lineage = answered(&mut f);
+        assert!(f.store.evict_lru(&f.ctx));
+        assert!(entry_of(&f, &lineage).is_some(), "spilled");
+        serve(&mut f, &prompt(2, 300));
+        serve(&mut f, &prompt(3, 300));
+        let next = [lineage, prompt(7, 20)].concat();
+        let never = Arc::new(AtomicBool::new(false));
+        let open = hold_restore(&mut f);
+        let ready = start_restore(&mut f, &next, &never).expect("started");
+        assert_eq!(f.store.len(), 2, "room for all three");
+        let reading = f.store.restoring_bytes().expect("reading");
+        let room = f.store.budget_bytes() - f.store.used_bytes();
+        let target = f.store.headroom_target(300_000);
+        assert!(room >= target && room - reading < target);
+        // Only the restore makes the room short: the older session is written.
+        assert_eq!(settle(&mut f), 1);
+        assert!(matches!(copy_of(&f, 2), Some(DiskCopy::Written(_))));
+        drop(open);
+        finish_restore(&mut f, &ready);
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_the_read_costs_only_the_read() {
+        let (mut f, lineage) = answered_and_spilled("restore-left");
+        let next = [lineage.clone(), prompt(7, 20)].concat();
+        let left = Arc::new(AtomicBool::new(false));
+        let open = hold_restore(&mut f);
+        let ready = start_restore(&mut f, &next, &left).expect("started");
+        left.store(true, Ordering::Relaxed);
+        drop(open);
+        finish_restore(&mut f, &ready);
+        assert!(f.store.is_empty());
+
+        // It may also leave between the end of the read and the handover.
+        let left = Arc::new(AtomicBool::new(false));
+        let ready = start_restore(&mut f, &next, &left).expect("again");
+        while !ready.load(Ordering::Acquire) {
+            std::thread::park();
+        }
+        left.store(true, Ordering::Relaxed);
+        finish_restore(&mut f, &ready);
+        assert!(f.store.is_empty());
+
+        assert!(entry_of(&f, &lineage).is_some(), "stopped is not damaged");
+        let (retry, _) = serve(&mut f, &next);
+        assert_eq!(retry.reused, lineage.len());
+    }
+
+    #[test]
+    fn a_damaged_entry_is_dropped_and_the_request_starts_fresh() {
+        for file in ["prefix.bin", "ckpt-899.bin"] {
+            let (mut f, lineage) = answered_and_spilled("restore-damaged");
+            assert_eq!(lineage.len(), 899);
+            let id = entry_of(&f, &lineage).expect("entry");
+            let path = f.root.join("fake").join(&id).join(file);
+            let bytes = std::fs::read(&path).expect("file");
+            std::fs::write(&path, &bytes[..bytes.len() - 1]).expect("truncate");
+            let next = [lineage.clone(), prompt(7, 20)].concat();
+            let never = Arc::new(AtomicBool::new(false));
+            let ready = start_restore(&mut f, &next, &never).expect("started");
+            finish_restore(&mut f, &ready);
+            assert_eq!(entry_of(&f, &lineage), None, "{file}");
+            let (acquired, _) = serve(&mut f, &next);
+            assert_eq!((acquired.reused, acquired.from_disk), (0, None), "{file}");
+        }
+    }
+
+    #[test]
+    fn a_gpu_fault_while_restoring_keeps_the_entry_and_reads_nothing_again() {
+        for at in [FaultAt::NewState, FaultAt::Restore] {
+            let (mut f, lineage) = answered_and_spilled("restore-fault");
+            let next = [lineage.clone(), prompt(7, 20)].concat();
+            let never = Arc::new(AtomicBool::new(false));
+            FAULT_AT.set(Some(at));
+            let ready = start_restore(&mut f, &next, &never);
+            assert_eq!(ready.is_some(), at == FaultAt::Restore);
+            if let Some(ready) = ready {
+                assert_eq!(f.ctx.fault(), None);
+                finish_restore(&mut f, &ready);
+            }
+            assert!(f.ctx.fault().is_some());
+            assert!(f.store.entries.iter().all(|s| s.restored.is_none()));
+            assert!(entry_of(&f, &lineage).is_some(), "the entry is not to blame");
+
+            let reads = PREFIX_READS.get();
+            assert!(f.store.acquire(&f.ctx, &Model, &next, &[], None).is_err());
+            assert_eq!(PREFIX_READS.get(), reads, "read for a GPU that is gone");
+            assert!(entry_of(&f, &lineage).is_some(), "the entry is not to blame");
+        }
+    }
+
+    #[test]
+    fn a_gpu_fault_in_a_restore_in_place_keeps_the_entry() {
+        let (mut f, lineage) = answered_and_spilled("restore-fault-in-place");
+        let next = [lineage.clone(), prompt(7, 20)].concat();
+        FAULT_AT.set(Some(FaultAt::Restore));
+        assert!(f.store.acquire(&f.ctx, &Model, &next, &[], None).is_err());
+        assert!(f.ctx.fault().is_some());
+        assert!(entry_of(&f, &lineage).is_some());
+    }
+
+    #[test]
+    fn a_restored_session_keeps_the_cache_key_that_breaks_ties() {
+        let mut f = fixture("restore-key", 1_000_000, None);
+        let turn = prompt(1, 300);
+        let key = Some("conversation");
+        serve_keyed(&mut f, &turn, key, |_| {});
+        assert!(f.store.evict_lru(&f.ctx));
+        assert!(entry_of(&f, &turn).is_some(), "spilled");
+
+        let next = [turn.clone(), prompt(7, 20)].concat();
+        let open = hold_restore(&mut f);
+        let ready = f
+            .store
+            .start_restore(&f.ctx, &Model, &next, &[], key, Arc::new(|| false))
+            .expect("only on disk");
+        // The same turn sent again meanwhile leaves a session that ties with
+        // the restored one in everything but its age.
+        serve_keyed(&mut f, &turn, key, |_| {});
+        drop(open);
+        finish_restore(&mut f, &ready);
+        assert_eq!(f.store.len(), 2);
+
+        let acquired = f.store.acquire(&f.ctx, &Model, &next, &[], key).expect("next");
+        assert_eq!(acquired.reused, turn.len());
+        assert!(acquired.from_disk.is_some(), "the request takes what it waited for");
+        assert!(f.store.entries.iter().all(|s| s.restored.is_none()), "none orphaned");
+    }
+
+    #[test]
+    fn a_restore_outlives_the_deletion_of_its_entry() {
+        let (mut f, lineage) = answered_and_spilled("restore-deleted");
+        let next = [lineage.clone(), prompt(7, 20)].concat();
+        let never = Arc::new(AtomicBool::new(false));
+        let open = hold_restore(&mut f);
+        let ready = start_restore(&mut f, &next, &never).expect("started");
+        let id = entry_of(&f, &lineage).expect("entry");
+        f.store.disk.as_mut().expect("disk").remove(&id);
+        drop(open);
+        finish_restore(&mut f, &ready);
+        let acquired = f.store.acquire(&f.ctx, &Model, &next, &[], None).expect("next");
+        assert_eq!(acquired.reused, lineage.len());
+        assert_holds(&acquired.session.state, &lineage);
+    }
+
+    #[test]
+    fn dropping_the_sessions_stops_the_read_and_joins_its_thread() {
+        let (mut f, lineage) = answered_and_spilled("restore-dropped");
+        let next = [lineage.clone(), prompt(7, 20)].concat();
+        let never = Arc::new(AtomicBool::new(false));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = stopped.clone();
+        // Reads nothing until it is told to stop: only the drop can do that.
+        f.store.restore_gate = Some(Box::new(move |stop| {
+            while !stop() {
+                std::thread::yield_now();
+            }
+            seen.store(true, Ordering::Release);
+        }));
+        start_restore(&mut f, &next, &never).expect("started");
+        f.store.drop_all();
+        assert!(stopped.load(Ordering::Acquire), "joined");
+        assert_eq!(f.store.restoring_bytes(), None);
+        assert!(f.store.is_empty() && entry_of(&f, &lineage).is_some());
+    }
+
+    #[test]
+    fn a_restored_session_nobody_took_is_evicted_without_a_write() {
+        for at in [899, 750] {
+            let (mut f, lineage) = answered_and_spilled("restore-unused");
+            let next = [lineage[..at].to_vec(), prompt(7, 20)].concat();
+            let never = Arc::new(AtomicBool::new(false));
+            let ready = start_restore(&mut f, &next, &never).expect("started");
+            finish_restore(&mut f, &ready);
+            assert_eq!(f.store.len(), 1);
+            f.store.evictions = Evictions::default();
+            assert!(f.store.evict_lru(&f.ctx));
+            let evictions = f.store.evictions;
+            assert_eq!((evictions.evicted, evictions.spilled), (1, 0), "at {at}");
+            assert!(entry_of(&f, &lineage).is_some(), "at {at}");
+        }
+    }
+
+    #[test]
+    fn a_lineage_checked_out_during_the_read_is_not_handed_out_twice() {
+        let mut f = fixture("restore-lineage", 700_000, Some(300_000));
+        let a = prompt(1, 300);
+        serve(&mut f, &a);
+        serve(&mut f, &prompt(2, 300));
+        settle(&mut f);
+        let id = resident_lineage(&f, 1).expect("a");
+        // A is evicted (a drop, its copy is on disk) and comes back twice.
+        assert!(f.store.evict_lru(&f.ctx));
+        let next = [a.clone(), prompt(8, 20)].concat();
+        let never = Arc::new(AtomicBool::new(false));
+        let open = hold_restore(&mut f);
+        let ready = start_restore(&mut f, &next, &never).expect("started");
+        let first = f.store.acquire(&f.ctx, &Model, &next, &[], None).expect("first");
+        assert_eq!(first.session.lineage.id, id);
+        drop(open);
+        finish_restore(&mut f, &ready);
+        let second = f.store.acquire(&f.ctx, &Model, &next, &[], None).expect("second");
+        assert_eq!((first.reused, second.reused), (300, 300));
+        assert_ne!(second.session.lineage.id, id);
     }
 
     // --- the acquire reserve ---------------------------------------------------

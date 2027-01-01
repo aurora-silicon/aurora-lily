@@ -35,7 +35,7 @@ not fit, lily automatically switches into expert-streaming mode:
 
 - **Qwen3.8-Flash-Next (affine Q4/Q4-XL):** reserves one full `--max-seq`
   session with `q8` KV by default (~2.7 GB at 131 072 tokens, ~4.9 GB at
-  262 144). The cache also supports `q4` and `nvfp4`. Lily serves requests
+  262 144). The cache also supports `q4`, `nvfp4` and `nvfp4h`. Lily serves requests
   serially (`--max-batch` above 1 and `--kv-cache bf16` refuse
   to start), and keeps speculative decoding active (the draft head's own
   experts stay resident).
@@ -77,9 +77,10 @@ Environment and CLI controls:
   pinned roles.
 - `LILY_EXPERT_DIRECT=0`: end the command buffer at every cached GGUF decode
   layer instead of answering the running pass (for A/B measurements).
-- `LILY_PREFILL_LAYER_GROUP=<tokens>`: prompt tokens a Qwen4 prefill takes
-  through the layers together (default `8192`, `0` runs each chunk through
-  all layers first).
+- `LILY_PREFILL_LAYER_GROUP=<tokens>`: prompt tokens a Qwen4 or Gemma 4
+  prefill takes through the layers together (default `8192` for Qwen4, `4096`
+  for Gemma 4, `0` runs each chunk through all layers first). Gemma 4 rounds
+  it down to a multiple of 1024 and takes fewer than 2048 as `0`.
 - `LILY_EXPERT_HITS_FIRST=0`: make prefill wait for every missing expert
   before it runs the resident ones (for A/B measurements).
 - `LILY_EXPERT_LOOKAHEAD=<N>`: experts of the next layer predicted per row and
@@ -112,7 +113,8 @@ Environment and CLI controls:
    events again. A read that stalls for more than about a second ends the
    wait: the pass reports an error, its results are refused, and the model
    has to be reloaded, where the events would have waited up to 30 s. Passes
-   that route more than 256 ids always use the events.
+   that route more than 256 ids always use the events, and so does an Inkling
+   visit whose wait also covers earlier visits to resident layers.
 
    A Qwen4 text prompt longer than one chunk runs layer by layer over groups
    of up to 8192 tokens: every chunk of the group passes a layer before the
@@ -127,6 +129,12 @@ Environment and CLI controls:
    leaves the chunk the size the memory limit allows. Setting a larger
    `LILY_PREFILL_CHUNK` also reserves its scratch and prefills faster, but it
    can round differently.
+
+   Gemma 4 26B-A4B GGUFs do the same over groups of up to 4096 tokens, with
+   the same exceptions. Its two streams take 88 MiB. They come out of the
+   planned expert slots, so the prompt run and the context stay as they were.
+   Slots set with `--expert-slots` are kept: there the streams take context
+   instead, and with less than 16K tokens left the chunk order stays.
 
    Prefill through the INT8 grouped GEMMs (GGUF experts on GPUs with INT8
    matrix units, 24 rows or more) splits this in two. `ready` rises once when

@@ -140,7 +140,7 @@ pub(crate) fn kv_format_from_env() -> Result<Option<KvFormat>> {
 /// without matrix units) packs K/V rows to 17/32 of f16 (1.0625 instead of 2
 /// bytes per value) across the scalar and 8x8x8 cooperative-matrix attention
 /// kernels. The 16x16 matrix-unit kernels read f16 caches only, so
-/// matrix-unit GPUs keep f16 caches. `nvfp4` is refused.
+/// matrix-unit GPUs keep f16 caches. `nvfp4` and `nvfp4h` are refused.
 pub(crate) fn resolve_kv_format(
     ctx: &MetalContext,
     requested: KvFormat,
@@ -149,7 +149,7 @@ pub(crate) fn resolve_kv_format(
         KvFormat::Bf16 => Ok(KvFormat::Bf16),
         KvFormat::Q8 if ctx.matrix_units() => Ok(KvFormat::Bf16),
         KvFormat::Q8 => Ok(KvFormat::Q8),
-        KvFormat::Q4 | KvFormat::Nvfp4 => {
+        KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => {
             bail!(
                 "--kv-cache {}: Inkling 2 runs q8 or bf16 K/V caches",
                 requested.name()
@@ -1199,7 +1199,7 @@ impl ExecutorMemory for Inkling2GraphExec {
     fn kv_format_name(&self) -> &'static str {
         match self.kv_format {
             KvFormat::Q8 => "q8",
-            KvFormat::Bf16 | KvFormat::Q4 | KvFormat::Nvfp4 => "f16",
+            KvFormat::Bf16 | KvFormat::Q4 | KvFormat::Nvfp4 | KvFormat::Nvfp4H => "f16",
         }
     }
 
@@ -1655,6 +1655,13 @@ fn route_delays(
         }
     }
     delays
+}
+
+/// Whether `visit` waits for its own experts only. A visit that also ends the
+/// wait of deferred ones must raise `routed`, which the service thread needs
+/// before it reads their ids, so it cannot be answered inside the pass.
+fn waits_alone(delays: &[usize], visit: usize) -> bool {
+    delays[visit] == 0 && (visit == 0 || delays[visit - 1] == 0)
 }
 
 impl Inkling2GraphScratch {

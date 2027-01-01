@@ -28,6 +28,9 @@
 //! back is the same lineage to the dashboard. Meta files written before the
 //! id existed load without one.
 //!
+//! The tier may be given a budget of bytes to write in 24 hours
+//! ([`WriteBudget`]). An entry that does not fit it is not written at all.
+//!
 //! The entries are the conversations' tokens and state, so the tier is this
 //! account's alone: its directories are created `0700` and its files
 //! `0600` whatever the umask, and at open what an earlier lily left under
@@ -49,6 +52,7 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::session::{CachedImage, Lineage};
+use super::write_budget::{Charge, Clock, WriteBudget};
 
 /// Fine-grained prefix checkpoint block size in tokens (oMLX #6913): 64-token
 /// alignment bounds wasted re-prefill after re-tokenization drift without
@@ -58,6 +62,8 @@ pub const PREFIX_BLOCK_TOKENS: usize = 64;
 /// Free space to leave on the volume after a write.
 pub(crate) const FREE_SPACE_MARGIN: u64 = 8 << 30;
 const META: &str = "meta.json";
+/// What [`DiskStore::write_meta`] writes before it takes [`META`]'s place.
+const META_NEW: &str = "meta.json.new";
 const PREFIX: &str = "prefix.bin";
 /// Most durable prefix entries kept at a time; the least recently used goes
 /// when one more is stored. Sixteen covers a handful of agent clients and
@@ -152,6 +158,8 @@ impl NewEntry<'_> {
 pub struct Reserved {
     id: String,
     path: PathBuf,
+    /// What the daily write budget counted for it (`None`: no budget).
+    charge: Option<Charge>,
 }
 
 impl Reserved {
@@ -318,7 +326,7 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
 }
 
 /// [`fs::write`] through [`create_private_file`].
-fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     create_private_file(path)?.write_all(bytes)
 }
 
@@ -356,6 +364,29 @@ pub fn write_files(
     Ok(bytes)
 }
 
+/// Counts the bytes written to it and drops them.
+struct Count(u64);
+
+impl Write for Count {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Bytes of the files directly in `dir`.
+fn dir_bytes(dir: &Path) -> u64 {
+    children(dir, Kind::File)
+        .iter()
+        .filter_map(|file| fs::metadata(file).ok())
+        .map(|meta| meta.len())
+        .sum()
+}
+
 pub struct DiskStore {
     dir: PathBuf,
     format: String,
@@ -373,6 +404,8 @@ pub struct DiskStore {
     /// short of space (a snapshot holds their files): no more go for it
     /// until the volume has the room again.
     deletes_in_vain: bool,
+    /// The bytes that may be written in 24 hours (`None`: any number).
+    daily_writes: Option<WriteBudget>,
 }
 
 /// When the disk tier may start expiring entries: once the runtime
@@ -497,7 +530,32 @@ impl DiskStore {
             next_id,
             available: available_bytes,
             deletes_in_vain: false,
+            daily_writes: None,
         })
+    }
+
+    /// Writes at most `bytes` in any 24 hours, over all formats under the
+    /// tier's root (0: no limit, and no ledger is kept).
+    pub fn with_daily_writes(self, bytes: u64) -> Self {
+        self.with_daily_writes_at(bytes, Box::new(now_secs))
+    }
+
+    /// [`Self::with_daily_writes`] on `clock`.
+    pub(crate) fn with_daily_writes_at(mut self, bytes: u64, clock: Clock) -> Self {
+        let root = self.dir.parent().unwrap_or(&self.dir);
+        self.daily_writes = (bytes > 0).then(|| WriteBudget::open(root, bytes, clock));
+        self
+    }
+
+    /// The daily write budget and what of it is used, when there is one.
+    pub fn daily_writes(&mut self) -> Option<(u64, u64)> {
+        self.daily_writes.as_mut().map(|budget| (budget.limit(), budget.used()))
+    }
+
+    /// Whether the daily write budget refused the last entry (and logged it
+    /// as often as it should be).
+    pub fn over_daily_writes(&self) -> bool {
+        self.daily_writes.as_ref().is_some_and(WriteBudget::refusing)
     }
 
     /// Deletes entries unused for longer than the maximum age. Called on
@@ -610,7 +668,8 @@ impl DiskStore {
     /// `tokens`, `checkpoint(pos, w)` streams the snapshot at each position in
     /// `checkpoints` (which must include `tokens.len()`), `images` are the
     /// spans among `tokens`, `lineage` the session's. Returns the new id, or
-    /// `None` when the entry does not fit the budget or the volume.
+    /// `None` when the entry does not fit the budget, the volume or the daily
+    /// writes.
     #[allow(clippy::too_many_arguments)]
     pub fn store(
         &mut self,
@@ -661,7 +720,15 @@ impl DiskStore {
         checkpoint: &mut dyn FnMut(usize, &mut dyn Write) -> Result<()>,
     ) -> Result<Option<String>> {
         new.check()?;
-        let reserved = self.reserve();
+        let mut bytes = Count(0);
+        if self.daily_writes.is_some() {
+            // A dry run: the layouts are ranges of memory, nothing is copied.
+            prefix(&mut bytes)?;
+            for &pos in new.checkpoints {
+                checkpoint(pos, &mut bytes)?;
+            }
+        }
+        let Some(reserved) = self.reserve(bytes.0) else { return Ok(None) };
         match write_files(&reserved.path, new.checkpoints, prefix, checkpoint) {
             Ok(bytes) => self.commit(reserved, new, bytes),
             Err(error) => {
@@ -672,20 +739,31 @@ impl DiskStore {
     }
 
     /// Picks the directory of the next entry (after expiring stale ones), for
-    /// a caller that writes it with [`write_files`], possibly on another
-    /// thread, and then hands it to [`Self::commit`] or [`Self::abandon`].
+    /// a caller that writes `bytes` into it with [`write_files`], possibly on
+    /// another thread, and then hands it to [`Self::commit`] or
+    /// [`Self::abandon`]. `None` when the daily write budget has no room for
+    /// them: nothing may be written then.
     /// Until the commit the entry is not in the index, so nothing can read a
     /// partly written one; a directory left behind by a crash has no meta
     /// file and is dropped at the next open.
-    pub fn reserve(&mut self) -> Reserved {
+    pub fn reserve(&mut self, bytes: u64) -> Option<Reserved> {
         self.expire();
+        let charge = match &mut self.daily_writes {
+            Some(budget) => Some(budget.admit(bytes)?),
+            None => None,
+        };
         let id = format!("s{}", self.next_id);
         self.next_id += 1;
-        Reserved { path: self.dir.join(&id), id }
+        Some(Reserved { path: self.dir.join(&id), id, charge })
     }
 
-    /// Deletes what was written for `reserved`.
+    /// Deletes what was written for `reserved`. Only that much stays counted
+    /// as written today.
     pub fn abandon(&mut self, reserved: Reserved) {
+        if let (Some(budget), Some(charge)) = (&mut self.daily_writes, reserved.charge)
+        {
+            budget.refund(charge, dir_bytes(&reserved.path));
+        }
         let _ = fs::remove_dir_all(&reserved.path);
     }
 
@@ -778,7 +856,7 @@ impl DiskStore {
             block_tokens: Some(PREFIX_BLOCK_TOKENS),
             turn_boundaries: Vec::new(),
         };
-        write_private(&reserved.path.join(META), &serde_json::to_vec(&meta)?)?;
+        self.write_meta(&reserved.path, &serde_json::to_vec(&meta)?)?;
         Ok(Some(DiskEntry {
             id: reserved.id.clone(),
             tokens: meta.tokens,
@@ -792,6 +870,23 @@ impl DiskStore {
             block_tokens: meta.block_tokens,
             turn_boundaries: meta.turn_boundaries,
         }))
+    }
+
+    /// Writes the meta file of the entry in `path`. It is put in place by a
+    /// rename, never rewritten: a crash or a full volume half way through
+    /// would leave a meta file that does not parse, and the next start drops
+    /// such an entry with its whole session.
+    fn write_meta(&mut self, path: &Path, json: &[u8]) -> std::io::Result<()> {
+        if let Some(budget) = &mut self.daily_writes {
+            budget.charge(json.len() as u64);
+        }
+        let new = path.join(META_NEW);
+        let written =
+            write_private(&new, json).and_then(|()| fs::rename(&new, path.join(META)));
+        if written.is_err() {
+            let _ = fs::remove_file(&new);
+        }
+        written
     }
 
     /// Whether `id` is (still) indexed: the budget and the age limit delete
@@ -818,6 +913,27 @@ impl DiskStore {
         )))
     }
 
+    /// Opens what a restore of `id` at `pos` reads: the per-token cache file
+    /// and the checkpoint. The entry counts as just used from here (in
+    /// memory only), but nothing pins it: the files stay readable while they
+    /// are open, also when the tier deletes the entry meanwhile.
+    pub(super) fn open_restore(
+        &mut self,
+        id: &str,
+        pos: usize,
+    ) -> Result<(File, File)> {
+        let dir = self.dir.join(id);
+        let open = |name: &str| {
+            let path = dir.join(name);
+            File::open(&path).with_context(|| format!("opening {}", path.display()))
+        };
+        let files = (open(PREFIX)?, open(&format!("ckpt-{pos}.bin"))?);
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.last_used = now_secs();
+        }
+        Ok(files)
+    }
+
     /// Marks `id` as just used (in memory and in its meta file).
     pub fn touch(&mut self, id: &str) {
         let now = now_secs();
@@ -839,7 +955,7 @@ impl DiskStore {
                 turn_boundaries: entry.turn_boundaries.clone(),
             };
             if let Ok(json) = serde_json::to_vec(&meta) {
-                let _ = write_private(&dir.join(id).join(META), &json);
+                let _ = self.write_meta(&dir.join(id), &json);
             }
         }
     }

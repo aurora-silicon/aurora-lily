@@ -279,7 +279,11 @@ impl GraphModel {
                 GraphBackend::Gemma4(exec),
                 GraphStateInner::Gemma4(st),
                 GraphScratchInner::Gemma4(b),
-            ) => prefill_standalone!(exec, st, b, b),
+            ) => {
+                // A whole layer-major group at once, as for Qwen4 below.
+                let rows = exec.prefill_group(self.prefill_chunk);
+                prefill_standalone!(exec, st, b, b, rows)
+            }
             (
                 GraphBackend::Glimmer(exec),
                 GraphStateInner::Glimmer(st),

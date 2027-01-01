@@ -47,6 +47,14 @@ scale:
   Requests passing OpenAI `reasoning_effort: "medium"` are mapped to `"high"` on
   this template, and `tool_call_id` is forwarded on `tool` messages.
 
+### Agnes 3.1 Flash
+
+The same executor accepts the 48-layer, 2048-wide Agnes 3.1 Flash
+`qwen4exp` GGUF. The IQ4_XS file includes a paged Q4_0 n-gram table
+and the MTP head at block 48. No separate table is needed. The API
+currently reports the shared model ID `qwen4-35b-a3b`. The original
+`agnes_moe` safetensors directory requires conversion.
+
 ## Recommended quants by RAM tier
 
 Unsloth publishes each quant as a 2-file split: file 1 holds the 40 trunk layers
@@ -236,6 +244,7 @@ Unset or unrecognized values keep the defaults.
 | `LILY_FUSED_PRODUCER_I8_G64` | Off | Use groups of 64 for those fused producers. Lily ignores this setting and omits it from the log if either of the preceding two switches is off. |
 | `LILY_FUSED_MIXER_HC_WIDE` | On | Extend mixer hyper-connection fusion from 8 to 16 rows. |
 | `LILY_QG_CM8` | On | Use the `Cm8F32` GEMVs for 4 to 8 rows in the target trunk of a speculative session on M1 to M4 ([below](#cm8f32-gemvs-in-speculative-sessions)). Only `0` turns it off, and it is not logged. |
+| `LILY_QG_SGEMM_SMALL_M16` | On | On GPUs with 8x8 cooperative matrices (M1 to M4), give dense GEMMs of at most 16 rows the 16x32 tile whatever the output width, instead of a 64x128 tile that is at least three quarters padding. `0` restores the choice by workgroup count. Not logged. |
 
 Fused producers default to groups of 32 to preserve greedy output. In the
 [original M5 Ultra comparison](https://github.com/aurora-silicon/aurora-lily/pull/325)
@@ -614,7 +623,8 @@ evicted past DFlash2's 2,048-token sliding window:
   BF16), a compact `window + 32` sliding KV ring (`2080` slots instead of
   `4096`), plus `1.72 GB` for `blk.40` when hybrid mode is active.
   Draft `lm_head` uses the narrow 98K head (`DRAFT_LOW_ROWS` + special tokens,
-  widening automatically via `DraftVocab` on non-ASCII tokens;
+  widening automatically via `DraftVocab` while 2 of the last 128 tokens are
+  outside it, as in Polish or Chinese text;
   `LILY_DRAFT_HEAD=full` disables), and `topk16_f32` skips the `-inf` gap
   (`49` vs `122` workgroups). Cumulative selector-confidence gating
   (`gate_dflash2_proposals`) trims low-confidence verify rows when the trunk
@@ -625,7 +635,7 @@ evicted past DFlash2's 2,048-token sliding window:
   picks the per-step verify depth. All 11 custom GLSL kernels use
   `LILY_BF16_BITS` with zero `BFloat16TypeKHR` or `CooperativeMatrixKHR`
   capabilities.
-- **Server notes:** Sessions with DFlash2 do not persist to the disk tier.
+- **Server notes:** Sessions persist to the disk tier with their DFlash2 context.
   Resident Qwen4 loads with DFlash2 support continuous batching and wide
   batched verification (`m = 17..=64`); see [docs/server.md](server.md#batching).
 - **Measured on `ewb-m5` (16" M5 Max 128 GB, Linux `7.3.0-daily8+`, `UD-Q8_K_XL`

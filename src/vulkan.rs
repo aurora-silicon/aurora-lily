@@ -1524,6 +1524,7 @@ impl Dev {
                 dmabuf_id: None,
                 kept: Arc::new(AtomicBool::new(false)),
                 imported: 0,
+                unzeroed: Cell::new(false),
             }))
         }
     }
@@ -1641,6 +1642,7 @@ impl Dev {
                 dmabuf_id: None,
                 kept: Arc::new(AtomicBool::new(false)),
                 imported: size as usize,
+                unzeroed: Cell::new(false),
             }))
         }
     }
@@ -1775,6 +1777,7 @@ impl Dev {
                 dmabuf_id: Some(dmabuf_id),
                 kept: Arc::new(AtomicBool::new(false)),
                 imported: 0,
+                unzeroed: Cell::new(false),
             });
             Ok((buf, fd))
         }
@@ -1924,6 +1927,7 @@ impl Dev {
                 dmabuf_id: Some(dmabuf_id),
                 kept: Arc::new(AtomicBool::new(false)),
                 imported: 0,
+                unzeroed: Cell::new(false),
             }))
         }
     }
@@ -2038,6 +2042,9 @@ pub struct GpuBuffer {
     /// Bytes of host memory the buffer imports, counted in `Dev::imported`
     /// while it lives; 0 for device memory.
     imported: usize,
+    /// The zero fill was put off ([`MetalContext::defer_zeroing`]) and has
+    /// not happened.
+    unzeroed: Cell<bool>,
 }
 
 impl GpuBuffer {
@@ -2078,8 +2085,23 @@ impl GpuBuffer {
         self.address
     }
 
-    /// The buffer's memory, mapped for as long as it lives.
+    /// The buffer's memory, mapped for as long as it lives. Zeroes it first
+    /// when that was put off: whoever writes a new buffer inside a
+    /// [`MetalContext::defer_zeroing`] keeps what it wrote.
     pub fn contents(&self) -> NonNull<c_void> {
+        let ptr = self.contents_unzeroed();
+        if self.unzeroed.get() {
+            // SAFETY: the mapping holds `len` bytes, and nothing has used
+            // the new buffer yet.
+            unsafe { ptr.as_ptr().cast::<u8>().write_bytes(0, self.len) };
+            self.unzeroed.set(false);
+        }
+        ptr
+    }
+
+    /// [`Self::contents`] without the zero fill it may owe, for an address
+    /// that is used only after that fill.
+    pub(crate) fn contents_unzeroed(&self) -> NonNull<c_void> {
         self.ptr.expect(
             "GpuBuffer has no CPU mapping (device-only or read-only imported dma-buf)",
         )
@@ -3261,6 +3283,8 @@ pub struct MetalContext {
     begun: Cell<u64>,
     batch: (usize, usize),
     recorded: RefCell<Option<Vec<Weak<GpuBuffer>>>>,
+    /// The buffers of an open [`Self::defer_zeroing`].
+    zeroing: RefCell<Option<Vec<Weak<GpuBuffer>>>>,
 }
 
 impl Drop for MetalContext {
@@ -3354,6 +3378,7 @@ impl MetalContext {
             begun: Cell::new(0),
             batch,
             recorded: RefCell::new(None),
+            zeroing: RefCell::new(None),
         };
         ctx.gemv_profile = crate::kernels::tuning::Profile::load(&ctx);
         let matrix_layout = ctx.dev.matrix_units
@@ -3490,7 +3515,13 @@ impl MetalContext {
 
     /// Allocates a zero-initialized buffer the host and the GPU share.
     pub fn new_buffer(&self, len: usize) -> Result<Buffer> {
-        let buf = self.dev.new_buffer(len, true)?;
+        let mut zeroing = self.zeroing.borrow_mut();
+        let deferred = zeroing.as_mut().filter(|_| len >= DEFER_ZEROING_BYTES);
+        let buf = self.dev.new_buffer(len, deferred.is_none())?;
+        if let Some(deferred) = deferred {
+            buf.unzeroed.set(true);
+            deferred.push(Rc::downgrade(&buf));
+        }
         if let Some(recorded) = self.recorded.borrow_mut().as_mut() {
             recorded.push(Rc::downgrade(&buf));
         }
@@ -3516,6 +3547,18 @@ impl MetalContext {
         ensure!(recorded.is_none(), "a buffer recording is already open");
         *recorded = Some(Vec::new());
         Ok(BufferRecording { ctx: self })
+    }
+
+    /// Puts off the zero fill of the large buffers [`Self::new_buffer`]
+    /// allocates from now on, until [`DeferredZeroing::finish`] returns the
+    /// memory that still needs it, for another thread to fill. The host may
+    /// use the buffers meanwhile ([`GpuBuffer::contents`] zeroes on first
+    /// use), the GPU may not.
+    pub fn defer_zeroing(&self) -> Result<DeferredZeroing<'_>> {
+        let mut zeroing = self.zeroing.borrow_mut();
+        ensure!(zeroing.is_none(), "buffers are being allocated unzeroed already");
+        *zeroing = Some(Vec::new());
+        Ok(DeferredZeroing { ctx: self })
     }
 
     /// A buffer holding `len` bytes of `path` at `offset`. As on Metal the
@@ -4093,6 +4136,42 @@ impl Drop for BufferRecording<'_> {
     }
 }
 
+/// The smallest buffer whose zero fill [`MetalContext::defer_zeroing`] puts
+/// off: below it the fill takes less than 0.1 ms.
+const DEFER_ZEROING_BYTES: usize = 1 << 20;
+
+/// An open [`MetalContext::defer_zeroing`]. Dropping it without
+/// [`Self::finish`] (an error path) zeroes what is still owed on the spot.
+pub struct DeferredZeroing<'a> {
+    ctx: &'a MetalContext,
+}
+
+impl DeferredZeroing<'_> {
+    /// Ends the deferral and returns the memory of the live buffers that
+    /// were not zeroed. From here on the caller owes that fill, before
+    /// anything else touches the buffers.
+    pub fn finish(self) -> Vec<(NonNull<c_void>, usize)> {
+        self.end()
+            .iter()
+            .filter(|buf| buf.unzeroed.replace(false))
+            .map(|buf| (buf.contents_unzeroed(), buf.len))
+            .collect()
+    }
+
+    fn end(&self) -> Vec<Buffer> {
+        let zeroing = self.ctx.zeroing.borrow_mut().take().unwrap_or_default();
+        zeroing.iter().filter_map(Weak::upgrade).collect()
+    }
+}
+
+impl Drop for DeferredZeroing<'_> {
+    fn drop(&mut self) {
+        for buf in self.end() {
+            buf.contents();
+        }
+    }
+}
+
 /// Command pools with their arenas, recycled across passes. A pool given
 /// back is reset before its next use, and where possible while the GPU has
 /// work ([`Self::clean`]): resetting the pool of a pass takes the driver
@@ -4620,6 +4699,14 @@ impl<'a> ComputePass<'a> {
         let full =
             self.open.borrow().as_ref().is_some_and(|seg| seg.dispatches >= limit);
         if full { self.close_segment(false) } else { Ok(()) }
+    }
+
+    /// Ends the open command buffer here, so what follows is a job of its
+    /// own. For a pass whose dispatches are so long that a full batch of them
+    /// ([`CONCURRENT_BATCH`]) can outlast the time the kernel driver gives a
+    /// job. The order and the barriers of the pass stay as they are.
+    pub fn end_job(&self) -> Result<()> {
+        self.close_segment(false)
     }
 
     /// Says that the pass as a whole runs for milliseconds, far inside the

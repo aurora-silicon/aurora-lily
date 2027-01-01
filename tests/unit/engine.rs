@@ -1,4 +1,5 @@
-use std::sync::atomic::AtomicBool;
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use super::*;
 
@@ -43,6 +44,56 @@ fn a_cancelled_layout_stops_between_pieces() {
     let cancel = AtomicBool::new(true);
     let error = written(&[Segment::host(&rows)], Some(&cancel)).expect_err("cancelled");
     assert_eq!(error.to_string(), "cancelled");
+}
+
+/// An open file holding `bytes`, which has no name any more.
+fn file_of(bytes: &[u8]) -> File {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let path =
+        std::env::temp_dir().join(format!("lily-fill-test-{}-{n}", std::process::id()));
+    std::fs::write(&path, bytes).expect("write");
+    let file = File::open(&path).expect("open");
+    std::fs::remove_file(&path).expect("unlink");
+    file
+}
+
+#[test]
+fn a_state_fill_zeroes_then_puts_each_region_in_place_and_skips_its_tail() {
+    // One buffer with stale contents: region A at 1..4, region B at 6..8.
+    let mut buffer = vec![0xEEu8; 10];
+    let fill = {
+        let whole = &mut buffer[..];
+        let zero = HostRangeMut { ptr: whole.as_mut_ptr(), len: whole.len() };
+        let at = |start: usize, len: usize, skip| FileRegion {
+            // SAFETY: inside the buffer.
+            dst: HostRangeMut { ptr: unsafe { zero.ptr.add(start) }, len },
+            skip,
+        };
+        StateFill { zero: vec![zero], regions: vec![at(1, 3, 2), at(6, 2, 1)] }
+    };
+    let bytes = [1, 2, 3, 90, 91, 4, 5, 92];
+    // SAFETY: `buffer` outlives the fill and is not used until it returned.
+    let read = |bytes: &[u8]| unsafe { fill.read(file_of(bytes), &|| false) };
+    assert!(read(&bytes).expect("read"));
+    assert_eq!(buffer, [0, 1, 2, 3, 0, 0, 4, 5, 0, 0]);
+    // The last skip must be in the file too, and nothing may follow it.
+    assert!(read(&bytes[..7]).is_err(), "one byte short");
+    assert!(read(&[&bytes[..], &[0]].concat()).is_err(), "one byte long");
+}
+
+#[test]
+fn a_state_fill_stops_between_pieces() {
+    let mut rows = vec![0u8; 3 * PIECE];
+    let fill = StateFill::of(vec![FileRegion::new(&mut rows, 0)]);
+    let file = file_of(&vec![7u8; 3 * PIECE]);
+    // Not wanted any more when asked the second time.
+    let asked = Cell::new(0);
+    let stop = || asked.replace(asked.get() + 1) == 1;
+    // SAFETY: `rows` outlives the fill and is not used until it returned.
+    assert!(!unsafe { fill.read(file, &stop) }.expect("stopped"));
+    assert!(rows[..PIECE].iter().all(|&b| b == 7));
+    assert!(rows[PIECE..].iter().all(|&b| b == 0));
 }
 
 /// A batched step's phases are consecutive intervals between its marks, so

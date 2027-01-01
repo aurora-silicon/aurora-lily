@@ -69,6 +69,17 @@
 //! indexed); an eviction that reaches it waits for the write to finish; one
 //! that reaches a session without a copy writes it synchronously, as before.
 //!
+//! **Restoring beside running requests.** A restore from the disk tier can
+//! read gigabytes, which nobody notices while nothing else runs
+//! ([`SessionStore::acquire`] does it in place), but would stop every other
+//! stream. The batch scheduler therefore reads such a session on a background
+//! thread first: [`SessionStore::start_restore`] makes room, opens the files
+//! and allocates the state, the thread fills it, and
+//! [`SessionStore::finish_restore`] makes it an ordinary resident session,
+//! which the request then acquires at its live end. Until then no lookup sees
+//! it, and its bytes count as in flight. The entry stays on disk for the
+//! whole read, so a client that leaves loses nothing.
+//!
 //! **Images** (`docs/architecture.md`, "The session cache"). An image is a run of
 //! identical `<|image_pad|>` tokens, so two prompts with different
 //! screenshots have identical tokens there. Tokens stay the identity, and
@@ -91,10 +102,12 @@
 //! id is for the dashboard only; nothing in the cache's decisions reads it.
 
 use std::collections::VecDeque;
+use std::fs::File;
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
-use std::time::Instant;
+use std::thread::{JoinHandle, Thread};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -104,7 +117,10 @@ use super::transcript::{
     DivergenceKind, PrefixDivergence, RETOKENIZATION_BOUNDARY_SLACK, TokenDecoder,
     TurnMarkers, classify_prefix_divergence,
 };
-use lily::engine::{DecodeStateApi, LanguageModel, Segment, SnapshotApi, write_layout};
+use lily::engine::{
+    DecodeStateApi, LanguageModel, Segment, SnapshotApi, layout_len, new_state_to_fill,
+    write_layout,
+};
 use lily::generate::DecodeCheckpointer;
 use lily::metal::MetalContext;
 use lily::qwen4exp::ImageSpan;
@@ -618,6 +634,17 @@ pub struct Session<M: LanguageModel> {
     last_used_ms: u64,
     /// Set while a request holds the session (see [`Checkout`]).
     checkout: Option<Checkout>,
+    /// Set from [`SessionStore::finish_restore`] until a request takes it.
+    restored: Option<Restored>,
+}
+
+/// What reading a session back ahead of its request cost, for that request
+/// to report.
+struct Restored {
+    took: Duration,
+    /// Read from an earlier checkpoint or a durable entry.
+    forked: bool,
+    evictions: Evictions,
 }
 
 /// Whether a resident session's current contents are on disk already.
@@ -629,8 +656,9 @@ enum DiskCopy {
     /// since (budget, age): checked before it is relied on.
     Written(String),
     /// A speculative write ahead found the volume short of space and left
-    /// older disk entries alone: do not write it ahead again while idle, but
-    /// still spill it if it is evicted for real.
+    /// older disk entries alone, or found the daily write budget used up: do
+    /// not write it ahead again while idle, but still try to spill it if it
+    /// is evicted for real.
     Deferred,
     /// The tier refused it (too big for the budget, write failed, or a real
     /// spill could not fit the volume): evicting it drops it rather than
@@ -655,6 +683,7 @@ impl<M: LanguageModel> Session<M> {
             lineage,
             last_used_ms: lineage.created_ms,
             checkout: None,
+            restored: None,
         }
     }
 
@@ -813,7 +842,7 @@ pub struct Acquired<M: LanguageModel> {
     pub cut_back: Option<usize>,
     /// Whether the reused prefix was read from the disk tier, and how long
     /// that took.
-    pub from_disk: Option<std::time::Duration>,
+    pub from_disk: Option<Duration>,
     /// The longest common prefix between the prompt and any lineage the store
     /// knows (resident or on disk), capped at `prompt.len() - 1`. Always
     /// `>= reused`; the gap is a prefix that was shared but not resumable,
@@ -851,6 +880,17 @@ pub struct Evictions {
     /// Waiting for a write ahead that an eviction reached before it finished.
     pub waited_secs: f64,
     pub cancelled: usize,
+}
+
+impl std::ops::AddAssign for Evictions {
+    fn add_assign(&mut self, other: Self) {
+        self.evicted += other.evicted;
+        self.written_ahead += other.written_ahead;
+        self.spilled += other.spilled;
+        self.spill_secs += other.spill_secs;
+        self.waited_secs += other.waited_secs;
+        self.cancelled += other.cancelled;
+    }
 }
 
 /// A session copied to the disk tier on a background thread. The session is
@@ -896,6 +936,102 @@ impl<M: LanguageModel> Drop for Writing<M> {
     }
 }
 
+/// A session being read back from the disk tier on a background thread. The
+/// state is parked here for the read: no lookup sees it and nothing uses its
+/// buffers, so the thread is the only one that touches them. Dropping the
+/// handle stops the read and joins the thread before the state goes.
+struct Restoring<M: LanguageModel> {
+    /// Taken out only after the thread was joined.
+    state: Option<M::State>,
+    /// Returns the bytes of the checkpoint file, `None` when it was stopped.
+    thread: Option<JoinHandle<Result<Option<Vec<u8>>>>>,
+    cancel: Arc<AtomicBool>,
+    /// Nobody waits for the session any more.
+    stop: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// What the session will be, copied from the disk entry `id`, which the
+    /// tier may delete meanwhile.
+    id: String,
+    tokens: Vec<u32>,
+    images: Vec<CachedImage>,
+    cache_key: Option<String>,
+    lineage: Option<Lineage>,
+    forked: bool,
+    /// What the read counts for in the budget.
+    bytes: usize,
+    evictions: Evictions,
+    started: Instant,
+    /// How long starting it held the engine thread.
+    start_secs: f64,
+}
+
+impl<M: LanguageModel> Restoring<M> {
+    /// Waits for the thread and returns what it read.
+    fn join(&mut self) -> Result<Option<Vec<u8>>> {
+        match self.thread.take() {
+            Some(thread) => thread
+                .join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("reader panicked"))),
+            None => Err(anyhow::anyhow!("already joined")),
+        }
+    }
+}
+
+impl<M: LanguageModel> Drop for Restoring<M> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Tells the engine thread that a restore's thread is done, however it ends
+/// (a panic included): raises the flag and wakes the thread.
+struct ReadyOnDrop {
+    ready: Arc<AtomicBool>,
+    engine: Thread,
+}
+
+impl Drop for ReadyOnDrop {
+    fn drop(&mut self) {
+        self.ready.store(true, Ordering::Release);
+        self.engine.unpark();
+    }
+}
+
+/// The whole of `file`, `None` when `stop` said so between two pieces.
+fn read_unless(mut file: File, stop: &dyn Fn() -> bool) -> Result<Option<Vec<u8>>> {
+    const PIECE: u64 = 8 << 20;
+    let mut bytes = Vec::with_capacity(usize::try_from(file.metadata()?.len())?);
+    loop {
+        if stop() {
+            return Ok(None);
+        }
+        if file.by_ref().take(PIECE).read_to_end(&mut bytes)? == 0 {
+            return Ok(Some(bytes));
+        }
+    }
+}
+
+/// Resumes `state`, whose per-token caches hold `pos` tokens, from the
+/// checkpoint file `r` of a disk entry.
+fn restore_checkpoint<M: LanguageModel>(
+    ctx: &MetalContext,
+    model: &M,
+    state: &mut M::State,
+    pos: usize,
+    r: &mut dyn Read,
+) -> Result<SnapshotOf<M>> {
+    let snapshot = model.read_snapshot(ctx, r)?;
+    ensure!(
+        snapshot.pos() == pos,
+        "checkpoint file at {pos} holds position {}",
+        snapshot.pos()
+    );
+    state.restore(ctx, &snapshot)?;
+    Ok(snapshot)
+}
+
 /// A session's disk entry as a layout: the per-token caches, then one file
 /// per checkpoint position, the live end's from the state's own recurrent
 /// buffers. Every host range points into the session's buffers.
@@ -921,6 +1057,15 @@ impl Plan {
             prefix: session.state.prefix_layout(n)?,
             checkpoints,
         })
+    }
+
+    /// Bytes [`Self::write`] writes.
+    fn bytes(&self) -> u64 {
+        let checkpoints = self.checkpoints.iter().map(|(_, layout)| layout);
+        std::iter::once(&self.prefix)
+            .chain(checkpoints)
+            .map(|layout| layout_len(layout) as u64)
+            .sum()
     }
 
     /// Writes the files into `path`.
@@ -981,6 +1126,8 @@ pub struct SessionStore<M: LanguageModel> {
     entries: Vec<Session<M>>,
     /// The session being written ahead, parked (see [`Writing`]).
     writing: Option<Writing<M>>,
+    /// The session being read back from disk, parked (see [`Restoring`]).
+    restoring: Option<Restoring<M>>,
     budget_bytes: usize,
     max_sessions: usize,
     max_checkpoints: usize,
@@ -1020,7 +1167,14 @@ pub struct SessionStore<M: LanguageModel> {
     /// Tests: while set, a writer thread waits before writing (cancellable).
     #[cfg(test)]
     write_gate: Option<Arc<AtomicBool>>,
+    /// Tests: runs on the next restore's thread before it reads, and is
+    /// given the thread's stop condition.
+    #[cfg(test)]
+    restore_gate: Option<RestoreGate>,
 }
+
+#[cfg(test)]
+type RestoreGate = Box<dyn FnOnce(&dyn Fn() -> bool) + Send>;
 
 impl<M: LanguageModel> SessionStore<M> {
     pub fn new(
@@ -1031,6 +1185,7 @@ impl<M: LanguageModel> SessionStore<M> {
         Self {
             entries: Vec::new(),
             writing: None,
+            restoring: None,
             budget_bytes,
             max_sessions,
             max_checkpoints: max_checkpoints.max(1),
@@ -1050,6 +1205,8 @@ impl<M: LanguageModel> SessionStore<M> {
             checked_out: CheckedOut::default(),
             #[cfg(test)]
             write_gate: None,
+            #[cfg(test)]
+            restore_gate: None,
         }
     }
 
@@ -1161,9 +1318,22 @@ impl<M: LanguageModel> SessionStore<M> {
     /// against the budget from now on: the store cannot evict them, so it
     /// makes room among the resident sessions instead. The batch scheduler
     /// sets it before every acquire and release to the sessions of the other
-    /// requests in flight; one request at a time leaves it at 0.
+    /// requests in flight, and before a write ahead to all of them; one request at a time leaves it at 0.
     pub fn set_in_flight_bytes(&mut self, bytes: usize) {
         self.in_flight_bytes = bytes;
+    }
+
+    /// Bytes the session being read back from disk counts for in the budget,
+    /// `None` when none is. The store cannot evict them, so a scheduler
+    /// treats them like another request in flight.
+    pub fn restoring_bytes(&self) -> Option<usize> {
+        self.restoring.as_ref().map(|r| r.bytes)
+    }
+
+    /// Bytes of the budget that are out of the store's reach: the sessions
+    /// checked out by other requests and the one being read back.
+    fn unevictable_bytes(&self) -> usize {
+        self.in_flight_bytes + self.restoring_bytes().unwrap_or(0)
     }
 
     /// Whether the store writes sessions ahead.
@@ -1442,37 +1612,7 @@ impl<M: LanguageModel> SessionStore<M> {
                 (p, key_match, lcp, entry.last_used)
             });
 
-        // The disk tier competes on resume position; ties go to the GPU.
-        let best_disk = self.disk.as_ref().and_then(|disk| {
-            disk.entries()
-                .iter()
-                .filter_map(|e| {
-                    resume_position(
-                        &e.tokens,
-                        &e.images,
-                        &e.checkpoints,
-                        true,
-                        prompt,
-                        images,
-                    )
-                    .map(|p| {
-                        let lcp = shared_prefix(&e.tokens, &e.images, prompt, images);
-                        (e.id.clone(), p, e.tokens.len(), lcp)
-                    })
-                })
-                .max_by_key(|(id, p, _, lcp)| {
-                    let key_match = cache_key.is_some_and(|k| {
-                        disk.entries()
-                            .iter()
-                            .any(|e| &e.id == id && e.cache_key.as_deref() == Some(k))
-                    });
-                    (*p, key_match, *lcp)
-                })
-                .map(|(id, p, len, _)| (id, p, len))
-        });
-        if let Some((id, pos, len)) = best_disk
-            && best.is_none_or(|(_, gpu_pos)| pos > gpu_pos)
-        {
+        if let Some((id, pos, len)) = self.disk_hit(prompt, images, cache_key) {
             return self.acquire_from_disk(ctx, model, prompt, &id, pos, len);
         }
 
@@ -1486,12 +1626,20 @@ impl<M: LanguageModel> SessionStore<M> {
 
         if resume_at == self.entries[index].tokens.len() {
             // Pure extension of the live end: take the session as is.
-            let session = self.entries.swap_remove(index);
+            let mut session = self.entries.swap_remove(index);
             ensure!(
                 session.state.pos() == resume_at,
                 "cached decode state out of step with its tokens"
             );
-            return Ok(Acquired { reused: resume_at, ..Acquired::fresh(session) });
+            let restored = session.restored.take();
+            let mut acquired =
+                Acquired { reused: resume_at, ..Acquired::fresh(session) };
+            if let Some(restored) = restored {
+                acquired.forked = restored.forked;
+                acquired.from_disk = Some(restored.took);
+                self.evictions += restored.evictions;
+            }
+            return Ok(acquired);
         }
 
         let answer_start = self.entries[index].answer_start;
@@ -1542,7 +1690,7 @@ impl<M: LanguageModel> SessionStore<M> {
             if rewind_for_cap
                 || (self.acquire_reserve > 0
                     && self.used_bytes()
-                        + self.in_flight_bytes
+                        + self.unevictable_bytes()
                         + source_bytes
                         + self.acquire_reserve
                         > self.budget_bytes)
@@ -1565,6 +1713,47 @@ impl<M: LanguageModel> SessionStore<M> {
             return self.fork(ctx, model, prompt, self.entries.len() - 1, resume_at);
         }
         self.fork(ctx, model, prompt, index, resume_at)
+    }
+
+    /// The disk entry [`Self::acquire`] would restore for `prompt`, if it
+    /// would: its id, the position to resume at and its length. The disk tier
+    /// competes on resume position; ties go to the GPU, where the session
+    /// being written ahead counts, since the acquire would take it back.
+    pub fn disk_hit(
+        &self,
+        prompt: &[u32],
+        images: &[CachedImage],
+        cache_key: Option<&str>,
+    ) -> Option<(String, usize, usize)> {
+        let disk = self.disk.as_ref()?;
+        let (entry, pos) = disk
+            .entries()
+            .iter()
+            .filter_map(|e| {
+                resume_position(
+                    &e.tokens,
+                    &e.images,
+                    &e.checkpoints,
+                    true,
+                    prompt,
+                    images,
+                )
+                .map(|p| (e, p))
+            })
+            .max_by_key(|(e, p)| {
+                let key_match =
+                    cache_key.is_some_and(|k| e.cache_key.as_deref() == Some(k));
+                (*p, key_match, shared_prefix(&e.tokens, &e.images, prompt, images))
+            })?;
+        let resident = self
+            .entries
+            .iter()
+            .chain(self.parked())
+            .filter_map(|s| s.resume_position(prompt, images))
+            .max();
+        resident
+            .is_none_or(|p| pos > p)
+            .then(|| (entry.id.clone(), pos, entry.tokens.len()))
     }
 
     /// Forks resident session `index` at `resume_at`: copies the per-token
@@ -1601,7 +1790,8 @@ impl<M: LanguageModel> SessionStore<M> {
     /// before lineage ids: it is live again from here); a checkpoint hit
     /// forks from it and leaves it on disk. A durable prefix entry is forked
     /// from even at its live end: it exists to be hit again, and every hit
-    /// is a lineage of its own.
+    /// is a lineage of its own. After a GPU fault it fails without a read and
+    /// without touching the entry, which is not to blame.
     fn acquire_from_disk(
         &mut self,
         ctx: &MetalContext,
@@ -1611,6 +1801,9 @@ impl<M: LanguageModel> SessionStore<M> {
         pos: usize,
         len: usize,
     ) -> Result<Acquired<M>> {
+        if let Some(fault) = ctx.fault() {
+            anyhow::bail!("disk entry {id} not read after a GPU fault: {fault}");
+        }
         let started = Instant::now();
         self.evict_for_fresh(ctx);
         if self.disk.as_ref().is_none_or(|d| !d.contains(id)) {
@@ -1640,17 +1833,12 @@ impl<M: LanguageModel> SessionStore<M> {
             let mut prefix = disk.open_prefix(id)?;
             state.read_prefix(ctx, len, pos, &mut prefix)?;
             let mut ckpt = disk.open_checkpoint(id, pos)?;
-            let snapshot = model.read_snapshot(ctx, &mut ckpt)?;
-            ensure!(
-                snapshot.pos() == pos,
-                "checkpoint file at {pos} holds position {}",
-                snapshot.pos()
-            );
-            state.restore(ctx, &snapshot)?;
-            Ok(snapshot)
+            restore_checkpoint(ctx, model, &mut state, pos, &mut ckpt)
         })();
         let snapshot = match result {
             Ok(snapshot) => snapshot,
+            // The fault failed it, not the entry.
+            Err(error) if ctx.fault().is_some() => return Err(error),
             Err(error) => {
                 // A damaged entry must not poison every later request.
                 eprintln!(
@@ -1689,6 +1877,189 @@ impl<M: LanguageModel> SessionStore<M> {
             from_disk: Some(started.elapsed()),
             ..Acquired::fresh(session)
         })
+    }
+
+    /// Starts reading back the session [`Self::acquire`] would restore from
+    /// disk for `prompt`, on a background thread, while other requests keep
+    /// the GPU. `None` when it would not restore one, or when starting
+    /// failed: the acquire is then the way, and reports what is wrong.
+    /// Otherwise the returned flag rises, and the calling thread is unparked,
+    /// once the thread is done; the caller then calls
+    /// [`Self::finish_restore`] and acquires. The read ends early when `stop`
+    /// says that nobody waits for it any more. One restore at a time.
+    ///
+    /// On this thread stay the evictions that make room, which are done
+    /// before the state is allocated, and the allocation without its zero
+    /// fill.
+    pub fn start_restore(
+        &mut self,
+        ctx: &MetalContext,
+        model: &M,
+        prompt: &[u32],
+        images: &[CachedImage],
+        cache_key: Option<&str>,
+        stop: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Option<Arc<AtomicBool>> {
+        if self.restoring.is_some() {
+            return None;
+        }
+        let started = Instant::now();
+        self.evictions = Evictions::default();
+        self.collect_finished();
+        self.disk.as_mut()?.expire();
+        let (id, pos, len) = self.disk_hit(prompt, images, cache_key)?;
+        let disk = self.disk.as_mut()?;
+        // Before making room, which can push the entry out of the tier.
+        let (prefix, checkpoint) = disk.open_restore(&id, pos).ok()?;
+        let checkpoint_bytes =
+            usize::try_from(checkpoint.metadata().ok()?.len()).ok()?;
+        let entry = disk.entries().iter().find(|e| e.id == id)?;
+        let (tokens, images) =
+            (entry.tokens[..pos].to_vec(), images_within(&entry.images, pos));
+        let cache_key = entry.cache_key.clone();
+        let (lineage, forked) = (entry.lineage, pos != len || entry.durable);
+
+        let capacity = prompt.len().max(pos);
+        let estimate = model.session_bytes(capacity, 1).unwrap_or(0);
+        self.evict_for_fresh(ctx);
+        self.trim(
+            ctx,
+            usize::try_from(estimate)
+                .map_or(self.budget_bytes, |b| b.min(self.budget_bytes)),
+        );
+        let (state, fill) = new_state_to_fill(ctx, model, capacity, len, pos).ok()?;
+        let bytes = (state.bytes() + checkpoint_bytes).max(self.acquire_reserve);
+
+        let ready = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal =
+            ReadyOnDrop { ready: ready.clone(), engine: std::thread::current() };
+        let (cancelled, unwanted) = (cancel.clone(), stop.clone());
+        #[cfg(test)]
+        let gate = self.restore_gate.take();
+        let thread = std::thread::Builder::new()
+            .name("lily-restore".into())
+            .spawn(move || {
+                let _signal = signal;
+                let stop = || cancelled.load(Ordering::Relaxed) || unwanted();
+                #[cfg(test)]
+                if let Some(gate) = gate {
+                    gate(&stop);
+                }
+                // SAFETY: the state is parked in `Restoring` until this
+                // thread is joined (its `Drop` joins before the state goes),
+                // and nothing encodes work on, or touches, a parked state.
+                if !unsafe { fill.read(prefix, &stop) }? {
+                    return Ok(None);
+                }
+                read_unless(checkpoint, &stop)
+            })
+            .ok()?;
+        self.restoring = Some(Restoring {
+            state: Some(state),
+            thread: Some(thread),
+            cancel,
+            stop,
+            id,
+            tokens,
+            images,
+            cache_key,
+            lineage,
+            forked,
+            bytes,
+            evictions: Evictions::default(),
+            started,
+            start_secs: 0.0,
+        });
+        // The estimate may have been short.
+        self.trim(ctx, 0);
+        let evictions = std::mem::take(&mut self.evictions);
+        if let Some(restoring) = &mut self.restoring {
+            restoring.evictions = evictions;
+            restoring.start_secs = started.elapsed().as_secs_f64();
+        }
+        Some(ready)
+    }
+
+    /// Ends the restore [`Self::start_restore`] began: joins its thread and
+    /// puts the session into the resident set, at rest at the position the
+    /// prompt resumes. When nobody waits for it any more only the memory
+    /// goes; when the entry cannot be read it is deleted, as a damaged entry
+    /// must not poison every later request. In both cases the store is left
+    /// as if there had been no restore.
+    pub fn finish_restore(&mut self, ctx: &MetalContext, model: &M) {
+        let Some(mut restoring) = self.restoring.take() else { return };
+        let finishing = Instant::now();
+        let read = restoring.join();
+        if (restoring.stop)() {
+            return;
+        }
+        let pos = restoring.tokens.len();
+        let result = read.and_then(|checkpoint| {
+            let Some(checkpoint) = checkpoint else { return Ok(None) };
+            let mut state = restoring.state.take().context("the state is gone")?;
+            let r = &mut checkpoint.as_slice();
+            let snapshot = restore_checkpoint(ctx, model, &mut state, pos, r)?;
+            Ok(Some((state, snapshot)))
+        });
+        let id = restoring.id.as_str();
+        let (state, snapshot) = match result {
+            Ok(Some(restored)) => restored,
+            Ok(None) => return,
+            Err(error) => {
+                // After a GPU fault the entry is not to blame.
+                if ctx.fault().is_none()
+                    && let Some(disk) = self.disk.as_mut()
+                {
+                    eprintln!(
+                        "session cache: dropping unreadable disk entry {id}: {error:#}"
+                    );
+                    disk.remove(id);
+                }
+                return;
+            }
+        };
+        // As in `acquire_from_disk`: an entry whose lineage a living session
+        // holds is a copy of that one, and this session a lineage of its own.
+        // Asked only now, as a request may have checked that session out
+        // during the read. Only a session that takes the entry's lineage
+        // back owns the entry, whose copy its release then deletes. Any
+        // other leaves the entry alone, and is dropped without a write if it
+        // is evicted before use.
+        let owns = !restoring.forked
+            && !restoring.lineage.is_some_and(|l| self.lineage_held(l.id));
+        let lineage = restoring.lineage.filter(|_| owns);
+        let mut session =
+            Session::new(state, lineage.unwrap_or_else(|| self.lineages.next()));
+        session.disk =
+            if owns { DiskCopy::Written(id.to_owned()) } else { DiskCopy::Refused };
+        session.tokens = std::mem::take(&mut restoring.tokens);
+        session.images = std::mem::take(&mut restoring.images);
+        session.cache_key = restoring.cache_key.take();
+        session
+            .checkpoints
+            .push(Checkpoint { snapshot: Arc::new(snapshot), decode: false });
+        self.clock = self.clock.wrapping_add(1);
+        session.last_used = self.clock;
+        session.last_used_ms = super::now_ms();
+        if restoring.forked
+            && let Some(disk) = self.disk.as_mut()
+        {
+            disk.touch(id);
+        }
+        let took = restoring.started.elapsed();
+        eprintln!(
+            "session cache: read {pos} tokens back from {id} in {:.2}s beside the running requests, which waited {:.1} ms at its start and {:.1} ms at its end",
+            took.as_secs_f64(),
+            restoring.start_secs * 1e3,
+            finishing.elapsed().as_secs_f64() * 1e3,
+        );
+        session.restored = Some(Restored {
+            took,
+            forked: restoring.forked,
+            evictions: restoring.evictions,
+        });
+        self.entries.push(session);
     }
 
     /// Writes a durable prefix entry for `tokens`, whose per-token caches
@@ -1758,7 +2129,7 @@ impl<M: LanguageModel> SessionStore<M> {
     /// spilled to the disk tier on the spot.
     fn trim(&mut self, ctx: &MetalContext, extra: usize) {
         while !self.is_empty()
-            && self.used_bytes() + self.in_flight_bytes + extra > self.budget_bytes
+            && self.used_bytes() + self.unevictable_bytes() + extra > self.budget_bytes
         {
             if !self.evict_lru(ctx) {
                 break;
@@ -1824,7 +2195,10 @@ impl<M: LanguageModel> SessionStore<M> {
                 let started = Instant::now();
                 let attempted = self.spillable_when(healthy, &session);
                 let on_disk = self.spill_when(healthy, session);
-                if attempted {
+                // A spill the daily write budget refused wrote nothing.
+                let refused =
+                    self.disk.as_ref().is_some_and(DiskStore::over_daily_writes);
+                if attempted && !refused {
                     self.evictions.spilled += 1;
                     self.evictions.spill_secs += started.elapsed().as_secs_f64();
                 }
@@ -1833,10 +2207,12 @@ impl<M: LanguageModel> SessionStore<M> {
         }
     }
 
-    /// Between requests: collects a write ahead that finished and, unless
-    /// one is still running, starts the next one when the evictions a new
-    /// session would cause are not all drops. The room that counts is the
-    /// free budget plus the sessions, in eviction order, whose eviction
+    /// Between requests, and between the batch scheduler's stretches:
+    /// collects a write ahead that finished and, unless one is still
+    /// running, starts the next one when the evictions a new session would
+    /// cause are not all drops. The room that counts is the budget that
+    /// neither resident sessions nor those in flight
+    /// ([`Self::set_in_flight_bytes`]) nor the one being read back take, plus the sessions, in eviction order, whose eviction
     /// writes nothing (written ahead, or too short to keep); it should hold
     /// a new session as large as the largest of the last few that were
     /// released (at least the floor). Short of that, the first session in
@@ -1874,19 +2250,18 @@ impl<M: LanguageModel> SessionStore<M> {
         let mut order: Vec<usize> = (0..self.entries.len()).collect();
         order.sort_by_key(|&i| self.entries[i].last_used);
         order.pop();
-        let mut room = self.budget_bytes.saturating_sub(self.used_bytes());
-        for i in order {
-            if room >= target {
-                return false;
-            }
-            if !Self::needs_write(&self.entries[i]) {
-                room += self.entries[i].bytes();
-                continue;
-            }
-            self.start_write(i);
-            return self.writing.is_some();
+        let next = next_write(
+            self.budget_bytes,
+            self.used_bytes().saturating_add(self.unevictable_bytes()),
+            target,
+            order.iter().map(|&i| {
+                (self.entries[i].bytes(), Self::needs_write(&self.entries[i]))
+            }),
+        );
+        if let Some(next) = next {
+            self.start_write(order[next]);
         }
-        false
+        self.writing.is_some()
     }
 
     /// The room [`Self::write_ahead`] keeps free of writes.
@@ -1919,7 +2294,11 @@ impl<M: LanguageModel> SessionStore<M> {
             self.entries.push(session);
             return;
         };
-        let reserved = disk.reserve();
+        let Some(reserved) = disk.reserve(plan.bytes()) else {
+            session.disk = DiskCopy::Deferred;
+            self.entries.push(session);
+            return;
+        };
         let path = reserved.path().to_path_buf();
         let positions = plan.positions.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2121,10 +2500,13 @@ impl<M: LanguageModel> SessionStore<M> {
 
     /// Empties the store without writing anything to disk, for a context
     /// whose GPU state can no longer be trusted or read (a fault); a write
-    /// ahead in flight is cancelled and its files deleted. Returns how many
-    /// sessions were dropped; the disk tier's earlier copies stay.
+    /// ahead in flight is cancelled and its files deleted, a restore stopped.
+    /// Returns how many sessions were dropped; the disk tier's earlier copies
+    /// stay.
     pub fn drop_all(&mut self) -> usize {
         let dropped = self.len();
+        // `Restoring`'s drop stops and joins.
+        self.restoring = None;
         // `Writing`'s drop cancels, joins and deletes.
         self.writing = None;
         self.entries.clear();
@@ -2153,7 +2535,9 @@ impl<M: LanguageModel> SessionStore<M> {
         let started = Instant::now();
         let n = session.tokens.len();
         let result = Plan::of(&session).and_then(|plan| {
-            let reserved = disk.reserve();
+            let Some(reserved) = disk.reserve(plan.bytes()) else {
+                return Ok(None);
+            };
             // SAFETY: `session` is owned here and at rest (the GPU is idle
             // on it), so the ranges stay valid and unchanged for the write.
             match unsafe { plan.write(reserved.path(), None) } {
@@ -2252,7 +2636,7 @@ impl<M: LanguageModel> SessionStore<M> {
         session.cache_key = cache_key.map(str::to_owned);
         self.entries.push(session);
         while self.len() > self.max_sessions
-            || (self.used_bytes() + self.in_flight_bytes > self.budget_bytes
+            || (self.used_bytes() + self.unevictable_bytes() > self.budget_bytes
                 && self.len() > 1)
         {
             if !self.evict_lru(ctx) {
@@ -2261,6 +2645,29 @@ impl<M: LanguageModel> SessionStore<M> {
         }
         std::mem::take(&mut self.evictions)
     }
+}
+
+/// Which of `sessions`, in eviction order as their bytes and whether
+/// evicting them writes, a write ahead writes next: the first that writes
+/// before `target` bytes are free of writes. `taken` is what resident
+/// sessions and those in flight hold of `budget`.
+fn next_write(
+    budget: usize,
+    mut taken: usize,
+    target: usize,
+    sessions: impl IntoIterator<Item = (usize, bool)>,
+) -> Option<usize> {
+    for (i, (bytes, writes)) in sessions.into_iter().enumerate() {
+        // None while over budget: what is over has to go first.
+        if budget.checked_sub(taken).is_some_and(|room| room >= target) {
+            return None;
+        }
+        if writes {
+            return Some(i);
+        }
+        taken = taken.saturating_sub(bytes);
+    }
+    None
 }
 
 pub fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
