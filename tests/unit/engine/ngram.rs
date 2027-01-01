@@ -728,6 +728,26 @@ fn gguf_paged_table_gathers_and_dequants_every_supported_type() {
         let table =
             PagedTable::open_gguf(&path, "per_layer_token_embd.weight").unwrap();
         assert_eq!((table.rows(), table.width()), (rows, width));
+        // DeepSeek shares the pager but has its own F32 dequantizer.
+        // Unsupported rows must fail before a server accepts requests.
+        let cfg = crate::deepseek4::config::EngramConfig {
+            layers: vec![1],
+            ngram_size: 2,
+            heads_per_ngram: 1,
+            head_dim: width,
+            multipliers: vec![1, 3],
+            head_offsets: vec![0],
+            head_vocab_sizes: vec![rows as u32],
+            pad_token_id: 0,
+            token_map: vec![0],
+        };
+        let ds = crate::deepseek4::engram::EngramTable::open(&path, &cfg);
+        if matches!(ty, GgmlType::Q4_0 | GgmlType::Q5_1) {
+            let err = ds.err().expect("unsupported DeepSeek engram type");
+            assert!(err.to_string().contains("unsupported Engram table type"));
+        } else {
+            assert_eq!(ds.unwrap().gguf_type(), ty);
+        }
         let pick = [0u32, 16, 5, 5, 9];
         let staged = StagedRows::new(&ctx, &table, pick.len()).unwrap();
         assert!(staged.is_gguf());

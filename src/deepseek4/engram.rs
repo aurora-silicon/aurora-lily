@@ -159,6 +159,7 @@ impl EngramTable {
     pub fn open(path: &Path, cfg: &EngramConfig) -> Result<Self> {
         let table = Arc::new(PagedTable::open_gguf(path, ENGRAM_TABLE)?);
         let ty = table.gguf_type().context("Engram table must be GGUF-backed")?;
+        crate::kernels::deepseek4::check_engram_type(ty)?;
         ensure!(
             table.width() == cfg.head_dim,
             "{ENGRAM_TABLE} width {} != configured engram head_dim {}",
