@@ -69,10 +69,11 @@ void qg_iq2_unpack(uvec4 mag, uint si, out vec4 wa, out vec4 wb) {
 // 2. Fast IQ MoE Decode Kernels (shared-memory LUTs, F32 sub-block dots,
 //    2 rows/lane for gate_up = 64 rows/WG, 2 rows/subgroup for down = 16/WG)
 // ===========================================================================
-// Match decode's high-to-low FMA chain. Two independent dot() calls
-// can swap halves when the third and fourth rows are conditional.
-float qg_iq2_dot8(vec4 wa, vec4 wb, uvec4 x) {
-    const vec4 a = qg16_bf16_vec4(x.xy), b = qg16_bf16_vec4(x.zw);
+// Decode, a tile of one row and a tile of several rows must round alike, or a
+// rejected draft that shares an expert changes the accepted rows. Contraction
+// and order are the driver's choice without `precise`, so every step from the
+// weights to the accumulator is pinned here and used by all three.
+float qg_iq_dot8(vec4 wa, vec4 wb, vec4 a, vec4 b) {
     precise float s = wb.w * b.w;
     s = fma(wb.z, b.z, s);
     s = fma(wb.y, b.y, s);
@@ -83,30 +84,33 @@ float qg_iq2_dot8(vec4 wa, vec4 wb, uvec4 x) {
     return qg16_pfma(wa.x, a.x, s);
 }
 
-float qg_iq3_dot8_ab(vec4 wa, vec4 wb, vec4 a, vec4 b) {
-    precise float s = wb.w * b.w;
-    s = fma(wb.z, b.z, s);
-    s = fma(wb.y, b.y, s);
-    s = fma(wb.x, b.x, s);
-    s = fma(wa.w, a.w, s);
-    s = fma(wa.z, a.z, s);
-    s = fma(wa.y, a.y, s);
-    return qg16_pfma(wa.x, a.x, s);
+float qg_iq_dot8_at(vec4 wa, vec4 wb, uint64_t addr) {
+    const uvec4 x = U32x4(addr).v[0];
+    return qg_iq_dot8(wa, wb, qg16_bf16_vec4(x.xy), qg16_bf16_vec4(x.zw));
 }
 
-vec4 qg_iq2_dot_rows(vec4 wa, vec4 wb, uint cnt, uint64_t off,
-                     uint64_t xb0, uint64_t xb1, uint64_t xb2, uint64_t xb3) {
+// Sum of eight activations, for the IQ1 grid offset.
+float qg_iq_sum8(vec4 a, vec4 b) {
+    return qg16_padd(qg16_sum4(a), qg16_sum4(b));
+}
+
+vec4 qg_iq_dot_rows(vec4 wa, vec4 wb, uint cnt, uint64_t off,
+                    uint64_t xb0, uint64_t xb1, uint64_t xb2, uint64_t xb3) {
     vec4 e = vec4(0.0);
-    e.x = qg_iq2_dot8(wa, wb, U32x4(xb0 + off).v[0]);
-    e.y = qg_iq2_dot8(wa, wb, U32x4(xb1 + off).v[0]);
-    if (cnt > 2u) e.z = qg_iq2_dot8(wa, wb, U32x4(xb2 + off).v[0]);
-    if (cnt > 3u) e.w = qg_iq2_dot8(wa, wb, U32x4(xb3 + off).v[0]);
+    e.x = qg_iq_dot8_at(wa, wb, xb0 + off);
+    e.y = qg_iq_dot8_at(wa, wb, xb1 + off);
+    if (cnt > 2u) e.z = qg_iq_dot8_at(wa, wb, xb2 + off);
+    if (cnt > 3u) e.w = qg_iq_dot8_at(wa, wb, xb3 + off);
     return e;
 }
 
-// Apply the common block scale after combining the two 16-value dots,
-// as in single-row decode. Folding it into both scales lets a grouped
-// row fuse a different product into acc and cross a BF16 rounding tie.
+// Apply the common block scale after combining the two 16-value dots.
+// Folding it into both scales fuses a different product into acc and can
+// cross a BF16 rounding tie.
+void qg_iq_accumulate1(inout float acc, float d, float scale0, float scale1, float s0, float s1) {
+    const float sum = qg16_pfma(scale0, s0, qg16_pmul(scale1, s1));
+    acc = qg16_pfma(d, sum, acc);
+}
 void qg_iq_accumulate(inout vec4 acc, float d, float scale0, float scale1, vec4 s0, vec4 s1) {
     const vec4 sum = qg16_pfma4(vec4(scale0), s0, qg16_pmul4(vec4(scale1), s1));
     acc = qg16_pfma4(vec4(d), sum, acc);
@@ -120,7 +124,8 @@ void qg_init_iq_lut() {
     qg_sh_iq2xxs_grid[li] = glm53_iq2xxs_grid_h[li];
     barrier();
 }
-float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+void qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4],
+                   inout float acc) {
     const uint64_t b = row + uint64_t(sb) * 66u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
@@ -132,9 +137,9 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
         const uint gi = (q01 >> (8u * l)) & 0xffu;
         vec4 wa, wb;
         qg_iq2_unpack(qg_sh_iq2xxs_grid[gi], si, wa, wb);
-        s += dot(wa, xa[l]) + dot(wb, xb[l]);
+        s = qg16_padd(s, qg_iq_dot8(wa, wb, xa[l], xb[l]));
     }
-    return scale * s;
+    acc = qg16_pfma(scale, s, acc);
 }
 void qg_iq_dot_sub_multi(
     uint64_t row, uint sb, uint ib, uint cnt,
@@ -154,20 +159,9 @@ void qg_iq_dot_sub_multi(
         vec4 wa, wb;
         qg_iq2_unpack(qg_sh_iq2xxs_grid[gi], si, wa, wb);
         const uint64_t off = sb_off + 16u * l;
-        const uvec4 v0 = U32x4(xb0 + off).v[0];
-        s.x += dot(wa, qg16_bf16_vec4(v0.xy)) + dot(wb, qg16_bf16_vec4(v0.zw));
-        const uvec4 v1 = U32x4(xb1 + off).v[0];
-        s.y += dot(wa, qg16_bf16_vec4(v1.xy)) + dot(wb, qg16_bf16_vec4(v1.zw));
-        if (cnt > 2u) {
-            const uvec4 v2 = U32x4(xb2 + off).v[0];
-            s.z += dot(wa, qg16_bf16_vec4(v2.xy)) + dot(wb, qg16_bf16_vec4(v2.zw));
-        }
-        if (cnt > 3u) {
-            const uvec4 v3 = U32x4(xb3 + off).v[0];
-            s.w += dot(wa, qg16_bf16_vec4(v3.xy)) + dot(wb, qg16_bf16_vec4(v3.zw));
-        }
+        s = qg16_padd4(s, qg_iq_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3));
     }
-    acc += vec4(scale) * s;
+    acc = qg16_pfma4(vec4(scale), s, acc);
 }
 #elif defined(KERNEL_qg_g16_moe_gate_up_iq2_xs) || defined(KERNEL_qg_g16_moe_down_iq2_xs) || \
       defined(KERNEL_qg_g16_moe_gate_up_grouped_iq2_xs) || defined(KERNEL_qg_g16_moe_down_grouped_iq2_xs)
@@ -189,23 +183,24 @@ void qg_init_iq_lut() {
     qg_sh_iq2xs_grid[2u * li + 1u] = qg_iq2xs_mag(pp >> 16u);
     barrier();
 }
-float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+void qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4],
+                   inout float acc) {
     const uint64_t b = row + uint64_t(sb) * 74u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
     const uint scb = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
-    const float db0 = d * float(2u * (scb & 0xfu) + 1u);
-    const float db1 = d * float(2u * (scb >> 4u) + 1u);
+    const float scale0 = float(2u * (scb & 0xfu) + 1u);
+    const float scale1 = float(2u * (scb >> 4u) + 1u);
     float s0 = 0.0, s1 = 0.0;
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint q = uint(qv[l]);
         const uint g = q & 511u;
         vec4 wa, wb;
         qg_iq2_unpack(qg_sh_iq2xs_grid[g], q >> 9u, wa, wb);
-        const float e = dot(wa, xa[l]) + dot(wb, xb[l]);
-        if (l < 2u) s0 += e; else s1 += e;
+        const float e = qg_iq_dot8(wa, wb, xa[l], xb[l]);
+        if (l < 2u) s0 = qg16_padd(s0, e); else s1 = qg16_padd(s1, e);
     }
-    return fma(db0, s0, db1 * s1);
+    qg_iq_accumulate1(acc, d, scale0, scale1, s0, s1);
 }
 void qg_iq_dot_sub_multi(
     uint64_t row, uint sb, uint ib, uint cnt,
@@ -226,8 +221,8 @@ void qg_iq_dot_sub_multi(
         vec4 wa, wb;
         qg_iq2_unpack(qg_sh_iq2xs_grid[g], q >> 9u, wa, wb);
         const uint64_t off = sb_off + 16u * l;
-        const vec4 e = qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
-        if (l < 2u) s0 += e; else s1 += e;
+        const vec4 e = qg_iq_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
+        if (l < 2u) s0 = qg16_padd4(s0, e); else s1 = qg16_padd4(s1, e);
     }
     qg_iq_accumulate(acc, d, scale0, scale1, s0, s1);
 }
@@ -292,25 +287,26 @@ void qg_iq2s_weights(uint g, uint signs, out vec4 wa, out vec4 wb) {
     wb = vec4(w04.y, w15.y, w26.y, w37.y);
 }
 #endif
-float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+void qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4],
+                   inout float acc) {
     const uint64_t b = row + uint64_t(sb) * 82u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const uint qs = pack32(QgU16x2(b + 2u + 4u * ib).v[0]);
     const uint sg = pack32(QgU16x2(b + 34u + 4u * ib).v[0]);
     const uint hs = (uint(U16(b + 66u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
     const uint scb = (uint(U16(b + 74u).v[ib >> 1u]) >> (8u * (ib & 1u))) & 0xffu;
-    const float db0 = d * float(2u * (scb & 0xfu) + 1u);
-    const float db1 = d * float(2u * (scb >> 4u) + 1u);
+    const float scale0 = float(2u * (scb & 0xfu) + 1u);
+    const float scale1 = float(2u * (scb >> 4u) + 1u);
     float s0 = 0.0, s1 = 0.0;
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint g = ((qs >> (8u * l)) & 0xffu) | ((hs << (8u - 2u * l)) & 0x300u);
         const uint signs = (sg >> (8u * l)) & 0xffu;
         vec4 wa, wb;
         qg_iq2s_weights(g, signs, wa, wb);
-        const float e = dot(wa, xa[l]) + dot(wb, xb[l]);
-        if (l < 2u) s0 += e; else s1 += e;
+        const float e = qg_iq_dot8(wa, wb, xa[l], xb[l]);
+        if (l < 2u) s0 = qg16_padd(s0, e); else s1 = qg16_padd(s1, e);
     }
-    return fma(db0, s0, db1 * s1);
+    qg_iq_accumulate1(acc, d, scale0, scale1, s0, s1);
 }
 void qg_iq_dot_sub_multi(
     uint64_t row, uint sb, uint ib, uint cnt,
@@ -333,8 +329,8 @@ void qg_iq_dot_sub_multi(
         vec4 wa, wb;
         qg_iq2s_weights(g, signs, wa, wb);
         const uint64_t off = sb_off + 16u * l;
-        const vec4 e = qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
-        if (l < 2u) s0 += e; else s1 += e;
+        const vec4 e = qg_iq_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
+        if (l < 2u) s0 = qg16_padd4(s0, e); else s1 = qg16_padd4(s1, e);
     }
     qg_iq_accumulate(acc, d, scale0, scale1, s0, s1);
 }
@@ -354,7 +350,8 @@ vec4 qg_iq3_unpack4(uvec2 mag, uint s4) {
     const uvec2 w = mag + ((uvec2(s4) * uvec2(0x40008000u, 0x10002000u)) & 0x80008000u);
     return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
 }
-float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+void qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4],
+                   inout float acc) {
     const uint64_t b = row + uint64_t(sb) * 98u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
@@ -367,9 +364,9 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
         const uint pair = uint(qv[l]);
         const vec4 wa = qg_iq3_unpack4(qg_sh_iq3xxs_grid[pair & 0xffu], s7 & 0xfu);
         const vec4 wb = qg_iq3_unpack4(qg_sh_iq3xxs_grid[pair >> 8u], s4_hi);
-        s += qg_iq3_dot8_ab(wa, wb, xa[l], xb[l]);
+        s = qg16_padd(s, qg_iq_dot8(wa, wb, xa[l], xb[l]));
     }
-    return db * s;
+    acc = qg16_pfma(db, s, acc);
 }
 void qg_iq_dot_sub_multi(
     uint64_t row, uint sb, uint ib, uint cnt,
@@ -390,7 +387,7 @@ void qg_iq_dot_sub_multi(
         const vec4 wa = qg_iq3_unpack4(qg_sh_iq3xxs_grid[pair & 0xffu], s7 & 0xfu);
         const vec4 wb = qg_iq3_unpack4(qg_sh_iq3xxs_grid[pair >> 8u], s4_hi);
         const uint64_t off = sb_off + 16u * l;
-        s += qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
+        s = qg16_padd4(s, qg_iq_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3));
     }
     acc = qg16_pfma4(vec4(db), s, acc);
 }
@@ -415,7 +412,8 @@ vec4 qg_iq3_unpack4(uvec2 mag, uint s4) {
     const uvec2 w = mag + ((uvec2(s4) * uvec2(0x40008000u, 0x10002000u)) & 0x80008000u);
     return vec4(unpackHalf2x16(w.x), unpackHalf2x16(w.y));
 }
-float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+void qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4],
+                   inout float acc) {
     const uint64_t b = row + uint64_t(sb) * 110u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const u16vec4 qv = QgU16x4(b + 2u + 8u * ib).v[0];
@@ -431,9 +429,9 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
         const uint i2 = (pair >> 8u) | (((qhb >> (2u * l + 1u)) & 1u) << 8u);
         const vec4 wa = qg_iq3_unpack4(qg_sh_iq3s_grid[i1], signs & 0xfu);
         const vec4 wb = qg_iq3_unpack4(qg_sh_iq3s_grid[i2], signs >> 4u);
-        s += qg_iq3_dot8_ab(wa, wb, xa[l], xb[l]);
+        s = qg16_padd(s, qg_iq_dot8(wa, wb, xa[l], xb[l]));
     }
-    return dl * s;
+    acc = qg16_pfma(dl, s, acc);
 }
 void qg_iq_dot_sub_multi(
     uint64_t row, uint sb, uint ib, uint cnt,
@@ -457,7 +455,7 @@ void qg_iq_dot_sub_multi(
         const vec4 wa = qg_iq3_unpack4(qg_sh_iq3s_grid[i1], signs & 0xfu);
         const vec4 wb = qg_iq3_unpack4(qg_sh_iq3s_grid[i2], signs >> 4u);
         const uint64_t off = sb_off + 16u * l;
-        s += qg_iq2_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3);
+        s = qg16_padd4(s, qg_iq_dot_rows(wa, wb, cnt, off, xb0, xb1, xb2, xb3));
     }
     acc = qg16_pfma4(vec4(dl), s, acc);
 }
@@ -481,7 +479,8 @@ void qg_init_iq_lut() {
 }
 #if defined(KERNEL_qg_g16_moe_gate_up_iq1_m) || defined(KERNEL_qg_g16_moe_gate_up_grouped_iq1_m)
 #define QG_IQ_TWO_SCALES
-float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+void qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4],
+                   inout float acc) {
     const uint64_t b = row + uint64_t(sb) * 56u;
     const u16vec4 sv = QgU16x4(b + 48u).v[0];
     const uint dbits = (uint(sv.x) >> 12u) | ((uint(sv.y) >> 8u) & 0x00f0u)
@@ -489,8 +488,8 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
     const float d = glm53_h2f(dbits);
     const uint sc = uint(sv[ib >> 1u]);
     const uint sh = 6u * (ib & 1u);
-    const float dl1 = d * float(2u * ((sc >> sh) & 7u) + 1u);
-    const float dl2 = d * float(2u * ((sc >> (sh + 3u)) & 7u) + 1u);
+    const float scale0 = float(2u * ((sc >> sh) & 7u) + 1u);
+    const float scale1 = float(2u * ((sc >> (sh + 3u)) & 7u) + 1u);
     const uint qs = U32(b).v[ib];
     const uint qh = uint(U16(b + 32u).v[ib]);
     float s0 = 0.0, s1 = 0.0;
@@ -499,12 +498,12 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
         const uint idx = ((qs >> (8u * l)) & 0xffu) | ((nib & 7u) << 8u);
         const float delta = (nib & 8u) != 0u ? -0.125 : 0.125;
         const uint p = (qg_sh_iq1s_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
-        const float e = fma(delta, xsum[l],
-            dot(vec4(uint16BitsToFloat16(qg_sh_iq1_4lut[p & 0xffu])), xa[l])
-          + dot(vec4(uint16BitsToFloat16(qg_sh_iq1_4lut[p >> 8u])), xb[l]));
-        if (l < 2u) s0 += e; else s1 += e;
+        const vec4 wa = vec4(uint16BitsToFloat16(qg_sh_iq1_4lut[p & 0xffu]));
+        const vec4 wb = vec4(uint16BitsToFloat16(qg_sh_iq1_4lut[p >> 8u]));
+        const float e = qg16_pfma(delta, xsum[l], qg_iq_dot8(wa, wb, xa[l], xb[l]));
+        if (l < 2u) s0 = qg16_padd(s0, e); else s1 = qg16_padd(s1, e);
     }
-    return fma(dl1, s0, dl2 * s1);
+    qg_iq_accumulate1(acc, d, scale0, scale1, s0, s1);
 }
 void qg_iq_dot_sub_multi(
     uint64_t row, uint sb, uint ib, uint cnt,
@@ -536,33 +535,34 @@ void qg_iq_dot_sub_multi(
         {
             const uvec4 v = U32x4(xb0 + off).v[0];
             const vec4 xa = qg16_bf16_vec4(v.xy), xb = qg16_bf16_vec4(v.zw);
-            const float xs = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-            e.x = fma(delta, xs, dot(wa, xa) + dot(wb, xb));
+            const float xs = qg_iq_sum8(xa, xb);
+            e.x = qg16_pfma(delta, xs, qg_iq_dot8(wa, wb, xa, xb));
         }
         {
             const uvec4 v = U32x4(xb1 + off).v[0];
             const vec4 xa = qg16_bf16_vec4(v.xy), xb = qg16_bf16_vec4(v.zw);
-            const float xs = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-            e.y = fma(delta, xs, dot(wa, xa) + dot(wb, xb));
+            const float xs = qg_iq_sum8(xa, xb);
+            e.y = qg16_pfma(delta, xs, qg_iq_dot8(wa, wb, xa, xb));
         }
         if (cnt > 2u) {
             const uvec4 v = U32x4(xb2 + off).v[0];
             const vec4 xa = qg16_bf16_vec4(v.xy), xb = qg16_bf16_vec4(v.zw);
-            const float xs = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-            e.z = fma(delta, xs, dot(wa, xa) + dot(wb, xb));
+            const float xs = qg_iq_sum8(xa, xb);
+            e.z = qg16_pfma(delta, xs, qg_iq_dot8(wa, wb, xa, xb));
         }
         if (cnt > 3u) {
             const uvec4 v = U32x4(xb3 + off).v[0];
             const vec4 xa = qg16_bf16_vec4(v.xy), xb = qg16_bf16_vec4(v.zw);
-            const float xs = ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
-            e.w = fma(delta, xs, dot(wa, xa) + dot(wb, xb));
+            const float xs = qg_iq_sum8(xa, xb);
+            e.w = qg16_pfma(delta, xs, qg_iq_dot8(wa, wb, xa, xb));
         }
-        if (l < 2u) s0 += e; else s1 += e;
+        if (l < 2u) s0 = qg16_padd4(s0, e); else s1 = qg16_padd4(s1, e);
     }
     qg_iq_accumulate(acc, d, scale0, scale1, s0, s1);
 }
 #else
-float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4]) {
+void qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4], in float xsum[4],
+                   inout float acc) {
     const uint64_t b = row + uint64_t(sb) * 50u;
     const float d = glm53_h2f(uint(U16(b).v[0]));
     const uint qh = uint(U16(b + 34u).v[ib]);
@@ -573,11 +573,12 @@ float qg_iq_dot_sub(uint64_t row, uint sb, uint ib, in vec4 xa[4], in vec4 xb[4]
     [[unroll]] for (uint l = 0u; l < 4u; l++) {
         const uint idx = ((qs >> (8u * l)) & 0xffu) | (((qh >> (3u * l)) & 7u) << 8u);
         const uint p = (qg_sh_iq1s_p[idx >> 1u] >> (16u * (idx & 1u))) & 0xffffu;
-        s += dot(vec4(uint16BitsToFloat16(qg_sh_iq1_4lut[p & 0xffu])), xa[l])
-           + dot(vec4(uint16BitsToFloat16(qg_sh_iq1_4lut[p >> 8u])), xb[l]);
-        xs += xsum[l];
+        const vec4 wa = vec4(uint16BitsToFloat16(qg_sh_iq1_4lut[p & 0xffu]));
+        const vec4 wb = vec4(uint16BitsToFloat16(qg_sh_iq1_4lut[p >> 8u]));
+        s = qg16_padd(s, qg_iq_dot8(wa, wb, xa[l], xb[l]));
+        xs = qg16_padd(xs, xsum[l]);
     }
-    return dl * fma(delta, xs, s);
+    acc = qg16_pfma(dl, qg16_pfma(delta, xs, s), acc);
 }
 void qg_iq_dot_sub_multi(
     uint64_t row, uint sb, uint ib, uint cnt,
@@ -601,29 +602,29 @@ void qg_iq_dot_sub_multi(
         {
             const uvec4 v = U32x4(xb0 + off).v[0];
             const vec4 xa = qg16_bf16_vec4(v.xy), xb = qg16_bf16_vec4(v.zw);
-            s.x += dot(wa, xa) + dot(wb, xb);
-            xs.x += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+            s.x = qg16_padd(s.x, qg_iq_dot8(wa, wb, xa, xb));
+            xs.x = qg16_padd(xs.x, qg_iq_sum8(xa, xb));
         }
         {
             const uvec4 v = U32x4(xb1 + off).v[0];
             const vec4 xa = qg16_bf16_vec4(v.xy), xb = qg16_bf16_vec4(v.zw);
-            s.y += dot(wa, xa) + dot(wb, xb);
-            xs.y += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+            s.y = qg16_padd(s.y, qg_iq_dot8(wa, wb, xa, xb));
+            xs.y = qg16_padd(xs.y, qg_iq_sum8(xa, xb));
         }
         if (cnt > 2u) {
             const uvec4 v = U32x4(xb2 + off).v[0];
             const vec4 xa = qg16_bf16_vec4(v.xy), xb = qg16_bf16_vec4(v.zw);
-            s.z += dot(wa, xa) + dot(wb, xb);
-            xs.z += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+            s.z = qg16_padd(s.z, qg_iq_dot8(wa, wb, xa, xb));
+            xs.z = qg16_padd(xs.z, qg_iq_sum8(xa, xb));
         }
         if (cnt > 3u) {
             const uvec4 v = U32x4(xb3 + off).v[0];
             const vec4 xa = qg16_bf16_vec4(v.xy), xb = qg16_bf16_vec4(v.zw);
-            s.w += dot(wa, xa) + dot(wb, xb);
-            xs.w += ((xa.x + xa.y) + (xa.z + xa.w)) + ((xb.x + xb.y) + (xb.z + xb.w));
+            s.w = qg16_padd(s.w, qg_iq_dot8(wa, wb, xa, xb));
+            xs.w = qg16_padd(xs.w, qg_iq_sum8(xa, xb));
         }
     }
-    acc += vec4(dl) * fma(vec4(delta), xs, s);
+    acc = qg16_pfma4(vec4(dl), qg16_pfma4(vec4(delta), xs, s), acc);
 }
 #endif
 #endif
@@ -665,13 +666,12 @@ void main() {
             const uvec4 xv = U32x4(xb + 16u * l).v[0];
             xa[l] = qg16_bf16_vec4(xv.xy);
             xb4[l] = qg16_bf16_vec4(xv.zw);
-            xsum[l] = ((xa[l].x + xa[l].y) + (xa[l].z + xa[l].w))
-                    + ((xb4[l].x + xb4[l].y) + (xb4[l].z + xb4[l].w));
+            xsum[l] = qg_iq_sum8(xa[l], xb4[l]);
         }
-        ag0 += qg_iq_dot_sub(gate0, sb, ib, xa, xb4, xsum);
-        au0 += qg_iq_dot_sub(up0, sb, ib, xa, xb4, xsum);
-        ag1 += qg_iq_dot_sub(gate1, sb, ib, xa, xb4, xsum);
-        au1 += qg_iq_dot_sub(up1, sb, ib, xa, xb4, xsum);
+        qg_iq_dot_sub(gate0, sb, ib, xa, xb4, xsum, ag0);
+        qg_iq_dot_sub(up0, sb, ib, xa, xb4, xsum, au0);
+        qg_iq_dot_sub(gate1, sb, ib, xa, xb4, xsum, ag1);
+        qg_iq_dot_sub(up1, sb, ib, xa, xb4, xsum, au1);
     }
     ag0 = qg16_reduce8(ag0); au0 = qg16_reduce8(au0);
     ag1 = qg16_reduce8(ag1); au1 = qg16_reduce8(au1);
@@ -733,8 +733,8 @@ void main() {
                 xb4[l] = qg16_bf16_vec4(xv.zw);
                 xsum[l] = 0.0;
             }
-            acc0 += qg_iq_dot_sub(row0, sb, ib, xa, xb4, xsum);
-            acc1 += qg_iq_dot_sub(row1, sb, ib, xa, xb4, xsum);
+            qg_iq_dot_sub(row0, sb, ib, xa, xb4, xsum, acc0);
+            qg_iq_dot_sub(row1, sb, ib, xa, xb4, xsum, acc1);
         }
         acc0 = qg16_reduce8(acc0);
         acc1 = qg16_reduce8(acc1);
@@ -843,11 +843,10 @@ void main() {
                 const uvec4 xv = U32x4(xb + 16u * l).v[0];
                 xa[l] = qg16_bf16_vec4(xv.xy);
                 xb4[l] = qg16_bf16_vec4(xv.zw);
-                xsum[l] = ((xa[l].x + xa[l].y) + (xa[l].z + xa[l].w))
-                        + ((xb4[l].x + xb4[l].y) + (xb4[l].z + xb4[l].w));
+                xsum[l] = qg_iq_sum8(xa[l], xb4[l]);
             }
-            ag += qg_iq_dot_sub(gate_row, sb, ib, xa, xb4, xsum);
-            au += qg_iq_dot_sub(up_row, sb, ib, xa, xb4, xsum);
+            qg_iq_dot_sub(gate_row, sb, ib, xa, xb4, xsum, ag);
+            qg_iq_dot_sub(up_row, sb, ib, xa, xb4, xsum, au);
         }
         ag = qg16_reduce8(ag); au = qg16_reduce8(au);
         if (ib == 0u) {
@@ -941,8 +940,8 @@ void main() {
                 xb4[l] = qg16_bf16_vec4(xv.zw);
                 xsum[l] = 0.0;
             }
-            acc0 += qg_iq_dot_sub(row0, sb, ib, xa, xb4, xsum);
-            acc1 += qg_iq_dot_sub(row1, sb, ib, xa, xb4, xsum);
+            qg_iq_dot_sub(row0, sb, ib, xa, xb4, xsum, acc0);
+            qg_iq_dot_sub(row1, sb, ib, xa, xb4, xsum, acc1);
         }
         acc0 = qg16_reduce8(acc0);
         acc1 = qg16_reduce8(acc1);

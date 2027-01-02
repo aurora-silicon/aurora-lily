@@ -3568,6 +3568,119 @@ fn g16_verify_grouped_moe_iq2_s_is_bit_exact_with_ungrouped() {
     assert_g16_verify_grouped_moe_bit_exact(&[(GgmlType::Iq2S, GgmlType::Iq2S, 130)]);
 }
 
+/// A rejected draft must not change the rows that a verify pass keeps. The kept
+/// rows share their experts with the last row in one run and not in the other,
+/// so their tiles hold `m` rows and then `m - 1`: a tile of one row, which has
+/// its own code path, against a tile of two at `m = 2`. Both runs must give the
+/// bits of single-row decode, for each activation and for the output.
+#[test]
+fn g16_verify_grouped_moe_iq_keeps_rows_when_the_last_row_changes_experts() {
+    let ctx = ctx();
+    if !use_g16_kernels(&ctx) {
+        return;
+    }
+    let mut rng = StdRng::seed_from_u64(7143);
+    let (k, ff, h, experts, used) = (512usize, 512usize, 130usize, 8usize, 4usize);
+    // The first two pairs are those of the IQ2_XS Qwen4 checkpoints. The others
+    // cover the remaining IQ gate/up and down kernels.
+    for (gu_ty, down_ty) in [
+        (GgmlType::Iq2Xs, GgmlType::Iq2S),
+        (GgmlType::Iq2S, GgmlType::Iq3Xxs),
+        (GgmlType::Iq2Xxs, GgmlType::Iq2Xs),
+        (GgmlType::Iq1M, GgmlType::Iq2Xxs),
+        (GgmlType::Iq1S, GgmlType::Iq2S),
+        (GgmlType::Iq3Xxs, GgmlType::Iq3S),
+        (GgmlType::Iq3S, GgmlType::Iq3Xxs),
+    ] {
+        let raw_g = random_blocks(&mut rng, gu_ty, experts * ff * k);
+        let raw_u = random_blocks(&mut rng, gu_ty, experts * ff * k);
+        let raw_d = random_blocks(&mut rng, down_ty, experts * h * ff);
+        let wg = QWeight::from_bytes(&ctx, &raw_g, gu_ty, k, experts * ff).unwrap();
+        let wu = QWeight::from_bytes(&ctx, &raw_u, gu_ty, k, experts * ff).unwrap();
+        let wd = QWeight::from_bytes(&ctx, &raw_d, down_ty, ff, experts * h).unwrap();
+        for m in 2..=4usize {
+            let (pairs, kept) = (m * used, m - 1);
+            let (_, tx) = bf16_input(&ctx, &mut rng, m * k);
+            let (_, tsh) = bf16_input(&ctx, &mut rng, m * h);
+            let scores: Vec<f32> =
+                (0..pairs).map(|_| rng.gen_range(0.05..0.4)).collect();
+            let gates: Vec<f32> = (0..m).map(|_| rng.gen_range(-1.5..1.5)).collect();
+            let tsc = Tensor::from_f32(&ctx, &scores, &[pairs]).unwrap();
+            let tsg = Tensor::from_f32(&ctx, &gates, &[m]).unwrap();
+            // Every row on experts 0..used, or the last one on the next `used`.
+            let select = |last: usize| {
+                let sel: Vec<u32> = (0..pairs)
+                    .map(|i| {
+                        (i % used + if i / used == kept { last } else { 0 }) as u32
+                    })
+                    .collect();
+                let bytes = bytemuck::cast_slice(&sel);
+                Tensor::from_bytes(&ctx, bytes, &[pairs], DType::U32).unwrap()
+            };
+            let shared_sel = select(0);
+            let mut want_act = Vec::with_capacity(kept * used * ff * 2);
+            let mut want_out = Vec::with_capacity(kept * h * 2);
+            for row in 0..kept {
+                let x = tx.view(row * k, &[k]).unwrap();
+                let sel = shared_sel.view(row * used, &[used]).unwrap();
+                let sc = tsc.view(row * used, &[used]).unwrap();
+                let sh = tsh.view(row * h, &[h]).unwrap();
+                let sg = tsg.view(row, &[1]).unwrap();
+                let act = Tensor::zeros(&ctx, &[used * ff], DType::BF16).unwrap();
+                let out = Tensor::zeros(&ctx, &[h], DType::BF16).unwrap();
+                run(&ctx, |p| {
+                    moe_gate_up(&ctx, p, &wg, &wu, ff, &x, &sel, &act, 1, used)
+                        .unwrap();
+                    p.memory_barrier().unwrap();
+                    let shared = Some(SharedAdd { out: &sh, gate: &sg });
+                    moe_down(
+                        &ctx, p, &wd, ff, h, &act, &sel, &sc, shared, &out, 1, used,
+                    )
+                    .unwrap();
+                });
+                want_act.extend_from_slice(act.raw_bytes());
+                want_out.extend_from_slice(out.raw_bytes());
+            }
+            for (tile, sel) in [(m, shared_sel), (kept, select(used))] {
+                let out = Tensor::zeros(&ctx, &[m * h], DType::BF16).unwrap();
+                let sc = MoeGroupScratch::new(&ctx, pairs, experts, ff, h).unwrap();
+                run(&ctx, |p| {
+                    moe_verify_grouped(
+                        &ctx,
+                        p,
+                        &wg,
+                        &wu,
+                        &wd,
+                        ff,
+                        h,
+                        &tx,
+                        &sel,
+                        &tsc,
+                        SharedAdd { out: &tsh, gate: &tsg },
+                        &out,
+                        &sc,
+                        None,
+                        m,
+                        used,
+                        experts,
+                    )
+                    .unwrap();
+                });
+                crate::cpu_ref::assert_same_bits::<2>(
+                    &sc.act.raw_bytes()[..want_act.len()],
+                    &want_act,
+                    format_args!("gate/up {gu_ty:?} m={m}, {tile} rows per expert"),
+                );
+                crate::cpu_ref::assert_same_bits::<2>(
+                    &out.raw_bytes()[..want_out.len()],
+                    &want_out,
+                    format_args!("{gu_ty:?}/{down_ty:?} m={m}, {tile} rows per expert"),
+                );
+            }
+        }
+    }
+}
+
 /// One workgroup of the IQ4_XS down kernel holds 64 rows in passes of four:
 /// below one pass, a pass short of a workgroup, exactly one, two rows into the
 /// next, and two workgroups with a tail. (Even sizes only, because the helper
