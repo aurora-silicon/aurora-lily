@@ -1544,3 +1544,530 @@ fn look_up_reclaims_lookahead_reservation_when_pass_grows() {
     .expect("larger pass must reclaim lookahead reservations");
     assert_eq!(missed, 6);
 }
+
+#[test]
+fn layers_with_the_most_use_on_disk_get_blocks_first() {
+    use super::lend::lend_order;
+    let cold = [(0, 0, 5), (1, 1, 90), (0, 2, 40), (0, 3, 40), (1, 4, 7)];
+
+    // Bucket 0 has 3 layers, bucket 1 has 2, of 8 experts each.
+    let tight = lend_order(cold.to_vec(), &[(8, 3), (8, 2)], 8);
+    assert_eq!(tight, [1, 2, 3], "one layer's worth of slots serves the last layer");
+    let roomy = lend_order(cold.to_vec(), &[(17, 3), (15, 2)], 8);
+    assert_eq!(roomy, [1, 2], "17 slots hold the two layers that stay");
+    let resident = lend_order(cold.to_vec(), &[(24, 3), (16, 2)], 8);
+    assert_eq!(resident, [0usize; 0], "nothing is on disk");
+}
+
+/// Layers of eight experts over a slab of eight slots, and a block for each, in
+/// host memory. An expert's bytes name it, so a slot table that points at the
+/// wrong place shows.
+struct LoanBench {
+    pool: rayon::ThreadPool,
+    runtime: super::GgufBucketRuntime,
+    /// Regions of the slab, and of the blocks by layer.
+    slab: [Vec<u8>; 3],
+    blocks: Vec<[Vec<u8>; 3]>,
+    table: Vec<[u32; 8]>,
+}
+
+impl LoanBench {
+    const LENS: [usize; 3] = [5, 3, 2];
+
+    /// Layer 0 is used most: with half of the slots pinned it holds six of the
+    /// eight, layer 1 the other two.
+    fn new() -> Self {
+        let counts =
+            vec![vec![100, 90, 80, 70, 60, 50, 1, 0], vec![95, 85, 2, 2, 2, 2, 2, 2]];
+        Self::with(counts, 0.5)
+    }
+
+    fn with(counts: Vec<Vec<u64>>, lru_share: f64) -> Self {
+        use crate::experts::expert_store::{LiveUsage, SlotPolicy, UsageRanking};
+        let layers = counts.len();
+        let ranking = UsageRanking { layers, experts: 8, counts };
+        let policy = SlotPolicy::new(8, layers, 8, &ranking, lru_share).unwrap();
+        let mut slab = Self::LENS.map(|len| vec![0u8; 8 * len]);
+        let mut bench = Self {
+            pool: rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap(),
+            runtime: super::GgufBucketRuntime {
+                prefetcher: None,
+                usage: LiveUsage::new(&ranking, 8, 2),
+                slab: Self::pointers(&mut slab),
+                layers: (0..layers).collect(),
+                lent: (0..layers).map(|_| None).collect(),
+                policy,
+            },
+            slab,
+            blocks: vec![Self::LENS.map(|len| vec![0u8; 8 * len]); layers],
+            table: vec![[super::NONE; 8]; layers],
+        };
+        let fill: Vec<_> = bench.runtime.policy.initial_fill().collect();
+        for (slot, layer, expert) in fill {
+            Self::write(&mut bench.slab, slot, layer, expert);
+            bench.table[layer][expert] = slot;
+        }
+        bench
+    }
+
+    fn pointers(regions: &mut [Vec<u8>; 3]) -> super::GgufSlabPointers {
+        super::GgufSlabPointers {
+            regions: regions.each_mut().map(|region| region.as_mut_ptr() as usize),
+            lens: Self::LENS,
+        }
+    }
+
+    fn write(to: &mut [Vec<u8>; 3], slot: u32, layer: usize, expert: usize) {
+        for (r, len) in Self::LENS.into_iter().enumerate() {
+            let name = (64 * r + 8 * layer + expert + 1) as u8;
+            to[r][slot as usize * len..][..len].fill(name);
+        }
+    }
+
+    fn lend(&mut self, layer: usize) {
+        let Self { pool, runtime, blocks, table, .. } = self;
+        let mut set = |l: usize, e: usize, slot| table[l][e] = slot;
+        let block = Self::pointers(&mut blocks[layer]);
+        // SAFETY: host memory of this test, which nothing else touches.
+        unsafe { runtime.lend(pool, layer, block, 8, &mut set) }.unwrap();
+    }
+
+    fn try_reclaim(&mut self, layer: usize, tick: u64) -> anyhow::Result<()> {
+        let Self { pool, runtime, table, .. } = self;
+        let mut set = |l: usize, e: usize, slot| table[l][e] = slot;
+        // SAFETY: as in `lend`.
+        unsafe { runtime.reclaim(pool, layer, tick, &mut set) }
+    }
+
+    fn reclaim(&mut self, layer: usize, tick: u64) {
+        self.try_reclaim(layer, tick).unwrap();
+        // Freed: whatever still reads it reads garbage.
+        self.blocks[layer].iter_mut().for_each(|region| region.fill(0xff));
+    }
+
+    /// Serves a decode step's request as the service thread does.
+    fn route(&mut self, layer: usize, ids: &[u32], tick: u64) -> usize {
+        self.route_as(layer, ids, tick, true)
+    }
+
+    fn route_as(
+        &mut self,
+        layer: usize,
+        ids: &[u32],
+        tick: u64,
+        decode: bool,
+    ) -> usize {
+        let mut res = super::Resolution::default();
+        let Self { runtime, slab, blocks, table, .. } = self;
+        let mut set = |l: usize, e: usize, slot| table[l][e] = slot;
+        let (missed, to) = match runtime.lent[layer].as_mut() {
+            Some(lent) => {
+                let usage = &mut runtime.usage;
+                let missed = lent.look_up(usage, (layer, decode), ids, &mut res);
+                (missed, &mut blocks[layer])
+            }
+            None => {
+                let (policy, usage) = (&mut runtime.policy, &mut runtime.usage);
+                let at = (layer, tick, decode);
+                let missed =
+                    super::look_up(policy, usage, None, at, ids, &mut res, &mut set);
+                (missed.unwrap(), slab)
+            }
+        };
+        for &(slot, layer, expert) in &res.misses {
+            Self::write(to, slot, layer, expert);
+            table[layer][expert] = slot;
+        }
+        missed
+    }
+
+    /// The experts of `layer` a pass finds resident, their bytes checked.
+    fn resident(&self, layer: usize) -> Vec<usize> {
+        let lent = self.runtime.lent[layer].is_some();
+        let from = if lent { &self.blocks[layer] } else { &self.slab };
+        let found = (0..8).filter(|&e| self.table[layer][e] != super::NONE);
+        found
+            .inspect(|&e| {
+                for (r, len) in Self::LENS.into_iter().enumerate() {
+                    let slot = self.table[layer][e] as usize;
+                    let want = vec![(64 * r + 8 * layer + e + 1) as u8; len];
+                    assert_eq!(
+                        from[r][slot * len..][..len],
+                        want,
+                        "({layer}, {e}) {r}"
+                    );
+                }
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn a_lent_layer_keeps_its_experts_and_leaves_its_slots_to_the_others() {
+    let mut b = LoanBench::new();
+    assert_eq!(b.resident(0), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(b.resident(1), [0, 1]);
+
+    b.lend(0);
+    assert_eq!(b.resident(0), [0, 1, 2, 3, 4, 5], "nothing is read again");
+    assert_eq!(b.resident(1), [0, 1]);
+
+    // The six free slots take the rest of layer 1 without an eviction.
+    assert_eq!(b.route(1, &[0, 2, 3, 4], 1), 3);
+    assert_eq!(b.route(1, &[1, 5, 6, 7], 2), 3);
+    assert_eq!(b.resident(1), [0, 1, 2, 3, 4, 5, 6, 7]);
+    // The block has a slot for each expert of layer 0.
+    assert_eq!(b.route(0, &[0, 6, 7], 3), 2);
+    assert_eq!(b.route(0, &[0, 6, 7], 4), 0);
+    assert_eq!(b.resident(0), [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn a_reclaimed_layer_returns_with_its_most_used_experts() {
+    let mut b = LoanBench::new();
+    let pinned = b.runtime.policy.pinned();
+    b.lend(0);
+    b.route(1, &[2, 3, 4, 5, 6, 7], 1);
+    // Expert 7 of layer 0, of no use before the loan, becomes its most used.
+    for tick in 2..2000 {
+        b.route(0, &[7], tick);
+    }
+
+    b.reclaim(0, 2000);
+    // Six slots again, for the five most used before and the new one.
+    assert_eq!(b.resident(0), [0, 1, 2, 3, 4, 7]);
+    // Six of layer 1's eight made place, and two stay.
+    assert_eq!(b.resident(1).len(), 2);
+    assert_eq!(b.runtime.policy.pinned(), pinned);
+
+    // The cache goes on as before: every id is served, each from the slab.
+    for tick in 2001..2050 {
+        let layer = tick as usize % 2;
+        let ids = [0, 1, 2].map(|i| (tick as u32 + 3 * i) % 8);
+        let ids = std::collections::BTreeSet::from(ids);
+        let ids: Vec<u32> = ids.into_iter().collect();
+        b.route(layer, &ids, tick);
+        let resident = b.resident(layer);
+        assert!(ids.iter().all(|&e| resident.contains(&(e as usize))));
+        assert!(b.resident(0).len() + b.resident(1).len() <= 8);
+    }
+}
+
+#[test]
+fn a_layer_reclaimed_right_after_a_pass_leaves_that_pass_its_experts() {
+    let mut b = LoanBench::new();
+    let pinned = b.runtime.policy.pinned();
+    b.lend(0);
+    b.route(1, &[2, 3, 4, 5], 7);
+    b.reclaim(0, 7);
+    // Layer 1's last pass, tick 7, used four slots and two more are pinned.
+    assert_eq!(b.resident(1), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(b.resident(0), [0, 1]);
+    assert_eq!(b.runtime.policy.pinned(), pinned);
+
+    // An older step's experts make place before those of the last pass, also
+    // when that was a prefill, whose experts are the first to go otherwise.
+    let mut b = LoanBench::new();
+    b.lend(0);
+    b.route(1, &[2, 3, 4], 5);
+    b.route_as(1, &[5, 6, 7], 7, false);
+    b.reclaim(0, 7);
+    assert_eq!(b.resident(1), [0, 1, 5, 6, 7]);
+    assert_eq!(b.resident(0), [0, 1, 2]);
+    assert_eq!(b.runtime.policy.pinned(), pinned);
+}
+
+/// The last pass used every slot that is not pinned. The layer's pinned experts
+/// return all the same, loan after loan.
+#[test]
+fn a_reclaimed_layer_gets_all_its_pinned_slots_back() {
+    let mut b = LoanBench::new();
+    let pinned = b.runtime.policy.pinned();
+    for tick in 1..5 {
+        b.lend(0);
+        b.route(1, &[2, 3, 4, 5, 6, 7], tick);
+        assert_eq!(b.resident(1), [0, 1, 2, 3, 4, 5, 6, 7]);
+        b.reclaim(0, tick);
+        assert_eq!(b.runtime.policy.pinned(), pinned, "loan {tick}");
+        assert_eq!(b.resident(0), [0, 1], "loan {tick}");
+        assert_eq!(b.resident(1).len(), 6, "only two make place");
+    }
+
+    // With no request in between, the slots the layer left are its own again,
+    // though its last pass has just used them.
+    let mut b = LoanBench::new();
+    b.route(0, &[0, 1, 2, 3, 4, 5], 7);
+    b.lend(0);
+    b.reclaim(0, 7);
+    assert_eq!(b.resident(0), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(b.resident(1), [0, 1]);
+    assert_eq!(b.runtime.policy.pinned(), pinned);
+}
+
+#[test]
+fn layers_reclaimed_one_after_another_all_get_their_pinned_slots_back() {
+    let counts = vec![
+        vec![100, 90, 60, 0, 0, 0, 0, 0],
+        vec![95, 85, 55, 0, 0, 0, 0, 0],
+        vec![80, 70, 1, 1, 1, 1, 1, 1],
+    ];
+    // Two pinned slots for each layer, and two that are not.
+    let mut b = LoanBench::with(counts, 0.25);
+    assert_eq!(b.runtime.policy.pinned(), 6);
+    b.lend(0);
+    b.lend(1);
+    assert_eq!(b.route(2, &[2, 3, 4, 5, 6, 7], 7), 6, "into every slot they left");
+
+    b.reclaim(1, 7);
+    b.reclaim(0, 7);
+    assert_eq!(b.runtime.policy.pinned(), 6);
+    assert_eq!(b.resident(0), [0, 1]);
+    assert_eq!(b.resident(1), [0, 1]);
+    assert_eq!(b.resident(2).len(), 4);
+    // The next request finds the two that are not pinned free to take.
+    assert_eq!(b.route(0, &[0, 2, 3], 8), 2);
+    assert_eq!(b.resident(0), [0, 1, 2, 3]);
+    assert_eq!(b.resident(1), [0, 1]);
+}
+
+#[test]
+fn a_block_of_another_layout_is_refused_before_anything_moves() {
+    let mut b = LoanBench::new();
+    let pinned = b.runtime.policy.pinned();
+    b.lend(0);
+    let (table, left) = (b.table.clone(), b.runtime.policy.pinned());
+    let lens = std::mem::replace(&mut b.runtime.slab.lens, [5, 3, 1]);
+    assert!(b.try_reclaim(0, 1).is_err());
+    assert_eq!(b.table, table);
+    assert_eq!(b.runtime.policy.pinned(), left);
+    assert_eq!(b.resident(0), [0, 1, 2, 3, 4, 5], "still in the block");
+
+    b.runtime.slab.lens = lens;
+    b.reclaim(0, 1);
+    assert_eq!(b.resident(0), [0, 1, 2, 3, 4, 5]);
+    assert_eq!(b.runtime.policy.pinned(), pinned);
+}
+
+/// Calls `f` with a served cache of six layers over 16 slots, the layers'
+/// weights and the bytes of a block.
+fn with_lending_cache(
+    name: &str,
+    f: impl FnOnce(
+        &MetalContext,
+        &mut super::ExpertCache,
+        &[super::lend::LendableMoe],
+        usize,
+    ) -> anyhow::Result<()>,
+) {
+    use crate::experts::expert_store::{GgufExpertStore, UsageRanking};
+    use crate::gguf::GgmlType::Q8_0;
+    use crate::kernels::qwen_gguf::QWeight;
+    use crate::weights::{GgufLinear, LinearWeights, MlpWeights, MoeWeights};
+
+    let (layers, experts, n) = (6usize, 8usize, 256usize);
+    let tensors: Vec<_> = (0..layers)
+        .flat_map(|l| ["gate", "up", "down"].map(|part| (l, part)))
+        .map(|(l, part)| {
+            (format!("blk.{l}.ffn_{part}_exps.weight"), vec![256, 256, 8], Q8_0)
+        })
+        .collect();
+    crate::fixtures::with_gguf_table(name, &tensors, |g, _| {
+        let ctx = MetalContext::new()?;
+        let store = GgufExpertStore::open_split_gate_up(&g, layers, experts, n, n)?;
+        let block = experts * store.buckets()[0].slice_bytes();
+        let mut cache = super::ExpertCache::new_gguf(&ctx, &store, &[16])?;
+        let ranking = UsageRanking::uniform(layers, experts);
+        cache.fill_and_serve_gguf(store, &ranking, 2, None, 500, true, None)?;
+        let linear = |q: QWeight| LinearWeights::Gguf(GgufLinear { parts: vec![q] });
+        let moe = (0..layers)
+            .map(|layer| {
+                let (gate, up, down, table) = cache.gguf_layer_weights(layer)?;
+                let other = || linear(gate.clone());
+                Ok(super::lend::LendableMoe::new(Box::new(MoeWeights {
+                    gate: other(),
+                    expert_gate: linear(gate.clone()),
+                    expert_up: linear(up),
+                    expert_down: linear(down),
+                    slot_of: Some(table),
+                    cache: None,
+                    ahead: None,
+                    shared: MlpWeights {
+                        gate_up_proj: other(),
+                        gate_proj: other(),
+                        up_proj: other(),
+                        down_proj: other(),
+                    },
+                    shared_gate: other(),
+                })))
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        f(&ctx, &mut cache, &moe, block)
+    })
+    .unwrap();
+}
+
+/// A session that grows to the end of the plan and is dropped. In units of one
+/// block the plan has room for four, and the KV caches grow by one at a time.
+#[test]
+fn blocks_go_back_before_the_kv_caches_pass_the_plan() {
+    use crate::weights::{GgufLinear, LinearWeights};
+
+    const MARGIN: usize = 1 << 14;
+    with_lending_cache("lender", |ctx, cache, moe, block| {
+        let ceiling = ctx.current_allocated() + 4 * block + MARGIN;
+        // Weights that cannot move to a block fail before the service thread has
+        // its address: it would refuse to lend the same layer again below.
+        let broken: Vec<_> = moe
+            .iter()
+            .map(|m| {
+                let mut w = m.home().clone();
+                w.expert_down = LinearWeights::Gguf(GgufLinear { parts: Vec::new() });
+                super::lend::LendableMoe::new(Box::new(w))
+            })
+            .collect();
+        cache.enable_lending(ceiling as u64, MARGIN as u64, |layer| &broken[layer])?;
+        let before = ctx.current_allocated();
+        assert!(cache.lender().expect("a lender").lend(ctx, 0).is_err());
+        assert_eq!(ctx.current_allocated(), before, "the block is freed");
+        cache.enable_lending(ceiling as u64, MARGIN as u64, |layer| &moe[layer])?;
+        let lender = cache.lender().expect("a lender").clone();
+        let lent = || {
+            assert!(ctx.current_allocated() <= ceiling, "past the plan");
+            lender.lent_bytes() as f64 / block as f64
+        };
+        let mut kv = Vec::new();
+        let mut grow = |bytes: usize| -> anyhow::Result<f64> {
+            lender.make_room(ctx, bytes as u64)?;
+            kv.push(Tensor::uninit(ctx, &[bytes], DType::I8)?);
+            Ok(lent())
+        };
+
+        assert_eq!(grow(block / 2)?, 0.0);
+        lender.lend(ctx, block as u64)?;
+        assert_eq!(lent(), 2.0, "half a block used, one kept free, half too small");
+        lender.lend(ctx, block as u64)?;
+        assert_eq!(lent(), 2.0, "nothing changed");
+        assert_eq!(grow(block)?, 2.0, "into what was kept free");
+        assert_eq!(grow(block)?, 1.0);
+        lender.lend(ctx, block as u64)?;
+        assert_eq!(lent(), 1.0, "a block does not go back and forth");
+        assert_eq!(grow(block)?, 0.0);
+        assert_eq!(grow(block / 2)?, 0.0, "to the last byte of the plan");
+        assert_eq!(ctx.current_allocated(), ceiling - MARGIN);
+        lender.make_room(ctx, block as u64)?;
+        assert_eq!(lent(), 0.0, "with nothing lent there is nothing to do");
+
+        kv.clear();
+        lender.lend(ctx, block as u64)?;
+        assert_eq!(lent(), 3.0, "the next session starts small");
+        lender.lend(ctx, 0)?;
+        assert_eq!(lent(), 4.0);
+        lender.make_room(ctx, 1)?;
+        assert_eq!(lent(), 3.0, "one byte takes a block");
+        Ok(())
+    });
+}
+
+/// Checkpoints use what the plan keeps free for them. A session more than it
+/// planned for takes blocks back, and the plan holds all the way.
+#[test]
+fn checkpoints_take_a_block_back_only_past_the_margin() {
+    const CHECKPOINT: usize = 1 << 20;
+    // Two of them, and what their buffers may round up to.
+    const MARGIN: usize = 4 * CHECKPOINT;
+    with_lending_cache("checkpoints", |ctx, cache, moe, block| {
+        let ceiling = ctx.current_allocated() + 2 * block + MARGIN;
+        cache.enable_lending(ceiling as u64, MARGIN as u64, |layer| &moe[layer])?;
+        let lender = cache.lender().expect("a lender").clone();
+        lender.lend(ctx, 0)?;
+        assert_eq!(lender.lent_bytes(), 2 * block);
+
+        let mut kept = Vec::new();
+        let mut blocks = Vec::new();
+        for _ in 0..6 {
+            lender.make_room_beside(ctx, CHECKPOINT as u64)?;
+            kept.push(Tensor::uninit(ctx, &[CHECKPOINT], DType::I8)?);
+            assert!(ctx.current_allocated() <= ceiling, "past the plan");
+            blocks.push(lender.lent_bytes() / block);
+        }
+        assert_eq!(blocks, [2, 2, 2, 1, 0, 0]);
+
+        kept.clear();
+        lender.lend(ctx, 0)?;
+        assert_eq!(lender.lent_bytes(), 2 * block);
+        lender.make_room_beside(ctx, u64::MAX)?;
+        assert_eq!(lender.lent_bytes(), 0, "for something of unknown size");
+        Ok(())
+    });
+}
+
+/// A new lender would forget the blocks of the old one while the service thread
+/// still reads them.
+#[test]
+fn a_lender_is_not_replaced_while_a_layer_has_a_block() {
+    with_lending_cache("replaced", |ctx, cache, moe, block| {
+        let ceiling = (ctx.current_allocated() + block) as u64;
+        cache.enable_lending(ceiling, 0, |layer| &moe[layer])?;
+        let lender = cache.lender().expect("a lender").clone();
+        lender.lend(ctx, 0)?;
+        assert!(cache.enable_lending(ceiling, 0, |layer| &moe[layer]).is_err());
+        assert!(std::rc::Rc::ptr_eq(&lender, cache.lender().expect("a lender")));
+        assert_eq!(lender.lent_bytes(), block);
+
+        lender.make_room(ctx, u64::MAX)?;
+        cache.enable_lending(ceiling, 0, |layer| &moe[layer])?;
+        let next = cache.lender().expect("a lender");
+        assert!(!std::rc::Rc::ptr_eq(&lender, next));
+        next.lend(ctx, 0)?;
+        assert_eq!(next.lent_bytes(), block, "every layer is back in the slab");
+        Ok(())
+    });
+}
+
+/// A verify pass encoded ahead has queued its requests, and may never run. A
+/// loan does not wait for it, makes it invalid, and the passes after it are
+/// served.
+#[test]
+fn a_pass_encoded_ahead_does_not_hold_up_a_loan() {
+    with_lending_cache("ahead", |ctx, cache, moe, block| {
+        let ids = Tensor::zeros(ctx, &[2], DType::U32)?;
+        let ceiling = (ctx.current_allocated() + block) as u64;
+        cache.enable_lending(ceiling, 0, |layer| &moe[layer])?;
+        let lender = cache.lender().expect("a lender").clone();
+        let link = cache.link();
+        // The thread would wait for these ids for good. Should a loan wait with
+        // it, this lets both go, and the test fails instead of hanging.
+        let hung = |seq: u64| {
+            let cancel = link.canceller(seq);
+            let (done, finished) = std::sync::mpsc::channel::<()>();
+            let guard = std::thread::spawn(move || {
+                let limit = std::time::Duration::from_secs(60);
+                let hung = finished.recv_timeout(limit).is_err();
+                if hung {
+                    cancel();
+                }
+                hung
+            });
+            move || {
+                let _ = done.send(());
+                guard.join().expect("the guard")
+            }
+        };
+        for lent in [block, 0] {
+            let hung = hung(link.enqueue(0, &ids, 2));
+            let begun = ctx.passes_begun();
+            if lent > 0 {
+                lender.lend(ctx, 0)?;
+            } else {
+                lender.make_room(ctx, u64::MAX)?;
+            }
+            assert!(!hung(), "the loan waited for a pass that does not run");
+            assert_eq!(lender.lent_bytes(), lent);
+            assert_ne!(ctx.passes_begun(), begun, "the pass is still valid");
+        }
+        let seq = link.enqueue(0, &ids, 2);
+        link.routed.signal(seq);
+        assert!(link.ready.wait_until(seq, 60_000), "the next pass is not served");
+        Ok(())
+    });
+}

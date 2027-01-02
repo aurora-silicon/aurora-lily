@@ -198,7 +198,7 @@ impl Qwen4ExpGraphExec {
             ctx,
             pass,
             &moe_dims(cfg),
-            &mtp.layer.ffn,
+            &mtp.layer.ffn.get(),
             &PrefillMoeIo {
                 x: &ps.hc.mixed,
                 out: &ps.branch_out,

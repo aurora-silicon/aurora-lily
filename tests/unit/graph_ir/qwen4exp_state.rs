@@ -197,6 +197,8 @@ fn attention_state(ctx: &MetalContext, idx_rows: usize) -> Qwen4ExpGraphState {
         key_rope,
         ratio: RATIO,
         idx_rows,
+        lender: None,
+        snapshot_bytes: 0,
     }
 }
 

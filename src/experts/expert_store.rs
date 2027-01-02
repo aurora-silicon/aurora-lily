@@ -906,9 +906,56 @@ impl SlotPolicy {
                         .map(|&key| self.slot_of_key(key))
                 })
         };
-        let Some(slot) = victim else {
+        match victim {
+            Some(slot) => self.fill(slot, layer, expert, tick, decode),
+            None => Lookup::Full,
+        }
+    }
+
+    /// Brings back `expert` of `layer`, which must not be resident, while no
+    /// pass runs. It takes the first slot in eviction order that is empty or was
+    /// last used before `tick`, the last request served. When that request used
+    /// them all, an expert to `pin` takes the first one anyway, because no pass
+    /// reads it any more, and one not to pin gets [`Lookup::Full`]. The slot is
+    /// stamped `tick`, so the next request may evict what is not pinned.
+    pub(crate) fn restore(
+        &mut self,
+        layer: usize,
+        expert: usize,
+        tick: u64,
+        pin: bool,
+    ) -> Lookup {
+        debug_assert!(self.slot_of(layer, expert).is_none());
+        let cold = |s: usize| {
+            self.slice_in[s].is_none() || self.last_used[s].is_none_or(|t| t < tick)
+        };
+        let victim = |any: bool| {
+            self.victims
+                .iter()
+                .map(|&key| self.slot_of_key(key))
+                .find(|&s| any || cold(s))
+        };
+        let Some(slot) = victim(false).or_else(|| victim(pin)) else {
             return Lookup::Full;
         };
+        let miss = self.fill(slot, layer, expert, tick, true);
+        if pin {
+            self.victims.remove(&self.victim_key(slot));
+            self.is_pinned[slot] = true;
+            self.pinned += 1;
+        }
+        miss
+    }
+
+    /// Gives `slot`, evicting what it holds, to `expert` of `layer`.
+    fn fill(
+        &mut self,
+        slot: usize,
+        layer: usize,
+        expert: usize,
+        tick: u64,
+        decode: bool,
+    ) -> Lookup {
         let evicted = self.slice_in[slot];
         if let Some((l, e)) = evicted {
             self.slot_of[l * self.experts + e] = Self::NONE;

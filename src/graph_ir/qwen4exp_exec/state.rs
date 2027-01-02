@@ -7,6 +7,10 @@ use super::*;
 
 // --- session state & snapshots ---------------------------------------------
 
+/// Growth steps of the KV caches kept free when the rest is lent
+/// ([`ExpertLender`]), so that a loan lasts longer than a step or two.
+const LEND_STEPS_FREE: usize = 2;
+
 /// `idx_keys` is a ring of the latest raw indexer keys
 /// ([`qsa::raw_key_ring_rows`]); the other attention stores hold every token.
 pub(crate) enum LayerState {
@@ -394,6 +398,10 @@ pub(crate) struct Qwen4ExpGraphState {
     pub(super) ratio: usize,
     /// Rows of each raw-key ring.
     pub(super) idx_rows: usize,
+    /// Holds memory the caches have not grown into.
+    pub(super) lender: Option<Rc<ExpertLender>>,
+    /// What [`Self::snapshot`] allocates.
+    pub(super) snapshot_bytes: u64,
 }
 
 impl Qwen4ExpGraphState {
@@ -489,13 +497,32 @@ impl Qwen4ExpGraphState {
         Ok(None)
     }
 
+    fn attn_layers(&self) -> usize {
+        raw_key_rings(&self.layers, self.mtp.as_ref()).count()
+    }
+
+    fn layer_bytes(&self, capacity: usize) -> usize {
+        let (heads, dim) = (self.kv_heads, self.head_dim);
+        kv_layer_bytes(self.kv_format, heads, dim, self.ratio, capacity)
+    }
+
+    /// What growing the caches to `capacity` allocates before it frees
+    /// ([`kv_growth_bytes`]).
+    fn growth_bytes(&self, capacity: usize) -> u64 {
+        let (now, then) = (self.layer_bytes(self.capacity), self.layer_bytes(capacity));
+        kv_growth_bytes(self.attn_layers(), now, then) as u64
+    }
+
+    /// Lends the experts the memory the caches will not grow into soon.
+    pub(super) fn lend_idle(&self, ctx: &MetalContext) -> Result<()> {
+        let Some(lender) = &self.lender else { return Ok(()) };
+        let soon = self.capacity + LEND_STEPS_FREE * CAPACITY_STEP;
+        lender
+            .lend(ctx, self.growth_bytes(soon.min(round_capacity(self.max_capacity)?)))
+    }
+
     fn cache_bytes(&self, capacity: usize) -> usize {
-        let attn_layers = raw_key_rings(&self.layers, self.mtp.as_ref()).count();
-        let per_token = 2 * self.kv_heads * self.kv_format.row_bytes(self.head_dim);
-        let blocks = block_key_rows(capacity, self.ratio) * INDEXER_D * 2;
-        let fixed = 2 * self.kv_format.fixed_bytes(self.kv_heads)
-            + raw_key_bytes(self.idx_rows);
-        attn_layers * (capacity * per_token + blocks + fixed)
+        self.attn_layers() * (self.layer_bytes(capacity) + raw_key_bytes(self.idx_rows))
     }
 
     pub(crate) fn bytes(&self) -> usize {
@@ -591,6 +618,9 @@ impl Qwen4ExpGraphState {
                 self.cache_bytes(capacity) as u64,
             )?;
         }
+        if let Some(lender) = &self.lender {
+            lender.make_room(ctx, self.growth_bytes(capacity))?;
+        }
         let mut layers = std::mem::take(&mut self.layers);
         for lstate in &mut layers {
             if let Err(err) = self.grow_attn(ctx, lstate, capacity) {
@@ -634,6 +664,9 @@ impl Qwen4ExpGraphState {
             self.tree.as_ref().is_none_or(|t| !t.has_pending() && !t.has_deferred()),
             "snapshot while tree verification or deferred tree GDN rows are pending"
         );
+        if let Some(lender) = &self.lender {
+            lender.make_room_beside(ctx, self.snapshot_bytes)?;
+        }
         let slot = self.conv_slot;
         let gdn_state_refs: Vec<&Tensor> = self
             .layers
@@ -1483,6 +1516,19 @@ impl SpecScratch {
         })
     }
 
+    /// Bytes per verify row of what [`Self::ensure_rows`] grows.
+    pub(super) fn row_bytes(&self) -> u64 {
+        let gates = self.verify_gates.iter().flat_map(|(gate, up)| [gate, up]);
+        let grown = gates
+            .chain(&self.conv_in)
+            .chain(&self.ple_conv_in)
+            .chain([&self.verify_tokens, &self.mtp_ids]);
+        #[cfg(target_os = "linux")]
+        let grown = grown.chain(&self.deferred_kv).chain(&self.deferred_gates);
+        let bytes: usize = grown.map(Tensor::byte_len).sum();
+        (bytes / self.verify_rows.max(1)) as u64
+    }
+
     /// Lazily grows per-verify-row buffers to `target_rows` for wide
     /// `ContextCopy` bursts (`16 < m <= copy_verify_max + 1`) while leaving
     /// neural draft buffers (`dists`, `draft_tokens`, `draft_probs`, `ctrl`,
@@ -2153,6 +2199,9 @@ impl Qwen4ExpGraphScratch {
         let have = self.prefill.as_ref().map_or(0, |p| p.m);
         if have < needed {
             let target = needed.next_power_of_two().min(exec.prefill_chunk);
+            // Never with blocks lent today: a load that lends allocates the whole
+            // chunk with its scratch.
+            exec.make_room(ctx, u64::MAX)?;
             self.prefill = None;
             self.prefill = Some(PrefillScratch::new(
                 ctx,
@@ -2191,6 +2240,7 @@ impl Qwen4ExpGraphScratch {
             let cap_m = self.prefill.as_ref().map_or(0, |p| p.m);
             let have_pipe = self.prefill_pipe.as_ref().map_or(0, |p| p.m);
             if have_pipe < cap_m {
+                exec.make_room(ctx, u64::MAX)?;
                 self.prefill_pipe = None;
                 self.prefill_pipe = Some(PrefillPipelineScratch::new(
                     ctx,
@@ -2231,6 +2281,8 @@ impl Qwen4ExpGraphScratch {
         }
         // Grow straight to `max_rows` (`copy_verify_max + 1`) on the first wide
         // burst so a 64 -> 256 ladder escalation never reallocates or flushes twice.
+        // The rows freed on the way are not subtracted: they pay for rounding.
+        exec.make_room(ctx, max_rows as u64 * sp.row_bytes())?;
         if sp.ensure_rows(ctx, &exec.cfg, max_rows)? {
             #[cfg(target_os = "linux")]
             state.ahead.verify.clear();

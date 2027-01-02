@@ -612,8 +612,10 @@ impl ExecutionPlan {
             rotation_bytes,
             session_bytes,
         };
-        let measure =
-            || limits.plan(&req, ctx.current_allocated(), model.extra_resident_bytes());
+        let measure = || {
+            let allocated = ctx.current_allocated().saturating_sub(model.lent_bytes());
+            limits.plan(&req, allocated, model.extra_resident_bytes())
+        };
         let mut plan = measure();
         if plan.schedule.rr_reserve.is_some() {
             let slots = plan.schedule.max_active;

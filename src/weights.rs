@@ -129,6 +129,7 @@ impl GgufLinear {
 /// A linear layer in either storage: lily's MLX affine checkpoints, or the
 /// GGUF blocks of a llama.cpp/ds4 file. The kernels of each are separate;
 /// the graph dispatches on the variant (`crate::qwen4exp::proj`).
+#[derive(Clone)]
 pub enum LinearWeights {
     Affine(QuantWeights),
     Gguf(GgufLinear),
@@ -211,6 +212,7 @@ impl LinearWeights {
     }
 }
 
+#[derive(Clone)]
 pub struct MlpWeights {
     /// `[2*inter, h]` — gate rows then up rows; `gate_proj`/`up_proj` are
     /// row-range views of it, so prefill's separate GEMMs and decode's single
@@ -226,6 +228,7 @@ pub struct MlpWeights {
 /// `[E * rows, cols]` so expert `e` is the row range `e*rows .. (e+1)*rows`
 /// (`view_rows` for prefill's per-expert GEMMs, base-offset arithmetic for
 /// the decode gather kernels).
+#[derive(Clone)]
 pub struct MoeWeights {
     /// Router `[num_experts, h]` (8-bit in mlx-quantized checkpoints).
     pub gate: LinearWeights,

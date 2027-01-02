@@ -1521,7 +1521,7 @@ impl GgufLoader<'_> {
             attn_hc: self.hc(&b, "hc_attn", true)?,
             mixer: MixerW::Attn(Box::new(self.attn(&b, &names)?)),
             mlp_hc: self.hc(&b, "hc_ffn", true)?,
-            ffn: self.ffn(&b, &names, None)?,
+            ffn: LendableMoe::new(self.ffn(&b, &names, None)?),
         };
         Ok(MtpW {
             norm_embedding: unfold_norm(
@@ -2050,7 +2050,13 @@ fn dir_load_mtp(loader: &Loader<'_>, config: &Qwen4ExpConfig) -> Result<MtpW> {
         norm_hidden,
         fc_embedding,
         fc_hidden,
-        layer: LayerW { ple: None, attn_hc, mixer: mixer_w, mlp_hc, ffn },
+        layer: LayerW {
+            ple: None,
+            attn_hc,
+            mixer: mixer_w,
+            mlp_hc,
+            ffn: LendableMoe::new(ffn),
+        },
         mixer,
         lm_head,
         shortlist: None,
@@ -2747,6 +2753,14 @@ impl Qwen4ExpGraphExec {
         )?;
 
         let mut effective_limit = effective_limit;
+        // The experts get the KV memory a session does not use yet, in blocks of
+        // their own ([`ExpertLender`]). DFlash2's rings and the scratch of a
+        // vision tower are allocated after the load and do not ask for it back,
+        // and that scratch is in no budget, so such a load lends nothing.
+        let lend_kv = effective_limit.is_some()
+            && dflash2_budget.is_none()
+            && mmproj_gguf.is_none()
+            && lending_enabled();
         let expert_cache = match planned {
             Some((store, initial_buckets)) => {
                 let allow_shrink = expert_slots.is_none();
@@ -2845,7 +2859,16 @@ impl Qwen4ExpGraphExec {
                                 fixed_resident_bytes: ane_budget
                                     .resident_bytes
                                     .saturating_add(ane_budget.scratch_reserve),
-                                kv_reserved_bytes: plan_session,
+                                // The slab was sized with `plan_session` left
+                                // out. A load that lends puts that memory to use
+                                // itself. Slots borrowed against it here would
+                                // be dropped as the KV caches grow, and free no
+                                // memory.
+                                kv_reserved_bytes: if lend_kv {
+                                    0
+                                } else {
+                                    plan_session
+                                },
                                 // Vision headroom stays 0 until `prefill.rs`
                                 // wires vision borrow guards around image encoding.
                                 vision_reserved_bytes: 0,
@@ -2951,6 +2974,7 @@ impl Qwen4ExpGraphExec {
             };
             let mlp_hc = loader.hc_with_norm(&b, "hc_ffn", &names.ffn_norm, true)?;
             let ffn = loader.ffn(&b, &names, cached_trunk.then_some(il))?;
+            let ffn = LendableMoe::new(ffn);
             layers.push(LayerW { ple, attn_hc, mixer, mlp_hc, ffn });
         }
         if let Some(cache) = expert_cache.as_ref()
@@ -2961,8 +2985,9 @@ impl Qwen4ExpGraphExec {
         {
             for il in 1..layers.len() {
                 if !cache.fixed_gguf_layer(il) {
-                    let gate = layers[il].ffn.gate.view_rows(0, cfg.num_experts)?;
-                    layers[il - 1].ffn.ahead = Some((gate, il));
+                    let gate =
+                        layers[il].ffn.home().gate.view_rows(0, cfg.num_experts)?;
+                    layers[il - 1].ffn.home_mut().ahead = Some((gate, il));
                 }
             }
         }
@@ -3198,7 +3223,7 @@ impl Qwen4ExpGraphExec {
         }
         exec.configure_trunk_reduction(ctx);
         if let (Some(limit), Some(_)) = (exec.memory_limit, exec.cfg.gguf_down_cols) {
-            let context = exec.fit_context(ctx, limit, checkpoints)?;
+            let context = exec.fit_context(ctx, limit, checkpoints, lend_kv)?;
             let source = if options.memory_limit.is_some() {
                 "--memory-limit-gb"
             } else {
@@ -3667,6 +3692,7 @@ impl Qwen4ExpGraphExec {
                 &cfg,
                 expert_cache.as_ref().map(|c| (c, idx)),
             )?;
+            let ffn = LendableMoe::new(ffn);
             layers.push(LayerW { ple, attn_hc, mixer, mlp_hc, ffn });
         }
 
@@ -3934,7 +3960,7 @@ impl Qwen4ExpGraphExec {
             && self.draft_gate
             && !self.hc_unfused
             && self.layers.iter().all(|layer| {
-                let f = &layer.ffn;
+                let f = layer.ffn.home();
                 [&f.expert_gate, &f.expert_up, &f.expert_down]
                     .iter()
                     .all(|w| w.affine().is_ok_and(affine_expert_ok))
@@ -3961,7 +3987,7 @@ impl Qwen4ExpGraphExec {
         let resident_q8 = self.cfg.hidden_size == 2048
             && matches!(self.layers.len(), 40 | 48)
             && self.layers.iter().all(|layer| {
-                let f = &layer.ffn;
+                let f = layer.ffn.home();
                 [&f.expert_gate, &f.expert_up, &f.expert_down].iter().all(|w| {
                     w.gguf().is_some_and(|g| {
                         g.parts.len() == 1 && g.parts[0].ty == GgmlType::Q8_0
@@ -4072,7 +4098,7 @@ impl Qwen4ExpGraphExec {
             if !mixer_ok {
                 return false;
             }
-            let ffn = &layer.ffn;
+            let ffn = layer.ffn.home();
             if !lin_ok(&ffn.gate)
                 || !lin_ok(&ffn.shared_gate)
                 || !lin_ok(&ffn.shared.gate_proj)
@@ -4108,6 +4134,7 @@ impl Qwen4ExpGraphExec {
         ctx: &MetalContext,
         limit: u64,
         checkpoints: usize,
+        lend_kv: bool,
     ) -> Result<usize> {
         let mtp = self.mtp.is_some();
         let df_ring_total = |exec: &Self| -> Result<u64> {
@@ -4129,6 +4156,7 @@ impl Qwen4ExpGraphExec {
             .saturating_add(df_ring_total(exec)?))
         };
         self.prefill_upfront = true;
+        let ane = self.ane_non_vulkan_bytes() as u64;
         // A fitted load serves one session at a time. Say so before measuring,
         // so that the scratch measured is the scratch the engine allocates.
         self.acquire_reserve = Some(0);
@@ -4180,7 +4208,28 @@ impl Qwen4ExpGraphExec {
             allocated as f64 / 1e9
         );
         self.context_cap = context;
-        self.acquire_reserve = Some(peak(self, context)?);
+        let session = peak(self, context)?;
+        self.acquire_reserve = Some(session);
+        // What a session at this context would take is the experts' until one
+        // does.
+        if lend_kv && let Some(cache) = self.expert_cache.as_mut() {
+            let capacity = (context + LOOKAHEAD).min(MAX_SEQ);
+            let bare = compute_session_peak(
+                &self.cfg,
+                mtp,
+                self.kv_format,
+                self.cached_states,
+                self.prefill_chunk,
+                capacity,
+                0,
+            )?;
+            let layers = &self.layers;
+            cache.enable_lending(
+                allocated.saturating_sub(ane) + session,
+                session.saturating_sub(bare),
+                |layer| &layers[layer].ffn,
+            )?;
+        }
         Ok(context)
     }
 

@@ -456,6 +456,7 @@ impl Qwen4ExpGraphExec {
         s: &mut Qwen4ExpGraphScratch,
     ) -> Result<()> {
         if s.tree_scratch.is_none() {
+            self.make_room(ctx, u64::MAX)?;
             s.tree_scratch = Some(Box::new(TreeGpuScratch::new(ctx, self)?));
         }
         Ok(())
@@ -1717,7 +1718,7 @@ impl Qwen4ExpGraphExec {
                 ctx,
                 pass,
                 &moe_dims(cfg),
-                &layer.ffn,
+                &layer.ffn.get(),
                 &PrefillMoeIo {
                     x: &ps.hc.mixed,
                     out: &ps.branch_out,

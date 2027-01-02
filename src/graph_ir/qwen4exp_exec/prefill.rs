@@ -431,7 +431,7 @@ impl Qwen4ExpGraphExec {
                 dequant: &s.dequant,
                 hc_inject: None,
             };
-            if ane.has_shared_ffn(li) && layer.ffn.expert_gate.gguf().is_some() {
+            if ane.has_shared_ffn(li) && layer.ffn.home().expert_gate.gguf().is_some() {
                 let (next_pass, shared_state) = ane.kick_shared_ffn(
                     ctx,
                     pass,
@@ -447,7 +447,7 @@ impl Qwen4ExpGraphExec {
                     ctx,
                     next_pass,
                     &moe_dims(cfg),
-                    &layer.ffn,
+                    &layer.ffn.get(),
                     &moe_io,
                     &ps.moe,
                     |p, shared_out| {
@@ -478,7 +478,14 @@ impl Qwen4ExpGraphExec {
                     },
                 )?;
             } else {
-                prefill_moe(ctx, &pass, &moe_dims(cfg), &layer.ffn, &moe_io, &ps.moe)?;
+                prefill_moe(
+                    ctx,
+                    &pass,
+                    &moe_dims(cfg),
+                    &layer.ffn.get(),
+                    &moe_io,
+                    &ps.moe,
+                )?;
             }
             pass.level_barrier(&[&ps.branch_out])?;
 
@@ -960,7 +967,7 @@ impl Qwen4ExpGraphExec {
             let has_min = ane.has_mixer_in(li);
             let has_mout = ane.has_mixer_out(li);
             let has_shared =
-                ane.has_shared_ffn(li) && layer.ffn.expert_gate.gguf().is_some();
+                ane.has_shared_ffn(li) && layer.ffn.home().expert_gate.gguf().is_some();
             let prefetch_nlid = next_lid.filter(|&nlid| ane.has_mixer_in(nlid));
 
             if !has_min && !has_mout && !has_shared {
@@ -1032,7 +1039,7 @@ impl Qwen4ExpGraphExec {
                     ctx,
                     &pass,
                     &moe_dims(cfg),
-                    &layer.ffn,
+                    &layer.ffn.get(),
                     &moe_io_a,
                     &ps_a.moe,
                 )?;
@@ -1119,7 +1126,7 @@ impl Qwen4ExpGraphExec {
                     ctx,
                     &pass,
                     &moe_dims(cfg),
-                    &layer.ffn,
+                    &layer.ffn.get(),
                     &moe_io_b,
                     &ps_b.moe,
                 )?;
@@ -1371,7 +1378,7 @@ impl Qwen4ExpGraphExec {
                         ctx,
                         next_pass,
                         &moe_dims(cfg),
-                        &layer.ffn,
+                        &layer.ffn.get(),
                         &moe_io_a,
                         &ps_a.moe,
                         |mut p, shared_out| {
@@ -1435,7 +1442,7 @@ impl Qwen4ExpGraphExec {
                         ctx,
                         &pass,
                         &moe_dims(cfg),
-                        &layer.ffn,
+                        &layer.ffn.get(),
                         &moe_io_a,
                         &ps_a.moe,
                     )?;
@@ -1512,7 +1519,7 @@ impl Qwen4ExpGraphExec {
                         ctx,
                         pass,
                         &moe_dims(cfg),
-                        &layer.ffn,
+                        &layer.ffn.get(),
                         &moe_io_b,
                         &ps_b.moe,
                         |mut p, shared_out| {
@@ -1567,7 +1574,7 @@ impl Qwen4ExpGraphExec {
                         ctx,
                         &pass,
                         &moe_dims(cfg),
-                        &layer.ffn,
+                        &layer.ffn.get(),
                         &moe_io_b,
                         &ps_b.moe,
                     )?;
@@ -1982,17 +1989,22 @@ impl Qwen4ExpGraphExec {
                 self.prefill_chunk + ratio,
             )?;
         }
-
-        let s = &*scratch;
-        let cap = s.prefill.as_ref().context("prefill scratch missing after growth")?;
-        let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
         let vocab = self.cfg.vocab_size;
         let all_buf = (want == Logits::All)
             .then(|| {
                 let rows = tokens.len().min(LOGITS_ALL_CHUNK);
-                Tensor::zeros(ctx, &[rows, vocab], DType::F32)
+                let shape = [rows, vocab];
+                let bytes = shape.iter().product::<usize>() * DType::F32.size();
+                self.make_room(ctx, bytes as u64)?;
+                Tensor::zeros(ctx, &shape, DType::F32)
             })
             .transpose()?;
+        // Last: what is allocated above is not there to lend.
+        state.lend_idle(ctx)?;
+
+        let s = &*scratch;
+        let cap = s.prefill.as_ref().context("prefill scratch missing after growth")?;
+        let ple_w = self.layers.iter().find_map(|l| l.ple.as_deref());
         let mut all_logits =
             (want == Logits::All).then(|| Vec::with_capacity(tokens.len() * vocab));
         let mut fed = 0usize;

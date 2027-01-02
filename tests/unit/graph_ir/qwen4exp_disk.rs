@@ -60,6 +60,8 @@ fn state(ctx: &MetalContext, cfg: &DFlash2Config) -> Result<Qwen4ExpGraphState> 
         key_rope,
         ratio: 4,
         idx_rows,
+        lender: None,
+        snapshot_bytes: 0,
     })
 }
 
