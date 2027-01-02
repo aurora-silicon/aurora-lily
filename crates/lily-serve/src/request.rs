@@ -33,6 +33,7 @@ use super::session::{
     boundary_position, last_user_turn,
 };
 use super::stream::{Event, OutputParser, ParserConfig};
+use super::structured::Structured;
 use super::timings::{
     EvictionPhase, EvictionTimings, MemoryStats, NgramStats, PrefillParts,
     PrefillPhases, Speculation, Timings, TimingsEntry,
@@ -42,6 +43,7 @@ use super::{
     Collected, Engine, Job, Sink, call_id, chunk, describe_reuse, error_json, now,
     print_kernel_profile, response_id, text_chunk, user_turn_opener,
 };
+use lily::constraint::SharedConstraint;
 use lily::engine::{DecodeStateApi, LanguageModel, SnapshotApi};
 use lily::generate::{FinishReason, Generator};
 use lily::qwen4exp::{ImageEmbeds, VisionInput, positions_for_prompt};
@@ -648,7 +650,7 @@ impl<M: LanguageModel> Engine<M> {
     /// prefix fed so far stays a session for a retry.
     pub(super) fn admit<'g>(
         &mut self,
-        p: Prepared,
+        mut p: Prepared,
         sink: &mut Sink,
         queued: Duration,
         pinned: bool,
@@ -1120,6 +1122,7 @@ impl<M: LanguageModel> Engine<M> {
                 ));
             }
         }
+        let constraint = p.constraint.take().map(Structured::into_shared);
         let facts = Facts {
             n,
             reused,
@@ -1157,6 +1160,7 @@ impl<M: LanguageModel> Engine<M> {
             parser,
             out,
             thinking,
+            constraint,
         }))
     }
 }
@@ -1257,6 +1261,8 @@ pub(super) struct Admitted<'g, M: LanguageModel> {
     pub(super) out: Output,
     /// The request's thinking controls; `None` when it has none.
     pub(super) thinking: Option<RefCell<ThinkingControl>>,
+    /// What `response_format` holds the answer to; `None` for free text.
+    pub(super) constraint: Option<SharedConstraint>,
 }
 
 impl<M: LanguageModel> Admitted<'_, M> {
@@ -1475,6 +1481,7 @@ impl<M: LanguageModel> Engine<M> {
             mut parser,
             mut out,
             thinking,
+            constraint: _,
         } = admitted;
         let final_events = parser.finish();
         out.deliver(final_events, sink);

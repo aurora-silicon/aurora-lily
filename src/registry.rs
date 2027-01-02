@@ -287,6 +287,7 @@ pub fn sampling_unvalidated(
         frequency_penalty: 0.0,
         repetition_penalty: 1.0,
         seed: 0,
+        masked: false,
     };
     #[cfg(target_os = "linux")]
     if crate::gguf::is_gguf(model_dir) {

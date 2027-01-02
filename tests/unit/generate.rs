@@ -193,6 +193,7 @@ fn ignore_eos_skips_model_stop_tokens_but_keeps_explicit_stops() {
         ignore_eos: false,
         drafts: 0,
         thinking: None,
+        constraint: None,
     };
     assert!(generator.is_stop(99, &normal));
     assert!(generator.is_stop(100, &normal));

@@ -9,7 +9,8 @@ use std::rc::Rc;
 use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::engine::{
-    DecodeStateApi, Persistence, PrefixVisitor, ScratchApi, Segment, SnapshotApi,
+    CountsSlot, DecodeStateApi, Persistence, PrefixVisitor, ScratchApi, Segment,
+    SnapshotApi,
 };
 #[cfg(test)]
 use crate::graph_ir::inkling2_exec::{Inkling2GraphSnapshot, Inkling2GraphState};
@@ -585,6 +586,10 @@ impl ScratchApi for GraphScratch {
         if let GraphScratchInner::Generic(sc) = &self.inner {
             sc.spec.borrow_mut().clear_copy_drafts();
         }
+    }
+
+    fn sampler(&self, slot: CountsSlot) -> Option<&SamplerScratch> {
+        self.core().sampler(slot)
     }
 }
 

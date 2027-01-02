@@ -25,7 +25,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
-use crate::kernels::sample::SamplingParams;
+use crate::kernels::sample::{SamplerScratch, SamplingParams};
 use crate::metal::{EncodedPass, MetalContext, PassTiming, PendingPass, SharedEvent};
 use crate::tensor::Tensor;
 
@@ -579,6 +579,11 @@ pub trait ScratchApi {
     fn logits(&self) -> &Tensor;
     /// Clears per-request sampler state (the repetition histogram). GPU idle.
     fn begin_request(&self);
+    /// The sampler a draw of `slot` uses, for [`crate::constraint::arm`] to
+    /// mask; `None` where the model's draws cannot be masked.
+    fn sampler(&self, _slot: CountsSlot) -> Option<&SamplerScratch> {
+        None
+    }
     /// Model-specific diagnostics of the most recent step for probes
     /// (e.g. the sparse-attention block selection). Host reads need an idle GPU.
     fn debug_json(&self) -> Result<serde_json::Value> {

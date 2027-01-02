@@ -794,6 +794,7 @@ pub mod testing {
                     frequency_penalty: 0.0,
                     repetition_penalty: 1.0,
                     seed: 0,
+                    masked: false,
                 },
                 thinking: true,
                 reasoning_effort: None,

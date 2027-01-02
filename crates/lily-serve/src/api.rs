@@ -32,6 +32,7 @@ use super::data_uri::{
     decode_audio_input, parse_audio_data_uri, parse_embedding_image_data_uri,
     parse_image_data_uri, parse_video_data_uri,
 };
+use super::structured::{self, Grammars, Structured};
 use super::timings::Speculation;
 use super::tool_loop::ToolLoopGuard;
 use super::tools::{ToolSchema, template_tool_calls};
@@ -48,7 +49,7 @@ use lily::kernels::sample::SamplingParams;
 use lily::qwen4exp::ImageSpan;
 use lily::qwen4exp::image::{ImageLimits, preprocess};
 use lily::sha256::Sha256;
-use lily::thinking::ThinkingSettings;
+use lily::thinking::{ThinkingSettings, opens_thinking};
 use lily::tokenizer::{ChatRender, Tokenizer};
 
 #[derive(Deserialize, Debug, Clone)]
@@ -1182,6 +1183,8 @@ pub struct Prepared {
     /// takes the prompt's checkpoint before them. 0 for completions, whose
     /// follow-ups the client renders.
     pub reply_suffix: usize,
+    /// The compiled `response_format`; `None` for free text.
+    pub constraint: Option<Structured>,
 }
 
 /// The completion budget a request gets.
@@ -1227,6 +1230,7 @@ pub(crate) fn resolve_sampling(
             .repetition_penalty
             .unwrap_or(defaults.repetition_penalty),
         seed,
+        masked: false,
     };
     params.validate()?;
     Ok(params)
@@ -1362,16 +1366,14 @@ pub fn prepare_chat(
     defaults: &Defaults,
     max_seq: usize,
     images: &ImagePolicy,
+    grammars: &Grammars,
 ) -> Result<Prepared> {
     ensure!(request.n.is_none_or(|n| n == 1), "n must be 1");
     ensure!(!request.logprobs.unwrap_or(false), "logprobs are not supported");
-    if let Some(format) = &request.response_format {
-        let kind = format.get("type").and_then(Value::as_str).unwrap_or("");
-        ensure!(
-            kind == "text",
-            "response_format {kind:?} is not supported (only text)"
-        );
-    }
+    let schema = match &request.response_format {
+        Some(format) => structured::requested_schema(format)?,
+        None => None,
+    };
     ensure!(!request.messages.is_empty(), "messages must not be empty");
     ensure!(
         request.stream || request.stream_options.is_none(),
@@ -1430,6 +1432,18 @@ pub fn prepare_chat(
         _ => None,
     };
     let tools = tools_json.as_deref().map(ToolSchema::from_request).transpose()?;
+    if schema.is_some() {
+        ensure!(
+            tools.is_none(),
+            "response_format cannot be combined with tools; send tool_choice \"none\" \
+             or leave the tools out"
+        );
+        ensure!(
+            !request.ignore_eos,
+            "response_format cannot be combined with ignore_eos: the end of the JSON \
+             value ends the answer"
+        );
+    }
 
     let mut messages = Vec::with_capacity(request.messages.len());
     let mut prepared_images: Vec<PreparedImage> = Vec::new();
@@ -1656,6 +1670,22 @@ pub fn prepare_chat(
         // injection code only understands <think> and </think>.
         thinking = Default::default();
     }
+    let mut thinking_open = enable_thinking || nano;
+    let constraint = match schema {
+        Some(schema) => {
+            // The grammar starts where the reasoning ends, so go by what the
+            // prompt really opens: not every template follows the flag.
+            let tail = &prompt[prompt.len().saturating_sub(4)..];
+            thinking_open = opens_thinking(&tokenizer.decode(tail, false)?);
+            // An end of turn inside the block would leave no answer.
+            thinking.strict_thinking = thinking_open;
+            // Nor may a call that no tool was offered for be moved out of the
+            // reasoning: the grammar has no place for it.
+            thinking.tool_call_ends_thinking = false;
+            Some(grammars.compile(tokenizer, schema, thinking_open)?)
+        }
+        None => None,
+    };
     Ok(Prepared {
         kind: Kind::Chat,
         prompt,
@@ -1670,7 +1700,7 @@ pub fn prepare_chat(
             .unwrap_or(false),
         // Even low effort can emit a [THINK] block. The parser checks
         // the opener and otherwise passes the answer straight through.
-        thinking_open: enable_thinking || nano,
+        thinking_open,
         thinking,
         tools,
         tool_loop: ToolLoopGuard::new(defaults.tool_loop_max_repeats, &messages),
@@ -1681,6 +1711,7 @@ pub fn prepare_chat(
         images_decoded,
         prepare_secs: 0.0,
         reply_suffix,
+        constraint,
     })
 }
 
@@ -1747,6 +1778,7 @@ pub fn prepare_completion(
         images_decoded: 0,
         prepare_secs: 0.0,
         reply_suffix: 0,
+        constraint: None,
     })
 }
 

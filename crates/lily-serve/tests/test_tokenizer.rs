@@ -19,6 +19,7 @@ use lily::kernels::sample::SamplingParams;
 use lily::qwen4exp::image::ImageLimits;
 use lily::tokenizer::{ChatRender, Tokenizer};
 use lily_serve::api::{self, ChatRequest, Defaults, ImagePolicy, PlaceholderIds};
+use lily_serve::structured::Grammars;
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use serde::Deserialize;
@@ -618,8 +619,14 @@ fn an_answer_quoting_a_placeholder_is_accepted_as_history() -> Result<()> {
             "tools": agent_tools(),
             "chat_template_kwargs": {"enable_thinking": thinking},
         }))?;
-        let prepared =
-            api::prepare_chat(request, &tok, &defaults(), 1 << 20, &images())?;
+        let prepared = api::prepare_chat(
+            request,
+            &tok,
+            &defaults(),
+            1 << 20,
+            &images(),
+            &Grammars::new(&[]),
+        )?;
         let vision = [ids.image_pad, ids.vision_start, ids.vision_end];
         ensure!(
             prepared.prompt.iter().all(|t| !vision.contains(t)),
@@ -697,8 +704,14 @@ fn real_images_get_exactly_their_placeholders() -> Result<()> {
                 {"type": "image_url", "image_url": {"url": uri}},
                 {"type": "text", "text": "\nIn one line."}]}],
         }))?;
-        let prepared =
-            api::prepare_chat(request, &tok, &defaults(), 1 << 20, &images())?;
+        let prepared = api::prepare_chat(
+            request,
+            &tok,
+            &defaults(),
+            1 << 20,
+            &images(),
+            &Grammars::new(&[]),
+        )?;
         ensure!(prepared.images.len() == 1);
         let span = prepared.images[0].span;
         let pads = span.grid_h * span.grid_w / 4;
@@ -976,7 +989,14 @@ fn the_tool_call_rule_needs_tools_and_a_zero_budget_is_refused() -> Result<()> {
             body[k] = v.clone();
         }
         let request: ChatRequest = serde_json::from_value(body)?;
-        api::prepare_chat(request, &tok, &defaults(), 1 << 20, &images())
+        api::prepare_chat(
+            request,
+            &tok,
+            &defaults(),
+            1 << 20,
+            &images(),
+            &Grammars::new(&[]),
+        )
     };
     let with_tools = prepare(json!({"tools": agent_tools()}))?;
     ensure!(with_tools.thinking.tool_call_ends_thinking, "asked for, with tools");
@@ -991,7 +1011,8 @@ fn the_tool_call_rule_needs_tools_and_a_zero_budget_is_refused() -> Result<()> {
     let request: ChatRequest = serde_json::from_value(json!({
         "messages": [{"role": "user", "content": "hi"}],
     }))?;
-    let p = api::prepare_chat(request, &tok, &d, 1 << 20, &images())?;
+    let p =
+        api::prepare_chat(request, &tok, &d, 1 << 20, &images(), &Grammars::new(&[]))?;
     ensure!(!p.thinking.tool_call_ends_thinking, "the default without tools");
 
     for extra in [

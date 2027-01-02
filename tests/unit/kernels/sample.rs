@@ -813,3 +813,90 @@ fn argmax_sample_hillclimb_timing() {
         (13.0 * b1) / (total_us * 1e3)
     );
 }
+
+/// The mask that allows exactly `ids`.
+fn mask_of(ids: &[u32], v: usize) -> Vec<u32> {
+    let mut words = vec![0u32; v.div_ceil(32)];
+    for &id in ids {
+        words[id as usize / 32] |= 1 << (id % 32);
+    }
+    words
+}
+
+#[test]
+fn a_mask_is_clipped_to_the_vocabulary() {
+    // Bits past the vocabulary go, missing words block, extra words go.
+    assert_eq!(clip_mask(&[u32::MAX, u32::MAX], 40), (vec![u32::MAX, 0xFF], 40));
+    assert_eq!(clip_mask(&[0b101], 70), (vec![0b101, 0, 0], 2));
+    assert_eq!(clip_mask(&[1, 2, 4], 64), (vec![1, 2], 2));
+    assert_eq!(clip_mask(&[0, 1 << 8], 40), (vec![0, 0], 0));
+    assert_eq!(clip_mask(&[], 32), (vec![0], 0));
+}
+
+#[test]
+fn a_mask_that_allows_nothing_never_reaches_the_gpu() {
+    let ctx = MetalContext::new().expect("metal context");
+    let v = 5000;
+    let scratch = SamplerScratch::new(&ctx, v).expect("scratch");
+    let logits = Tensor::from_f32(&ctx, &vec![0.0; v], &[v]).expect("logits");
+    let out = Tensor::zeros(&ctx, &[1], DType::U32).expect("out");
+    let masked = SamplingParams { masked: true, ..SamplingParams::greedy() };
+    let refused = || {
+        let pass = ctx.begin().expect("pass");
+        sample_f32(&ctx, &pass, &logits, &scratch, &masked, 0, &out).is_err()
+    };
+    assert!(refused(), "no mask was ever set");
+    scratch.set_mask(&mask_of(&[17], v)).expect("mask");
+    assert!(!refused());
+    assert!(scratch.set_mask(&mask_of(&[], v)).is_err());
+    assert!(refused(), "the mask before the empty one is not drawn from");
+}
+
+#[test]
+fn masked_draws_return_only_allowed_ids() {
+    let ctx = MetalContext::new().expect("metal context");
+    let mut rng = StdRng::seed_from_u64(23);
+    let v = 6007;
+    let mut logits: Vec<f32> = (0..v).map(|_| rng.gen_range(-8.0..8.0)).collect();
+    // Out of reach without a mask: far below every blocked logit.
+    logits[6006] = -500.0;
+    let mut counts = vec![0u32; v];
+    counts[40] = 3;
+    let sampled = SamplingParams {
+        temperature: 0.8,
+        top_k: 40,
+        top_p: 0.95,
+        seed: 5,
+        ..SamplingParams::greedy()
+    };
+    let penalized = SamplingParams { repetition_penalty: 1.3, ..sampled };
+    let every_seventh: Vec<u32> = (0..v as u32).step_by(7).collect();
+    for ids in [vec![6006], vec![0], vec![40, 41, 6006], every_seventh] {
+        for params in [SamplingParams::greedy(), sampled, penalized] {
+            let scratch = SamplerScratch::new(&ctx, v).expect("scratch");
+            scratch.counts.write_bytes(bytemuck::cast_slice(&counts)).expect("counts");
+            scratch.set_mask(&mask_of(&ids, v)).expect("mask");
+            let t_logits = Tensor::from_f32(&ctx, &logits, &[v]).expect("logits");
+            let out = Tensor::zeros(&ctx, &[1], DType::U32).expect("out");
+            let masked = SamplingParams { masked: true, ..params };
+            // The reference: every blocked logit out of the running, and no
+            // more candidates than there are allowed ids.
+            let mut left = vec![-1e9f32; v];
+            for &id in &ids {
+                left[id as usize] = logits[id as usize];
+            }
+            for step in 0..4 {
+                let pass = ctx.begin().expect("pass");
+                sample_f32(&ctx, &pass, &t_logits, &scratch, &masked, step, &out)
+                    .expect("sample");
+                pass.commit_wait().expect("run");
+                let got = out.to_u32().expect("read")[0];
+                assert!(ids.contains(&got), "{got} is blocked ({params:?})");
+                if params.temperature == 0.0 {
+                    let (want, _) = cpu_sample(&left, &counts, &params, 0);
+                    assert_eq!(got, want);
+                }
+            }
+        }
+    }
+}

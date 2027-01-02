@@ -56,6 +56,7 @@ pub mod request;
 pub mod runtime;
 pub mod session;
 pub mod stream;
+pub mod structured;
 pub mod timings;
 pub mod tool_loop;
 pub mod tools;
@@ -1110,6 +1111,7 @@ impl<M: LanguageModel> Engine<M> {
             thinking_tokens,
             board,
             settings,
+            grammars: _,
         } = shared.clone();
         // `LILY_KERNEL_PROFILE=1`: per-kernel GPU times per pass, printed
         // after every answered request (diagnostic; the profile transport
@@ -1706,8 +1708,16 @@ impl<M: LanguageModel> Engine<M> {
 
         let Engine { ctx, model, scratch, drafts, shutdown, .. } = self;
         let n = admitted.facts.n;
-        let Admitted { p, session, decode_checkpoints, parser, out, thinking, .. } =
-            &mut admitted;
+        let Admitted {
+            p,
+            session,
+            decode_checkpoints,
+            parser,
+            out,
+            thinking,
+            constraint,
+            ..
+        } = &mut admitted;
         let options = GenerateOptions {
             max_tokens: p.max_tokens,
             sampling: &p.sampling,
@@ -1715,6 +1725,7 @@ impl<M: LanguageModel> Engine<M> {
             ignore_eos: p.ignore_eos,
             drafts: *drafts,
             thinking: thinking.as_ref(),
+            constraint: constraint.as_ref(),
         };
         let checkpointer: &mut dyn DecodeCheckpointer<M::State> = decode_checkpoints;
         let decode_started = Instant::now();
@@ -3069,6 +3080,8 @@ struct Shared {
     board: Arc<dashboard::Board>,
     /// The settings that change without a restart.
     settings: Arc<runtime::RuntimeSettings>,
+    /// Compiles the requests' `response_format`.
+    grammars: Arc<structured::Grammars>,
 }
 
 /// Everything the HTTP thread needs without the engine.
@@ -3693,8 +3706,10 @@ fn run_with<M: LanguageModel + 'static>(
         },
     )
     .with_recorder(recorder);
+    let grammars = structured::Grammars::new(generator.stop_tokens());
     let shared = Shared {
         generator,
+        grammars: Arc::new(grammars),
         shutdown: shutdown.clone(),
         timings: Arc::new(TimingsLog::new(TIMINGS_LOG_CAPACITY)),
         queue,
@@ -3977,6 +3992,7 @@ fn handle(front: &Front, stream: TcpStream) {
                             &snapshot.defaults,
                             front.max_seq,
                             &front.images,
+                            &front.shared.grammars,
                         )
                     })
             } else {

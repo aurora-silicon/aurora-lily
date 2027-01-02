@@ -25,7 +25,10 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 
 use crate::chat::Conversation;
-use crate::engine::{DecodeStateApi, Draw, LanguageModel, ScratchApi};
+use crate::constraint::{self, SharedConstraint};
+use crate::engine::{
+    CountsSlot, DecodeStateApi, Draw, LanguageModel, ScratchApi, submit_decode,
+};
 use crate::kernels::sample::{SamplingParams, samples};
 use crate::spec::control::{
     DraftPolicy, MAX_COPY, NARROW_COPY, PlannedProposals, ProposalSource,
@@ -90,6 +93,10 @@ pub struct GenerateOptions<'a> {
     /// draws differently from the same request without them past the first
     /// insertion, as it should.
     pub thinking: Option<&'a RefCell<ThinkingControl>>,
+    /// What the request's tokens are held to ([`crate::constraint`]). With
+    /// one, `drafts` only says whether the draft head is kept in step: the
+    /// generation decodes a token at a time ([`Generator::resume`]).
+    pub constraint: Option<&'a SharedConstraint>,
 }
 
 /// A generation's thinking control with the tokenizer that gives it the
@@ -892,6 +899,7 @@ impl Generator {
     /// (draw 0 of the request, not fed). What [`Self::generate`] does before
     /// its loops, for a caller that runs the loops itself (the server's
     /// batch scheduler).
+    #[allow(clippy::too_many_arguments)]
     pub fn begin<M: LanguageModel>(
         &self,
         ctx: &MetalContext,
@@ -900,10 +908,13 @@ impl Generator {
         scratch: &mut M::Scratch,
         prompt_ids: &[u32],
         params: &SamplingParams,
+        constraint: Option<&SharedConstraint>,
     ) -> Result<u32> {
         ensure!(!prompt_ids.is_empty(), "empty prompt");
         scratch.begin_request();
         model.reset_draft_rng(state);
+        let params =
+            &constraint::arm(constraint, scratch.sampler(CountsSlot::Engine), params)?;
         model.prefill(
             ctx,
             state,
@@ -950,8 +961,15 @@ impl Generator {
         ensure!(!prompt_ids.is_empty(), "empty prompt");
         ensure!(options.max_tokens > 0, "max_tokens must be positive");
         let pos_before = state.pos();
-        let first =
-            self.begin(ctx, model, state, scratch, prompt_ids, options.sampling)?;
+        let first = self.begin(
+            ctx,
+            model,
+            state,
+            scratch,
+            prompt_ids,
+            options.sampling,
+            options.constraint,
+        )?;
 
         let mut tokens = Vec::with_capacity(options.max_tokens.min(4096));
         let (mut drafted, mut accepted) = (0usize, 0usize);
@@ -989,6 +1007,7 @@ impl Generator {
         let finish = match end {
             Some(end) => end,
             None => {
+                constraint::accept(options.constraint, &tokens)?;
                 let resumed = self.resume_with_prompt(
                     ctx,
                     model,
@@ -1023,7 +1042,8 @@ impl Generator {
     /// Continues a generation from a state that has fed everything but the
     /// last of `tokens` (the draws so far, all delivered): the speculative
     /// loop when `options.drafts` and the model allow it, the pipelined decode
-    /// loop otherwise, until a stop token, `options.max_tokens` draws in all
+    /// loop otherwise ([`Self::constrained_loop`] under a constraint, whatever
+    /// `options.drafts`), until a stop token, `options.max_tokens` draws in all
     /// or `on_token` returning false. New draws are appended to `tokens`.
     /// [`Self::generate`] runs this after the first draw; the server's batch
     /// scheduler runs it for a request that decodes alone, also after a
@@ -1108,6 +1128,22 @@ impl Generator {
             });
         }
         let hook = self.thinking_hook(options);
+        if let Some(constraint) = options.constraint {
+            ensure!(turn.is_none(), "a constrained generation has no draft to resume");
+            let finish = self.constrained_loop(
+                ctx,
+                model,
+                state,
+                scratch,
+                tokens,
+                options,
+                constraint,
+                checkpoints,
+                hook.as_ref(),
+                on_token,
+            )?;
+            return Ok(Resumed { finish, drafted: 0, accepted: 0, parked_draw: None });
+        }
         if options.drafts > 0 && model.max_drafts() > 0 {
             let is_stop = |t: u32| self.is_stop(t, options);
             let outcome = speculate_checkpointed(
@@ -1178,6 +1214,96 @@ impl Generator {
             };
             Ok(Resumed { finish, drafted: 0, accepted: 0, parked_draw })
         }
+    }
+
+    /// Decodes under a constraint: each step waits for the token before it,
+    /// whose successor's mask it needs, so nothing is encoded or parked ahead
+    /// and the state is at rest between any two steps.
+    ///
+    /// With a draft head in use the steps are verify passes without
+    /// proposals, which keep the head's context as every speculative step
+    /// does. The session's next request may then speculate from here.
+    #[allow(clippy::too_many_arguments)]
+    fn constrained_loop<M: LanguageModel>(
+        &self,
+        ctx: &MetalContext,
+        model: &M,
+        state: &mut M::State,
+        scratch: &mut M::Scratch,
+        tokens: &mut Vec<u32>,
+        options: &GenerateOptions<'_>,
+        constraint: &SharedConstraint,
+        mut checkpoints: Option<&mut dyn DecodeCheckpointer<M::State>>,
+        thinking: Option<&ThinkingHook<'_>>,
+        on_token: &mut dyn FnMut(u32) -> Result<bool>,
+    ) -> Result<FinishReason> {
+        let constraint = Some(constraint);
+        let has_head = options.drafts > 0 && model.max_drafts() > 0;
+        let base = (state.pos() + 1)
+            .checked_sub(tokens.len())
+            .ok_or_else(|| anyhow::anyhow!("decoding from a state behind its draws"))?;
+        while tokens.len() < options.max_tokens {
+            if let Some(c) = checkpoints.as_mut()
+                && c.due(state.pos())
+            {
+                c.take(ctx, &*state)?;
+            }
+            let input = *tokens
+                .last()
+                .ok_or_else(|| anyhow::anyhow!("a generation resumes after a draw"))?;
+            let step = tokens.len();
+            let params = &constraint::arm(
+                constraint,
+                scratch.sampler(CountsSlot::Engine),
+                options.sampling,
+            )?;
+            let drawn = if has_head {
+                let (draws, pending) =
+                    model.verify(ctx, state, scratch, input, &[], params, step, 0)?;
+                model.finish_speculation(ctx, state, scratch, 0, false, pending)?;
+                *draws
+                    .first()
+                    .ok_or_else(|| anyhow::anyhow!("a verify pass drew nothing"))?
+            } else {
+                if state.pos() >= state.capacity() {
+                    state.ensure_capacity(ctx, state.pos() + 1)?;
+                }
+                let slots = scratch.next_token();
+                slots.view(0, &[1])?.write_bytes(bytemuck::cast_slice(&[input]))?;
+                let draw = Draw { params, step };
+                submit_decode(model, ctx, state, scratch, 0, input, draw)?
+                    .wait_polled()?;
+                scratch.next_token().view(1, &[1])?.to_u32()?[0]
+            };
+            let stop = self.is_stop(drawn, options);
+            let action = match thinking {
+                Some(hook) => hook.decide(drawn, stop)?,
+                None => Action::Keep,
+            };
+            let finish = if action == Action::Keep {
+                tokens.push(drawn);
+                if stop {
+                    Some(FinishReason::StopToken)
+                } else if !on_token(drawn)? {
+                    Some(FinishReason::Callback)
+                } else {
+                    None
+                }
+            } else {
+                let end =
+                    emit_acted(action, drawn, tokens, options.max_tokens, on_token)?;
+                feed_inserted(ctx, model, state, scratch, tokens, base)?;
+                end
+            };
+            // Before a yield too: the request goes on from this token later.
+            if finish != Some(FinishReason::StopToken) {
+                constraint::accept(constraint, &tokens[step..])?;
+            }
+            if let Some(finish) = finish {
+                return Ok(finish);
+            }
+        }
+        Ok(FinishReason::Length)
     }
 
     /// The pipelined loop proper. `tokens` holds the tokens drawn so far, the

@@ -16,6 +16,7 @@ pub use ane::hwx as ane_hwx;
 pub mod base64;
 pub mod chat;
 pub mod config;
+pub mod constraint;
 pub mod engine;
 pub mod env_tuning;
 pub mod experts;

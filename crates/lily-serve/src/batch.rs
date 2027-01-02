@@ -69,14 +69,16 @@ use super::request::{
 use super::session::Session;
 use super::timings::BatchTimings;
 use super::{Cmd, Engine, EngineQueue, Job, Sink, refuse_queued};
+use lily::constraint::{self, SharedConstraint};
 use lily::engine::prefill::PrefillBudgetScheduler;
 use lily::engine::{
-    BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, RowsInFlight,
+    BatchRow, CountsSlot, DecodeStateApi, Draw, LanguageModel, RowsInFlight, ScratchApi,
 };
 use lily::generate::{
     DecodeCheckpointer, FinishReason, GenerateOptions, Generator, SpeculationTurn,
     ThinkingHook, emit_acted,
 };
+use lily::kernels::sample::{SamplerScratch, SamplingParams};
 use lily::thinking::Action;
 
 /// Upper bound on batched decode steps of the running rows between two prefill
@@ -346,6 +348,9 @@ pub(super) struct RowAhead {
     /// stop token), which a parked step feeding that draw would get ahead
     /// of. With a budget that is every step of the row's reasoning block.
     pub(super) may_insert: bool,
+    /// The next step's token mask depends on the committed step's draw
+    /// ([`Row::constrained`]).
+    pub(super) constrained: bool,
 }
 
 /// Whether to commit the next batched step parked behind the one just
@@ -357,7 +362,7 @@ pub(super) struct RowAhead {
 /// (`cancel`: every row ends on this step's draw), or when any row ends on
 /// this step's draw, may have its thinking control insert tokens at it (to
 /// be fed at rest before the row's next step), has a decode checkpoint due
-/// where this step leaves it
+/// where this step leaves it, is constrained (its next mask needs this draw)
 /// (taken at rest, with nothing in flight), or would need its caches grown
 /// for the step after the parked one (which cannot happen with a pass in
 /// flight; `pos + 1 < capacity`, as the decode loop checks). A row that
@@ -373,7 +378,11 @@ pub(super) fn park_next(
         && !admission
         && !cancel
         && rows.iter().all(|r| {
-            !r.checkpoint_due && !r.ending && !r.may_insert && r.pos + 1 < r.capacity
+            !r.checkpoint_due
+                && !r.ending
+                && !r.may_insert
+                && !r.constrained
+                && r.pos + 1 < r.capacity
         })
 }
 
@@ -542,6 +551,9 @@ struct Row<'g, M: LanguageModel> {
     /// The row's thinking control inserted tokens with its last draw that
     /// the state has not fed yet ([`feed_inserted_rows`]).
     inserted: bool,
+    /// Why the row's constraint cannot go on ([`Row::hold`], [`Row::arm`]):
+    /// the finished row is answered with this error.
+    broken: Option<anyhow::Error>,
 }
 
 impl<M: LanguageModel> Row<'_, M> {
@@ -571,6 +583,7 @@ impl<M: LanguageModel> Row<'_, M> {
         if action != Action::Keep {
             self.pending_draft = None;
             self.turn = None;
+            let before = self.generated.len();
             let Row { req: Admitted { parser, out, p, .. }, sink, generated, .. } =
                 self;
             let mut deliver = |t: u32| -> Result<bool> {
@@ -582,6 +595,7 @@ impl<M: LanguageModel> Row<'_, M> {
             self.finish =
                 emit_acted(action, token, generated, p.max_tokens, &mut deliver)?;
             self.inserted = true;
+            self.hold(before);
             return Ok(());
         }
         self.pending_draft = None;
@@ -589,6 +603,9 @@ impl<M: LanguageModel> Row<'_, M> {
         self.req.out.drew();
         if stop {
             self.finish = Some(FinishReason::StopToken);
+            return Ok(());
+        }
+        if !self.hold(self.generated.len() - 1) {
             return Ok(());
         }
         let events = self.req.parser.push(token)?;
@@ -631,10 +648,66 @@ impl<M: LanguageModel> Row<'_, M> {
         Ok(())
     }
 
+    /// Moves the row's constraint past the tokens from `from` on, and says
+    /// whether the row can go on. A grammar that gives up (its limits) ends
+    /// this row alone, with its error: the batch and the row's state are
+    /// sound.
+    fn hold(&mut self, from: usize) -> bool {
+        let held =
+            constraint::accept(self.req.constraint.as_ref(), &self.generated[from..]);
+        if let Err(error) = held {
+            self.finish = Some(FinishReason::Callback);
+            self.broken = Some(error);
+        }
+        self.broken.is_none()
+    }
+
+    /// Whether the row's answer is held to a `response_format`: its next step
+    /// needs the mask its last draw gives, so it neither speculates nor has
+    /// a step parked behind it.
+    fn constrained(&self) -> bool {
+        self.req.constraint.is_some()
+    }
+
+    /// Readies the row's next draw ([`constraint::arm`]); a no-op for a row
+    /// without a constraint. A mask that cannot be loaded ends this row alone,
+    /// with its error: the batch and the other rows' states are sound.
+    fn arm(&mut self, scratch: &M::Scratch) -> bool {
+        arm_row(
+            self.req.constraint.as_ref(),
+            scratch.sampler(CountsSlot::Batch(self.slot)),
+            &mut self.req.p.sampling,
+            &mut self.finish,
+            &mut self.broken,
+        )
+    }
+
     /// Whether the row's thinking control may act on its next draw.
     fn may_insert(&self) -> bool {
         self.req.thinking.as_ref().is_some_and(|c| c.borrow().may_act_next())
     }
+}
+
+/// Applies `constraint` to `sampling` (and loads its mask into `sampler`).
+/// A failure finishes this row alone and records the error in `broken`, so
+/// unrelated co-batched rows stay intact (matching [`Row::hold`]).
+fn arm_row(
+    constraint: Option<&SharedConstraint>,
+    sampler: Option<&SamplerScratch>,
+    sampling: &mut SamplingParams,
+    finish: &mut Option<FinishReason>,
+    broken: &mut Option<anyhow::Error>,
+) -> bool {
+    if constraint.is_some() {
+        match constraint::arm(constraint, sampler, sampling) {
+            Ok(armed) => *sampling = armed,
+            Err(error) => {
+                *finish = Some(FinishReason::Callback);
+                *broken = Some(error);
+            }
+        }
+    }
+    broken.is_none()
 }
 
 /// The rows of the batched step that feeds each row's last draw, or with
@@ -1441,7 +1514,7 @@ impl<M: LanguageModel> Engine<M> {
             if preempt.now() || self.ctx.fault().is_some() {
                 return None;
             }
-            if self.model.supports_speculation_turns() {
+            if self.model.supports_speculation_turns() && !rows[0].constrained() {
                 rows[0].turn.get_or_insert_with(Box::default);
             }
             produced += self.run_solo(
@@ -1504,6 +1577,7 @@ impl<M: LanguageModel> Engine<M> {
             && *drafts > 0
             && batch_verify.enabled
             && model.supports_speculation_turns()
+            && !row.constrained()
         {
             row.turn.get_or_insert_with(Box::default);
         }
@@ -1520,7 +1594,14 @@ impl<M: LanguageModel> Engine<M> {
             let Row {
                 req:
                     Admitted {
-                        p, parser, out, session, decode_checkpoints, thinking, ..
+                        p,
+                        parser,
+                        out,
+                        session,
+                        decode_checkpoints,
+                        thinking,
+                        constraint,
+                        ..
                     },
                 sink,
                 generated,
@@ -1533,6 +1614,7 @@ impl<M: LanguageModel> Engine<M> {
                 ignore_eos: p.ignore_eos,
                 drafts: *drafts,
                 thinking: thinking.as_ref(),
+                constraint: constraint.as_ref(),
             };
             let turn = row.turn.as_deref();
             let mut on_token = |token: u32| -> Result<bool> {
@@ -1679,7 +1761,12 @@ impl<M: LanguageModel> Engine<M> {
         admission: &dyn Fn() -> bool,
     ) -> Result<usize> {
         let neural_active = self.neural_batch_verify_active();
-        let total = if self.batch_verify.enabled && rows.len() >= 2 {
+        // A verify pass checks every row's proposals under one mask per row
+        // at most: with a constrained row in the batch, all step plainly.
+        let total = if self.batch_verify.enabled
+            && rows.len() >= 2
+            && !rows.iter().any(Row::constrained)
+        {
             self.model.max_verify_batch_rows(&self.scratch)
         } else {
             0
@@ -1762,6 +1849,18 @@ impl<M: LanguageModel> Engine<M> {
                     step
                 }
                 None => {
+                    // Arm constrained rows first; a row whose mask cannot be
+                    // loaded is isolated into `row.broken` and finished alone
+                    // by `step_rows` without failing co-batched rows.
+                    let mut all_armed = true;
+                    for row in rows.iter_mut() {
+                        if !row.arm(scratch) {
+                            all_armed = false;
+                        }
+                    }
+                    if !all_armed {
+                        return Ok(steps);
+                    }
                     // The GPU is idle between steps: a row at its capacity
                     // grows here.
                     for row in rows.iter_mut() {
@@ -1787,6 +1886,7 @@ impl<M: LanguageModel> Engine<M> {
                             ending: row.generated.len() + 1 >= row.req.p.max_tokens
                                 || row.sink.cancelled(),
                             may_insert: row.may_insert(),
+                            constrained: row.constrained(),
                         }
                     })
                     .collect();
@@ -1990,6 +2090,7 @@ impl<M: LanguageModel> Engine<M> {
                 &mut self.scratch,
                 &req.p.prompt[n - 1..],
                 &req.p.sampling,
+                req.constraint.as_ref(),
             )
             .and_then(|first| {
                 let slot = slots.take().ok_or_else(|| {
@@ -2005,6 +2106,10 @@ impl<M: LanguageModel> Engine<M> {
                 return;
             }
         };
+        let speculates = self.schedule.rr_reserve.is_some()
+            && self.drafts > 0
+            && self.model.max_drafts() > 0
+            && req.constraint.is_none();
         let mut row = Row {
             seq,
             req,
@@ -2014,10 +2119,7 @@ impl<M: LanguageModel> Engine<M> {
             slot,
             history: None,
             pending_draft: None,
-            turn: (self.schedule.rr_reserve.is_some()
-                && self.drafts > 0
-                && self.model.max_drafts() > 0)
-                .then(Box::default),
+            turn: speculates.then(Box::default),
             reserve: self.schedule.rr_reserve.unwrap_or(0),
             decode_started,
             drafted: 0,
@@ -2025,6 +2127,7 @@ impl<M: LanguageModel> Engine<M> {
             stats,
             finish: None,
             inserted: false,
+            broken: None,
         };
         // The first draw may be where thinking ends (see
         // `Generator::generate_checkpointed`): what is inserted is fed here.
@@ -2063,10 +2166,14 @@ impl<M: LanguageModel> Engine<M> {
     /// still hold.
     fn finish_row(
         &mut self,
-        row: Row<'_, M>,
+        mut row: Row<'_, M>,
         slots: &mut Slots,
         in_flight_others: usize,
     ) {
+        if let Some(error) = row.broken.take() {
+            self.fail_row(row, slots, None, &error);
+            return;
+        }
         let Row {
             req,
             mut sink,
